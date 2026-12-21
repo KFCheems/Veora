@@ -4120,7 +4120,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "veora-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "libloading 0.8.9",
@@ -4133,7 +4133,7 @@ dependencies = [
 
 [[package]]
 name = "veora-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "veora-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -4164,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "veora-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "veora-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "flacenc",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "veora-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "memmap2",

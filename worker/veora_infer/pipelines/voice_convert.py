@@ -6,9 +6,158 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.signal import istft, resample_poly, stft
 
 from veora_infer.vram_governor import VramGovernor
+
+
+def smooth_voiced_f0_log(f0_hz: np.ndarray, sigma: float = 1.8) -> np.ndarray:
+    """Apply Gaussian smoothing in log2-Hz space strictly inside contiguous voiced F0 runs."""
+    out = np.asarray(f0_hz, dtype=np.float32).copy()
+    if sigma <= 0.1 or out.size < 5:
+        return out
+    voiced = out > 45.0
+    n = out.shape[0]
+    i = 0
+    while i < n:
+        if not voiced[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and voiced[j]:
+            j += 1
+        if j - i >= 5:
+            logf = np.log2(out[i:j])
+            out[i:j] = (2.0 ** gaussian_filter1d(logf, sigma=float(sigma), mode="nearest")).astype(np.float32)
+        i = j
+    return out
+
+
+def compute_adaptive_octave_mask(
+    vocal: np.ndarray,
+    sample_rate: int,
+    source_f0_hz: np.ndarray,
+    hop_samples: int,
+    low_threshold_hz: float = 285.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute a breath-snapped dual-register +12 st mask and octave-folded F0 curve."""
+    f0 = np.asarray(source_f0_hz, dtype=np.float32)
+    nf0 = f0.shape[0]
+    if nf0 == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+    hop = max(1, int(hop_samples))
+    fps = float(sample_rate) / float(hop)
+    half = max(1, int(round(1.2 * fps)))
+    min_voiced = 12 if nf0 >= 24 else 3
+
+    local_med = np.zeros(nf0, dtype=np.float32)
+    for i in range(nf0):
+        seg = f0[max(0, i - half) : min(nf0, i + half)]
+        v = seg[seg > 45.0]
+        if v.size >= min_voiced:
+            local_med[i] = float(np.median(v))
+
+    idx_v = np.where(local_med > 0.0)[0]
+    if idx_v.size == 0:
+        return np.zeros(nf0, dtype=np.float32), f0.copy()
+    local_med = np.interp(np.arange(nf0, dtype=np.float32), idx_v.astype(np.float32), local_med[idx_v]).astype(
+        np.float32
+    )
+
+    raw_bin = (local_med < float(low_threshold_hz)).astype(np.float32)
+    if nf0 >= 5:
+        max_odd = max(1, (nf0 // 2) * 2 - 1)
+        med_k = min(max_odd, max(3, int(round(1.8 * fps)) | 1))
+        bin_mask = median_filter(raw_bin, size=med_k).astype(np.float32)
+    else:
+        bin_mask = raw_bin
+
+    mono = np.mean(vocal, axis=0).astype(np.float32) if vocal.ndim == 2 else vocal.astype(np.float32)
+    n_mono = mono.shape[0]
+    frame_rms = np.zeros(nf0, dtype=np.float32)
+    for i in range(nf0):
+        s0 = i * hop
+        if s0 >= n_mono:
+            break
+        s1 = min(n_mono, s0 + hop)
+        frame_rms[i] = float(np.sqrt(np.mean(mono[s0:s1] * mono[s0:s1]) + 1e-12))
+
+    radius = max(1, int(round(0.35 * fps)))
+    transitions = np.where(np.diff(bin_mask) != 0)[0]
+    snapped = bin_mask.copy()
+    for tr in transitions:
+        old_val = bin_mask[tr]
+        new_val = bin_mask[tr + 1]
+        lo = max(0, int(tr) - radius)
+        hi = min(nf0, int(tr) + radius + 1)
+        score = frame_rms[lo:hi] + (f0[lo:hi] > 45.0).astype(np.float32) * 0.5
+        best = lo + int(np.argmin(score))
+        if best > tr:
+            snapped[tr : best + 1] = old_val
+        else:
+            snapped[best : tr + 1] = new_val
+
+    sigma = max(1.0, 0.02 * fps)
+    shift_mask_smooth = np.clip(gaussian_filter1d(snapped, sigma=sigma), 0.0, 1.0).astype(np.float32)
+
+    f0_plus12 = np.zeros_like(f0, dtype=np.float32)
+    voiced = f0 > 45.0
+    if np.any(voiced):
+        raw12 = f0[voiced] * 2.0
+        folded = np.where(raw12 > 700.0, raw12 * 0.5, raw12)
+        f0_plus12[voiced] = np.clip(folded, 50.0, 950.0).astype(np.float32)
+    return shift_mask_smooth, f0_plus12
+
+
+def _scipy_time_stretch(audio: np.ndarray, rate: float, n_fft: int = 1024) -> np.ndarray:
+    """Pure-SciPy STFT phase-vocoder time stretch fallback when librosa is unavailable."""
+    hop = n_fft // 4
+    _, _, spec = stft(audio, nperseg=n_fft, noverlap=n_fft - hop, window="hann")
+    n_bins, n_frames = spec.shape
+    if n_frames < 2:
+        return audio.copy()
+    time_steps = np.arange(0.0, n_frames - 1, rate, dtype=np.float64)
+    phase_advance = np.linspace(0.0, np.pi * hop, n_bins, dtype=np.float64)
+    out_spec = np.empty((n_bins, time_steps.size), dtype=np.complex64)
+    phase_acc = np.angle(spec[:, 0]).astype(np.float64)
+    for idx, step in enumerate(time_steps):
+        t0 = int(step)
+        t1 = min(t0 + 1, n_frames - 1)
+        frac = step - t0
+        mag = (1.0 - frac) * np.abs(spec[:, t0]) + frac * np.abs(spec[:, t1])
+        dp = np.angle(spec[:, t1]) - np.angle(spec[:, t0]) - phase_advance
+        dp -= 2.0 * np.pi * np.round(dp / (2.0 * np.pi))
+        out_spec[:, idx] = (mag * np.exp(1j * phase_acc)).astype(np.complex64)
+        phase_acc += phase_advance + dp
+    _, stretched = istft(out_spec, nperseg=n_fft, noverlap=n_fft - hop, window="hann")
+    return stretched.astype(np.float32)
+
+
+def preshift_contentvec_guide(audio_16k: np.ndarray, ratio: float) -> np.ndarray:
+    """Duration-preserving vocal-tract formant + pitch pre-shift for the 16 kHz ContentVec guide ONLY.
+
+    Never resamples or degrades the 48 kHz HiFiGAN synthesis output.
+    """
+    src = np.asarray(audio_16k, dtype=np.float32)
+    if abs(ratio - 1.0) <= 0.02 or src.size < 512:
+        return src.copy()
+    rate = 1.0 / float(ratio)
+    try:
+        import librosa
+
+        stretched = librosa.effects.time_stretch(src, rate=rate, n_fft=1024).astype(np.float32)
+    except Exception:
+        stretched = _scipy_time_stretch(src, rate=rate, n_fft=1024)
+    dn = max(1, int(round(float(ratio) * 1000.0)))
+    shifted = resample_poly(stretched, 1000, dn).astype(np.float32)
+    shifted = np.nan_to_num(shifted, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    if shifted.shape[0] < src.shape[0]:
+        shifted = np.pad(shifted, (0, src.shape[0] - shifted.shape[0]))
+    else:
+        shifted = shifted[: src.shape[0]]
+    return shifted
 
 
 def _trim_silence_vad(mono: np.ndarray, sample_rate: int, max_seconds: float = 12.0) -> np.ndarray:
@@ -173,8 +322,10 @@ def _acoustic_morph_dsp(
 def _run_rvc_v2_torch(
     vocal: np.ndarray,
     sample_rate: int,
+    source_f0: np.ndarray | None,
     target_f0: np.ndarray,
     hop_samples: int,
+    semitones: float,
     model_path: Path,
     index_path: str | None,
     contentvec_path: str | None,
@@ -184,6 +335,7 @@ def _run_rvc_v2_torch(
     governor: VramGovernor,
     progress_cb: Callable[[float, str], None],
     cancel_check: Callable[[], bool],
+    auto_transpose: bool = False,
 ) -> tuple[np.ndarray, str, list[str]]:
     from veora_infer.character_catalog import ensure_contentvec_dir
     from veora_infer.models.rvc_v2 import RvcV2Converter
@@ -197,6 +349,82 @@ def _run_rvc_v2_torch(
         conv = RvcV2Converter(model_path=model_path, contentvec_dir=cv_dir, index_path=index_path)
         governor.register_stage_model(cache_key, conv)
 
+    if auto_transpose:
+        base_f0 = source_f0 if (source_f0 is not None and source_f0.size > 0) else target_f0
+        shift_mask_smooth, f0_12 = compute_adaptive_octave_mask(vocal, sample_rate, base_f0, hop_samples)
+        frac_low = float(np.mean(shift_mask_smooth > 0.5)) if shift_mask_smooth.size > 0 else 0.0
+        if frac_low <= 0.03:
+            out, warnings = conv.convert(
+                vocal=vocal,
+                sample_rate=sample_rate,
+                target_f0_hz=target_f0,
+                hop_samples=hop_samples,
+                index_rate=index_rate,
+                protect=protect,
+                formant_shift=formant_shift,
+                semitones=0.0,
+                source_f0_hz=source_f0,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+            return out, f"rvc-v2-torch:{conv.device}:{model_path.name}+auto-oct(0st)", warnings
+        if frac_low >= 0.97:
+            out, warnings = conv.convert(
+                vocal=vocal,
+                sample_rate=sample_rate,
+                target_f0_hz=f0_12,
+                hop_samples=hop_samples,
+                index_rate=index_rate,
+                protect=protect,
+                formant_shift=formant_shift,
+                semitones=12.0,
+                source_f0_hz=source_f0,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+            return out, f"rvc-v2-torch:{conv.device}:{model_path.name}+auto-oct(+12st)", warnings
+
+        cb0 = lambda f, msg: progress_cb(0.05 + 0.45 * float(f), f"[高音区 0st] {msg}")  # noqa: E731
+        cb1 = lambda f, msg: progress_cb(0.50 + 0.48 * float(f), f"[低音区 +12st] {msg}")  # noqa: E731
+        out_0, w0 = conv.convert(
+            vocal=vocal,
+            sample_rate=sample_rate,
+            target_f0_hz=target_f0,
+            hop_samples=hop_samples,
+            index_rate=index_rate,
+            protect=protect,
+            formant_shift=formant_shift,
+            semitones=0.0,
+            source_f0_hz=source_f0,
+            progress_cb=cb0,
+            cancel_check=cancel_check,
+        )
+        out_12, w1 = conv.convert(
+            vocal=vocal,
+            sample_rate=sample_rate,
+            target_f0_hz=f0_12,
+            hop_samples=hop_samples,
+            index_rate=index_rate,
+            protect=protect,
+            formant_shift=formant_shift,
+            semitones=12.0,
+            source_f0_hz=source_f0,
+            progress_cb=cb1,
+            cancel_check=cancel_check,
+        )
+        nf0 = shift_mask_smooth.shape[0]
+        n_samp = min(out_0.shape[1], out_12.shape[1])
+        m_samp = np.interp(
+            np.arange(n_samp, dtype=np.float32),
+            np.arange(nf0, dtype=np.float32) * float(max(1, hop_samples)),
+            shift_mask_smooth,
+        ).astype(np.float32)
+        out = (out_0[:, :n_samp] * (1.0 - m_samp[np.newaxis, :]) + out_12[:, :n_samp] * m_samp[np.newaxis, :]).astype(
+            np.float32
+        )
+        progress_cb(1.0, f"双音区自适应八度锁定完成 (低音升八度占比 {frac_low * 100:.0f}%)")
+        return out, f"rvc-v2-torch:{conv.device}:{model_path.name}+auto-oct", [*w0, *w1]
+
     out, warnings = conv.convert(
         vocal=vocal,
         sample_rate=sample_rate,
@@ -205,6 +433,8 @@ def _run_rvc_v2_torch(
         index_rate=index_rate,
         protect=protect,
         formant_shift=formant_shift,
+        semitones=semitones,
+        source_f0_hz=source_f0,
         progress_cb=progress_cb,
         cancel_check=cancel_check,
     )
@@ -310,6 +540,7 @@ def run_voice_convert(
     governor: VramGovernor,
     progress_cb: Callable[[float, str], None],
     cancel_check: Callable[[], bool],
+    auto_transpose: bool = False,
 ) -> tuple[np.ndarray, str, list[str]]:
     warnings: list[str] = []
 
@@ -320,8 +551,10 @@ def run_voice_convert(
             out, backend, w = _run_rvc_v2_torch(
                 vocal=vocal,
                 sample_rate=sample_rate,
+                source_f0=source_f0,
                 target_f0=target_f0,
                 hop_samples=hop_samples,
+                semitones=semitones,
                 model_path=mp,
                 index_path=index_path,
                 contentvec_path=contentvec_path,
@@ -331,6 +564,7 @@ def run_voice_convert(
                 governor=governor,
                 progress_cb=progress_cb,
                 cancel_check=cancel_check,
+                auto_transpose=auto_transpose,
             )
             warnings.extend(w)
             return out, backend, warnings
@@ -358,11 +592,18 @@ def run_voice_convert(
     elif engine == "rvc_v2" and not model_path:
         warnings.append("RVC v2 checkpoint missing; using Acoustic Morph DSP engine.")
 
+    dsp_target_f0 = target_f0
+    if auto_transpose:
+        shift_mask_smooth, f0_12 = compute_adaptive_octave_mask(vocal, sample_rate, source_f0, hop_samples)
+        n_m = min(shift_mask_smooth.shape[0], target_f0.shape[0], f0_12.shape[0])
+        dsp_target_f0 = target_f0.copy()
+        dsp_target_f0[:n_m] = np.where(shift_mask_smooth[:n_m] > 0.5, f0_12[:n_m], target_f0[:n_m]).astype(np.float32)
+
     out = _acoustic_morph_dsp(
         vocal=vocal,
         sample_rate=sample_rate,
         source_f0=source_f0,
-        target_f0=target_f0,
+        target_f0=dsp_target_f0,
         hop_samples=hop_samples,
         semitones=semitones,
         protect=protect,

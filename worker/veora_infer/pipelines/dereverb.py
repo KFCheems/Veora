@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
 from scipy.signal import istft, resample_poly, stft
 
 from veora_infer.vram_governor import VramGovernor, select_best_torch_device
@@ -52,6 +53,57 @@ def _load_align_stereo(path: Path, sample_rate: int, total_frames: int) -> np.nd
     else:
         arr = arr[:, :total_frames]
     return arr.astype(np.float32)
+
+
+def _sliding_rms_fast(mono: np.ndarray, win: int, hop: int, n_frames: int) -> np.ndarray:
+    cs = np.concatenate([[0.0], np.cumsum(mono.astype(np.float64) ** 2)])
+    centers = np.arange(n_frames, dtype=np.int64) * hop
+    half = win // 2
+    lo = np.clip(centers - half, 0, mono.shape[0])
+    hi = np.clip(centers + half, 0, mono.shape[0])
+    cnt = np.maximum(1, hi - lo)
+    return np.sqrt((cs[hi] - cs[lo]) / cnt).astype(np.float32)
+
+
+def rescue_karaoke_lead_drops(
+    raw_vocal: np.ndarray,
+    lead_vocal: np.ndarray,
+    harmony_bed: np.ndarray,
+    sample_rate: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Restore active lead-vocal regions mistakenly moved into the harmony stem by karaoke models."""
+    n = min(raw_vocal.shape[1], lead_vocal.shape[1], harmony_bed.shape[1])
+    if n == 0:
+        return (
+            lead_vocal.astype(np.float32, copy=True),
+            harmony_bed.astype(np.float32, copy=True),
+            0.0,
+        )
+    raw = raw_vocal[:2, :n].astype(np.float32, copy=False)
+    lead = lead_vocal[:2, :n].astype(np.float32, copy=False)
+    harm = harmony_bed[:2, :n].astype(np.float32, copy=False)
+
+    hop = max(1, int(round(sample_rate * 0.020)))
+    win = max(hop, int(round(sample_rate * 0.300)))
+    n_frames = max(1, (n - 1) // hop + 1)
+
+    r_raw = _sliding_rms_fast(np.mean(raw, axis=0), win, hop, n_frames)
+    r_lead = _sliding_rms_fast(np.mean(lead, axis=0), win, hop, n_frames)
+    r_harm = _sliding_rms_fast(np.mean(harm, axis=0), win, hop, n_frames)
+
+    ratio_lead = r_lead / np.maximum(r_raw, 1e-6)
+    ratio_harm = r_harm / np.maximum(r_raw, 1e-6)
+    raw_rescue = np.clip((0.40 - ratio_lead) / (0.40 - 0.22), 0.0, 1.0)
+    drop_mask = np.where((r_raw > 0.012) & (ratio_harm > 0.65), raw_rescue, 0.0).astype(np.float32)
+    drop_mask = maximum_filter1d(drop_mask, size=7)
+    drop_mask = np.clip(gaussian_filter1d(drop_mask, sigma=3.0), 0.0, 1.0).astype(np.float32)
+
+    frame_pos = np.arange(n_frames, dtype=np.float32) * float(hop)
+    sample_mask = np.interp(np.arange(n, dtype=np.float32), frame_pos, drop_mask).astype(np.float32)[np.newaxis, :]
+    rescued_lead = (lead + sample_mask * harm).astype(np.float32)
+    rescued_harm = (harm * (1.0 - sample_mask)).astype(np.float32)
+    rescued_fraction = float(np.mean(drop_mask))
+    return rescued_lead, rescued_harm, rescued_fraction
 
 
 def _dereverb_audio_separator(
@@ -102,7 +154,16 @@ def _dereverb_audio_separator(
             harm_file = _pick_trailing_stem(k_files, "instrumental)") or _pick_trailing_stem(k_files, "no vocal")
             lead_for_dr = lead_file
             if harm_file is not None and harm_file.is_file():
-                harmony_bed = _load_align_stereo(harm_file, sample_rate, total_frames)
+                lead_stereo = _load_align_stereo(lead_file, sample_rate, total_frames)
+                harm_stereo = _load_align_stereo(harm_file, sample_rate, total_frames)
+                rescued_lead, harmony_bed, rescued_frac = rescue_karaoke_lead_drops(
+                    stereo, lead_stereo, harm_stereo, sample_rate
+                )
+                if rescued_frac > 0.02:
+                    rescued_path = td_p / "lead_rescued.wav"
+                    sf.write(str(rescued_path), rescued_lead.T, sample_rate, subtype="FLOAT")
+                    lead_for_dr = rescued_path
+                    progress_cb(0.45, f"已自动恢复 {rescued_frac * 100:.0f}% 被和声模型误删的主唱人声")
             del sep_k
             governor.evict_all()
             used_karaoke = True

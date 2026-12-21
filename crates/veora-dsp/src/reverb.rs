@@ -21,11 +21,11 @@ impl Default for ReverbParams {
     fn default() -> Self {
         Self {
             enabled: true,
-            pre_delay_ms: 28.0,
-            decay_seconds: 1.05,
-            damping: 0.25,
-            mix: 0.08,
-            size: 0.90,
+            pre_delay_ms: 30.0,
+            decay_seconds: 1.25,
+            damping: 0.30,
+            mix: 0.12,
+            size: 0.95,
         }
     }
 }

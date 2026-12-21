@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::sync::Arc;
+
 use veora_core::{
     default_data_dir, render_music_video, resolve_worker_dir, ExportRequest, PipelineConfig,
-    PipelineOrchestrator, VideoExportRequest, VoiceTargetConfig,
+    PipelineOrchestrator, SceneDirector, VideoExportRequest, VoiceTargetConfig,
 };
-use veora_dsp::ExportBitDepth;
+use veora_dsp::{AcousticVenueParams, ExportBitDepth, VenuePreset};
 
 fn cli_worker_dir(data_dir: &Path) -> PathBuf {
     let dev_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../worker");
@@ -163,10 +165,21 @@ fn print_usage() {
         "Veora CLI — End-to-End AI Vocal Cover & Music Video Workstation
 
 USAGE:
+  veora direct (--song <path|url|query> | --demo) [OPTIONS]
   veora produce --song <path|url|query> --character <alias|hf://repo/dir|path.pth> [OPTIONS]
   veora train --input <dir_or_file> --name <model_name> --output-dir <dir> [OPTIONS]
   veora characters
   veora --version
+
+OPTIONS (direct — Living Acoustic Performance Engine):
+  --song <path|url|query>  Input song audio
+  --demo                   Use built-in studio acoustic demo fixture
+  --character <spec>       Add RVC v2 voice star (repeatable: alias | hf://... | .pth)
+  --direction <text>       Semantic Director prompt (ZH/EN), e.g. '高潮泪腔爆发 + 左侧三度和声 + 玻璃教堂'
+  --venue <preset>         booth | studio | hall | cathedral | arena | void
+  --target-lufs <num>      Master loudness target (default: -12.0)
+  --dsp-only               Run pure-Rust deterministic constellation engine (no GPU worker)
+  --output-dir <dir>       Output folder for master WAV, FLAC, spatial stems & manifest
 
 OPTIONS (produce):
   --reference <clip.wav>   Zero-shot reference dry vocal (optional fallback or Seed-VC target)
@@ -250,6 +263,11 @@ async fn main() {
         std::process::exit(status.code().unwrap_or(1));
     }
 
+    if cmd == "direct" {
+        run_direct_command(&args).await;
+        return;
+    }
+
     if cmd != "produce" {
         print_usage();
         std::process::exit(1);
@@ -289,7 +307,12 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(-11.0);
     let transpose_raw = parse_arg(&args, "--transpose").unwrap_or_else(|| "0".to_string());
-    let semitones: f32 = transpose_raw.parse().unwrap_or(0.0);
+    let auto_transpose = transpose_raw.eq_ignore_ascii_case("auto");
+    let semitones: f32 = if auto_transpose {
+        0.0
+    } else {
+        transpose_raw.parse().unwrap_or(0.0)
+    };
 
     let data_dir = default_data_dir();
     let worker_dir = cli_worker_dir(&data_dir);
@@ -354,6 +377,7 @@ async fn main() {
     let mut cfg: PipelineConfig = project.config.clone();
     cfg.dereverb_strength = dereverb;
     cfg.semitones = semitones;
+    cfg.auto_transpose = auto_transpose;
     cfg.index_rate = index_rate;
     cfg.protect = protect;
     cfg.formant_shift = formant_shift;
@@ -485,4 +509,210 @@ async fn main() {
 
     orch.worker.shutdown().await;
     prog_task.abort();
+}
+
+fn parse_venue_preset(s: &str) -> VenuePreset {
+    match s.to_ascii_lowercase().as_str() {
+        "booth" | "intimate" => VenuePreset::IntimateBooth,
+        "hall" | "concert" => VenuePreset::ConcertHall,
+        "cathedral" | "glass" => VenuePreset::GlassCathedral,
+        "arena" | "neon" => VenuePreset::NeonArena,
+        "void" | "space" => VenuePreset::OpenVoid,
+        _ => VenuePreset::MidnightStudio,
+    }
+}
+
+fn parse_all_args(args: &[String], flag: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == flag)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+async fn run_direct_command(args: &[String]) {
+    let use_demo = args.iter().any(|a| a == "--demo");
+    let dsp_only = args.iter().any(|a| a == "--dsp-only");
+    let song_arg = parse_arg(args, "--song");
+    if !use_demo && song_arg.is_none() {
+        eprintln!("Error: provide --song <path|url|query> or --demo for `veora direct`.");
+        std::process::exit(1);
+    }
+
+    let output_dir = PathBuf::from(
+        parse_arg(args, "--output-dir").unwrap_or_else(|| "./outputs/living_scene".to_string()),
+    );
+    std::fs::create_dir_all(&output_dir).expect("create output_dir");
+    let target_lufs: f32 = parse_arg(args, "--target-lufs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(-12.0);
+    let venue_arg = parse_arg(args, "--venue");
+    let direction_arg = parse_arg(args, "--direction");
+    let characters = parse_all_args(args, "--character");
+
+    let data_dir = default_data_dir();
+    let worker_dir = cli_worker_dir(&data_dir);
+    let orch = Arc::new(
+        PipelineOrchestrator::open(&data_dir, &worker_dir).expect("open PipelineOrchestrator"),
+    );
+    let director = SceneDirector::new(Arc::clone(&orch));
+    let use_worker = !dsp_only;
+
+    let mut scene = if use_demo {
+        println!("[Veora v2] Atomizing built-in studio demo into Living Acoustic Scene...");
+        director
+            .create_demo_scene(use_worker, dsp_only)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Demo scene creation failed: {e}");
+                std::process::exit(1);
+            })
+    } else {
+        let s_arg = song_arg.unwrap();
+        let (song_path, _auto_title) = acquire_song(&s_arg, &data_dir.join("downloads"))
+            .unwrap_or_else(|e| {
+                eprintln!("Song acquisition failed: {e}");
+                std::process::exit(1);
+            });
+        println!("[Veora v2] Atomizing {} into breath-bounded phrases...", song_path.display());
+        director
+            .create_scene_from_song(&song_path, use_worker, dsp_only)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Scene creation failed: {e}");
+                std::process::exit(1);
+            })
+    };
+
+    println!(
+        "[Veora v2] Detected key: {} ({:.0}% conf) | {} phrases | {:.2}s",
+        scene.scale.label,
+        scene.scale.confidence * 100.0,
+        scene.phrases.len(),
+        scene.duration_seconds
+    );
+
+    if use_worker {
+        for ch_query in &characters {
+            println!("[Veora v2] Mounting Voice Star: {ch_query}");
+            let model = orch
+                .resolve_and_import_character(ch_query)
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("Character resolution failed: {e}");
+                    std::process::exit(1);
+                });
+            scene = director
+                .add_model_star(&scene.scene_id, &model)
+                .expect("add model star");
+        }
+    }
+
+    if let Some(ref vp) = venue_arg {
+        let preset = parse_venue_preset(vp);
+        scene = director
+            .update_venue(&scene.scene_id, AcousticVenueParams::from_preset(preset))
+            .expect("update venue");
+    }
+
+    if let Some(ref prompt) = direction_arg {
+        let outcome = director
+            .apply_semantic_direction(&scene.scene_id, prompt)
+            .expect("apply semantic direction");
+        println!("[Veora v2 Director] {}", outcome.summary);
+        scene = outcome.scene;
+    }
+
+    scene = director
+        .update_master_settings(&scene.scene_id, None, None, Some(target_lufs), Some(-1.0))
+        .expect("update master settings");
+
+    println!(
+        "[Veora v2] Crystallizing {} phrase tiles across {} vocal actors...",
+        scene.phrases.len() * scene.actors.len(),
+        scene.actors.len()
+    );
+    let finished = director
+        .crystallize_scene_streaming(
+            &scene.scene_id,
+            0.0,
+            Some(0),
+            use_worker,
+            dsp_only,
+            |aid, pidx, _buf| {
+                println!("  [Tile ready] actor={aid} phrase=#{pidx}");
+            },
+        )
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Tile crystallization failed: {e}");
+            std::process::exit(1);
+        });
+
+    let master_wav = output_dir.join("living_master_24bit.wav");
+    let master_flac = output_dir.join("living_master_24bit.flac");
+    let wav_res = director
+        .export_scene_master(
+            &finished.scene_id,
+            &ExportRequest {
+                output_path: master_wav.to_string_lossy().into_owned(),
+                format: ExportBitDepth::Wav24,
+                target_sample_rate: 48_000,
+                export_stems: true,
+            },
+        )
+        .expect("export living scene WAV + spatial stems");
+    let flac_res = director
+        .export_scene_master(
+            &finished.scene_id,
+            &ExportRequest {
+                output_path: master_flac.to_string_lossy().into_owned(),
+                format: ExportBitDepth::Flac24,
+                target_sample_rate: 48_000,
+                export_stems: false,
+            },
+        )
+        .expect("export living scene FLAC");
+
+    let manifest = serde_json::json!({
+        "scene_id": finished.scene_id,
+        "title": finished.title,
+        "scale": finished.scale,
+        "venue": finished.venue,
+        "phrases": finished.phrases.len(),
+        "stars": finished.stars.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        "actors": finished.actors.iter().map(|a| serde_json::json!({
+            "id": a.actor_id,
+            "name": a.name,
+            "harmony": a.harmony,
+            "position": a.position,
+            "expression": a.expression,
+        })).collect::<Vec<_>>(),
+        "last_direction": finished.last_direction,
+        "master_wav": wav_res.master_path,
+        "master_flac": flac_res.master_path,
+        "spatial_stems": wav_res.stem_paths,
+        "integrated_lufs": wav_res.integrated_lufs,
+        "true_peak_dbtp": wav_res.true_peak_dbtp,
+    });
+    std::fs::write(
+        output_dir.join("living_scene_manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .expect("write manifest");
+
+    println!("\n=== VEORA v2 LIVING ACOUSTIC SCENE SUMMARY ===");
+    println!("Title:         {}", finished.title);
+    println!("Key / Scale:   {}", finished.scale.label);
+    println!("Venue:         {:?} (RT60 {:.2}s)", finished.venue.preset, finished.venue.decay_seconds);
+    println!("Vocal Actors:  {}", finished.actors.len());
+    println!("Voice Stars:   {}", finished.stars.len());
+    println!("Master WAV:    {}", wav_res.master_path);
+    println!("Master FLAC:   {}", flac_res.master_path);
+    println!("Spatial Stems: {}", wav_res.stem_paths.len());
+    println!(
+        "Loudness:      {:.2} LUFS | True Peak: {:.2} dBTP",
+        wav_res.integrated_lufs, wav_res.true_peak_dbtp
+    );
+
+    orch.worker.shutdown().await;
 }

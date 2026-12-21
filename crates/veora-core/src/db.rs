@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::scene::LivingScene;
 use crate::types::{
     CrashRecoveryInfo, ModelRecord, PipelineConfig, ProjectSummary, ReferenceVocalInfo,
     StageArtifacts, StageCheckpointRow,
@@ -77,6 +78,13 @@ impl StateDb {
              CREATE TABLE IF NOT EXISTS app_settings (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS living_scenes (
+                 scene_id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 scene_json TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
              );",
         )?;
         Ok(Self {
@@ -229,6 +237,36 @@ impl StateDb {
                 .flatten()
                 {
                     set.insert(h);
+                }
+            }
+        }
+        let mut s_stmt = conn.prepare("SELECT scene_json FROM living_scenes")?;
+        let s_rows = s_stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in s_rows {
+            if let Ok(sc) = serde_json::from_str::<LivingScene>(&row?) {
+                for h in [
+                    sc.artifacts.ingest_blob,
+                    sc.artifacts.raw_vocal_blob,
+                    sc.artifacts.backing_blob,
+                    sc.artifacts.lead_dry_blob,
+                    sc.artifacts.harmony_bed_blob,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    set.insert(h);
+                }
+                for star in &sc.stars {
+                    if let Some(ref rh) = star.reference_blob {
+                        set.insert(rh.clone());
+                    }
+                }
+                for actor in &sc.actors {
+                    for tile in &actor.tiles {
+                        if let Some(ref bh) = tile.blob_hash {
+                            set.insert(bh.clone());
+                        }
+                    }
                 }
             }
         }
@@ -443,5 +481,48 @@ impl StateDb {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn upsert_living_scene(&self, scene: &LivingScene) -> Result<(), CoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(scene)?;
+        conn.execute(
+            "INSERT INTO living_scenes (scene_id, title, scene_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(scene_id) DO UPDATE SET
+               title = excluded.title,
+               scene_json = excluded.scene_json,
+               updated_at = excluded.updated_at",
+            params![scene.scene_id, scene.title, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_living_scene(&self, scene_id: &str) -> Result<Option<LivingScene>, CoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT scene_json FROM living_scenes WHERE scene_id = ?1",
+                params![scene_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub fn latest_living_scene_id(&self) -> Result<Option<String>, CoreError> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row(
+                "SELECT scene_id FROM living_scenes ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
     }
 }

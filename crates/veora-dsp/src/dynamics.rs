@@ -38,12 +38,12 @@ impl Default for VocalCompressorParams {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_db: -16.0,
-            ratio: 2.8,
-            knee_db: 5.0,
-            attack_ms: 12.0,
-            release_ms: 85.0,
-            makeup_db: 2.0,
+            threshold_db: -18.0,
+            ratio: 2.4,
+            knee_db: 6.0,
+            attack_ms: 14.0,
+            release_ms: 95.0,
+            makeup_db: 0.5,
         }
     }
 }

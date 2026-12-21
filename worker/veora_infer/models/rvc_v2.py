@@ -18,6 +18,11 @@ from scipy.ndimage import median_filter
 from scipy.signal import butter, resample_poly, sosfiltfilt
 from torch.nn.utils import remove_weight_norm, weight_norm
 
+from veora_infer.pipelines.voice_convert import (
+    preshift_contentvec_guide as _preshift_contentvec_guide,
+    smooth_voiced_f0_log as _smooth_voiced_f0_log,
+)
+
 LRELU_SLOPE = 0.1
 
 
@@ -776,6 +781,8 @@ class RvcV2Converter:
         chunk_sec: float = 12.0,
         pad_sec: float = 1.0,
         overlap_sec: float = 0.12,
+        semitones: float = 0.0,
+        source_f0_hz: np.ndarray | None = None,
         progress_cb: Any = None,
         cancel_check: Any = None,
     ) -> tuple[np.ndarray, list[str]]:
@@ -795,7 +802,20 @@ class RvcV2Converter:
             hp_sos = butter(5, 48.0, btype="high", fs=16000.0, output="sos")
             audio_16k = sosfiltfilt(hp_sos, audio_16k).astype(np.float32)
 
-        # Build exact 100 Hz F0 array matching audio_16k (160-sample hop) and smooth voiced micro-jitter.
+        # Estimate effective upward/downward register shift in semitones.
+        if abs(float(semitones)) > 0.01:
+            effective_shift_st = float(semitones)
+        elif source_f0_hz is not None and source_f0_hz.size > 0 and target_f0_hz.size > 0:
+            src_v = source_f0_hz[source_f0_hz > 45.0]
+            tgt_v = target_f0_hz[target_f0_hz > 45.0]
+            if src_v.size >= 10 and tgt_v.size >= 10:
+                effective_shift_st = float(12.0 * math.log2(float(np.median(tgt_v)) / float(np.median(src_v))))
+            else:
+                effective_shift_st = 0.0
+        else:
+            effective_shift_st = 0.0
+
+        # Build exact 100 Hz F0 array matching audio_16k (160-sample hop) with light voiced median filter.
         n_100hz_orig = int(math.ceil(audio_16k.shape[0] / 160.0))
         if target_f0_hz.shape[0] != n_100hz_orig and target_f0_hz.shape[0] > 0:
             x_s = np.linspace(0.0, 1.0, target_f0_hz.shape[0], dtype=np.float32)
@@ -804,7 +824,14 @@ class RvcV2Converter:
             f0_100[f0_100 < 45.0] = 0.0
         else:
             f0_100 = target_f0_hz.astype(np.float32).copy()
-        f0_100 = _median_smooth_voiced_f0(f0_100, radius=3)
+        f0_100 = _median_smooth_voiced_f0(f0_100, radius=1)
+
+        # Cross-gender upward shift (>= +5 st): tame coarse vocal-fry pitch jitter & adapt RMS mix.
+        if effective_shift_st >= 5.0:
+            f0_100 = _smooth_voiced_f0_log(f0_100, sigma=1.8)
+            rms_mix_rate = float(np.clip(0.55 + (effective_shift_st - 5.0) * (0.27 / 4.0), 0.55, 0.82))
+        else:
+            rms_mix_rate = 0.35
 
         # Duration-preserving Formant Shift: alpha > 1.0 raises formants (brighter/sharper timbre)
         # while keeping exact song duration and musical pitch unchanged.
@@ -825,6 +852,15 @@ class RvcV2Converter:
             audio_work = audio_16k
             n_100hz = n_100hz_orig
             f0_work = f0_100
+
+        # On cross-gender upward shifts (e.g. male -> female/anime), pre-shift formants/pitch
+        # ONLY on the 16 kHz ContentVec guide so linguistic features land inside the female register,
+        # while keeping the 48 kHz HiFiGAN synthesis completely unwarped.
+        if effective_shift_st >= 5.0 and not use_formant_warp:
+            guide_ratio = float(np.clip(2.0 ** (effective_shift_st * 0.44 / 12.0), 1.24, 1.40))
+            guide_work = _preshift_contentvec_guide(audio_work, guide_ratio)
+        else:
+            guide_work = audio_work
 
         # Build silence-guided chunk boundaries aligned to 160-sample hops.
         total_16k = audio_work.shape[0]
@@ -862,8 +898,8 @@ class RvcV2Converter:
             ctx_start = max(0, core_start - pad_16k)
             ctx_end = min(total_16k, core_end + pad_16k)
 
-            seg_16k = audio_work[ctx_start:ctx_end]
-            feats_50 = self._extract_features(seg_16k)
+            seg_guide = guide_work[ctx_start:ctx_end]
+            feats_50 = self._extract_features(seg_guide)
             f0_start = ctx_start // 160
             f0_end = min(f0_work.shape[0], ctx_end // 160 + 2)
             f0_seg = f0_work[f0_start:f0_end]
@@ -919,8 +955,8 @@ class RvcV2Converter:
         else:
             out_sr = out_sr[:orig_len]
 
-        # Match dynamic RMS contour smoothly while preserving natural KKR resonance.
-        out_sr = _rms_match_envelope(mono, out_sr, sample_rate, mix_rate=0.25)
+        # Match dynamic RMS contour smoothly while preserving natural character resonance.
+        out_sr = _rms_match_envelope(mono, out_sr, sample_rate, mix_rate=rms_mix_rate)
         peak = float(np.max(np.abs(out_sr)))
         if peak > 0.99:
             out_sr *= 0.98 / peak

@@ -7,8 +7,9 @@ pub mod shm;
 
 pub use client::InferenceClient;
 pub use protocol::{
-    HardwareInfo, ModelInspection, ProgressEvent, ResolvedCharacter, RpcError, RpcMethod, ShmRef,
-    VoiceConvertRequest,
+    HardwareInfo, ModelInspection, PhraseTileRequest, PhraseTileResultIpc, ProgressEvent,
+    ResolvedCharacter, RpcError, RpcMethod, ShmRef, VoiceConvertRequest, VoiceStarAnalysis,
+    VoiceStarBlendSpec,
 };
 pub use shm::{ShmHeader, ShmLayout, ShmSlab, SHM_HEADER_SIZE, SHM_MAGIC};
 

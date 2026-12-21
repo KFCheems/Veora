@@ -1,83 +1,50 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Sliders, AudioLines, Cpu, RotateCcw } from "lucide-react";
+import {
+  FolderOpen,
+  Pause,
+  Play,
+  Sliders,
+  Sparkles,
+  Square,
+  Repeat,
+} from "lucide-react";
 
 import type {
-  BootstrapState,
+  AcousticVenueParams,
   CacheStats,
-  CrashRecoveryInfo,
+  DirectionOutcome,
   ExportBitDepth,
   ExportResult,
+  ExpressionParams,
+  GestureKeyframe,
   HardwareStatus,
-  MeterSnapshot,
-  MixRackParams,
-  ModelRecord,
-  MonitorMode,
-  PipelineConfig,
-  ProjectSummary,
-  StageId,
-  StageProgressEvent,
+  HarmonyRole,
+  LivingBootstrapState,
+  LivingScene,
+  SceneMeterSnapshot,
+  SceneMonitorMode,
+  StagePosition,
+  TileUpdateEvent,
+  VideoExportResult,
 } from "./types";
-import { TransportBar } from "./components/TransportBar";
-import { WaveformStage } from "./components/WaveformStage";
-import { VoiceTargetDock } from "./components/VoiceTargetDock";
-import { PitchEditorCanvas } from "./components/PitchEditorCanvas";
-import { MixMasterConsole } from "./components/MixMasterConsole";
-import { ModelsPipelinePanel } from "./components/ModelsPipelinePanel";
-import { ExportModal } from "./components/ExportModal";
+import { AcousticStageCanvas } from "./components/AcousticStageCanvas";
+import { VoiceConstellationCanvas } from "./components/VoiceConstellationCanvas";
+import { GlottalExpressionPad } from "./components/GlottalExpressionPad";
+import { PhraseRibbonCanvas } from "./components/PhraseRibbonCanvas";
+import { DirectorCommandBar } from "./components/DirectorCommandBar";
+import { AcousticsLabDrawer } from "./components/AcousticsLabDrawer";
 
-const DEFAULT_MIX: MixRackParams = {
-  monitor_mode: "cover",
-  vocal_gain_db: 0,
-  backing_gain_db: 0,
-  harmony_gain_db: -3,
-  dry_wet: 1,
-  auto_lufs_match: true,
-  auto_vocal_match_gain_db: 0,
-  master_target_lufs: -14,
-  master_trim_db: 0,
-  true_peak_ceiling_dbtp: -1.0,
-  eq_bands: [
-    { enabled: true, band_type: "high_pass24", freq_hz: 85, gain_db: 0, q: 0.707 },
-    { enabled: true, band_type: "peak", freq_hz: 260, gain_db: -1.5, q: 1.4 },
-    { enabled: true, band_type: "peak", freq_hz: 3200, gain_db: 1.8, q: 1.1 },
-    { enabled: true, band_type: "high_shelf", freq_hz: 11000, gain_db: 1.5, q: 0.707 },
-  ],
-  deesser: { enabled: true, freq_hz: 6400, threshold_db: -24, max_reduction_db: 7.5 },
-  compressor: {
-    enabled: true,
-    threshold_db: -18,
-    ratio: 3.2,
-    knee_db: 6,
-    attack_ms: 8,
-    release_ms: 110,
-    makeup_db: 2.5,
-  },
-  reverb: { enabled: true, pre_delay_ms: 24, decay_seconds: 1.45, damping: 0.42, mix: 0.14, size: 1.0 },
-  pocket_ducker: { enabled: true, freq_hz: 2800, depth_db: 2.4, threshold_db: -28 },
-};
-
-const DEFAULT_CONFIG: PipelineConfig = {
-  dereverb_strength: 0.55,
-  gate_enabled: true,
-  pitch_method: "yin_fft",
-  semitones: 0,
-  index_rate: 0.5,
-  protect: 0.33,
-  formant_shift: 1.0,
-  voice_target: { kind: "acoustic_morph", reference_blob: null, formant_shift: 1.0 },
-  mix_params: DEFAULT_MIX,
-};
-
-const IDLE_METER: MeterSnapshot = {
+const IDLE_METER: SceneMeterSnapshot = {
   playhead_frame: 0,
   playhead_seconds: 0,
   duration_seconds: 0,
   is_playing: false,
   backend_name: "initializing",
+  active_phrase_idx: 0,
   peak_l_db: -120,
   peak_r_db: -120,
   rms_l_db: -120,
@@ -86,87 +53,128 @@ const IDLE_METER: MeterSnapshot = {
   momentary_lufs: -120,
   short_term_lufs: -120,
   integrated_lufs: -120,
-  compressor_gr_db: 0,
   deesser_gr_db: 0,
   ducker_gr_db: 0,
   limiter_gr_db: 0,
   stereo_correlation: 1,
   spectrum_db: new Array(64).fill(-90),
+  actors: [],
 };
 
+function fmtTime(sec: number): string {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const rem = s - m * 60;
+  return `${String(m).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
+}
+
 export function App() {
-  const [project, setProject] = useState<ProjectSummary | null>(null);
-  const [config, setConfig] = useState<PipelineConfig>(DEFAULT_CONFIG);
-  const [models, setModels] = useState<ModelRecord[]>([]);
-  const [recoveries, setRecoveries] = useState<CrashRecoveryInfo[]>([]);
+  const [scene, setScene] = useState<LivingScene | null>(null);
+  const [selectedActorId, setSelectedActorId] = useState<string>("");
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats>({ blob_count: 0, total_bytes: 0 });
-  const [meter, setMeter] = useState<MeterSnapshot>(IDLE_METER);
+  const [meter, setMeter] = useState<SceneMeterSnapshot>(IDLE_METER);
   const [loopEnabled, setLoopEnabled] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [proTab, setProTab] = useState<"pitch" | "mix" | "models">("pitch");
-  const [exportOpen, setExportOpen] = useState(false);
-  const [isRunning, setIsRunning] = useState(false);
-  const [stageStates, setStageStates] = useState<Record<StageId, StageProgressEvent | undefined>>({
-    ingest: undefined,
-    separate: undefined,
-    de_reverb: undefined,
-    pitch_extract: undefined,
-    voice_convert: undefined,
-    mix_master: undefined,
-  });
+  const [labOpen, setLabOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
+  const gestureBufRef = useRef<GestureKeyframe[]>([]);
+  const sceneRef = useRef<LivingScene | null>(null);
+  sceneRef.current = scene;
 
   const showToast = useCallback((msg: string, err = false) => {
     setToast({ msg, err });
-    window.setTimeout(() => setToast(null), 3800);
+    window.setTimeout(() => setToast(null), 4000);
   }, []);
 
-  const syncProject = useCallback((p: ProjectSummary | null) => {
-    setProject(p);
-    if (p) setConfig(p.config);
+  const syncScene = useCallback((sc: LivingScene | null) => {
+    setScene(sc);
+    if (sc && sc.actors.length > 0) {
+      setSelectedActorId((prev) =>
+        sc.actors.some((a) => a.actor_id === prev) ? prev : sc.actors[0].actor_id
+      );
+    }
   }, []);
 
+  // Bootstrap Living Scene state
   useEffect(() => {
-    invoke<BootstrapState>("get_bootstrap_state")
+    invoke<LivingBootstrapState>("get_living_bootstrap")
       .then((b) => {
-        syncProject(b.project);
-        setModels(b.models);
-        setRecoveries(b.recoveries);
+        syncScene(b.scene);
         setHardware(b.hardware);
         setCacheStats(b.cache_stats);
         setMeter(b.meter);
       })
       .catch((e) => showToast(`初始化失败: ${e}`, true));
-  }, [showToast, syncProject]);
+  }, [showToast, syncScene]);
 
-  // Listen to 60 Hz real-time meters & pipeline progress events
+  // Listen to 60 Hz scene meters, streaming tile hot-swap events, and file drag-and-drop
   useEffect(() => {
     let unlistenMeter: (() => void) | undefined;
-    let unlistenProg: (() => void) | undefined;
+    let unlistenTile: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
 
-    listen<MeterSnapshot>("veora://meters", (e) => setMeter(e.payload)).then((u) => (unlistenMeter = u));
-    listen<StageProgressEvent>("veora://pipeline-progress", (e) => {
+    listen<SceneMeterSnapshot>("veora://scene-meters", (e) => {
+      setMeter(e.payload);
+    }).then((u) => (unlistenMeter = u));
+
+    listen<TileUpdateEvent>("veora://tile-update", (e) => {
       const evt = e.payload;
-      setStageStates((prev) => ({ ...prev, [evt.stage]: evt }));
-    }).then((u) => (unlistenProg = u));
+      setScene((prev) => {
+        if (!prev || prev.scene_id !== evt.scene_id) return prev;
+        return {
+          ...prev,
+          actors: prev.actors.map((a) => {
+            if (a.actor_id !== evt.actor_id) return a;
+            const nextTiles = [...a.tiles];
+            nextTiles[evt.phrase_idx] = {
+              phrase_idx: evt.phrase_idx,
+              status: evt.status,
+              blob_hash: evt.blob_hash,
+              fingerprint: nextTiles[evt.phrase_idx]?.fingerprint ?? "",
+              backend_used: evt.backend_used,
+              elapsed_ms: evt.elapsed_ms,
+            };
+            return { ...a, tiles: nextTiles };
+          }),
+        };
+      });
+    }).then((u) => (unlistenTile = u));
 
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
         if (event.payload.type === "drop" && event.payload.paths.length > 0) {
           const path = event.payload.paths[0];
           const lower = path.toLowerCase();
-          if (lower.endsWith(".pth") || lower.endsWith(".onnx")) {
-            showToast("检测到权重文件，请在目标音色或模型仓库中导入。");
+          if (lower.endsWith(".pth") || lower.endsWith(".onnx") || lower.endsWith(".safetensors")) {
+            if (!sceneRef.current) {
+              showToast("请先载入歌曲或启动演示声场后再拖入星节点权重", true);
+              return;
+            }
+            const name = path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "VoiceStar";
+            try {
+              const sc = await invoke<LivingScene>("import_model_star", {
+                name,
+                weightPath: path,
+                indexPath: null,
+              });
+              syncScene(sc);
+              showToast(`新神经音色星已诞生: ${name}`);
+            } catch (err) {
+              showToast(`音色星导入失败: ${err}`, true);
+            }
             return;
           }
+          setLoading(true);
           try {
-            const p = await invoke<ProjectSummary>("load_source_song", { path });
-            syncProject(p);
-            showToast(`已载入并完成前级体检: ${p.source_name}`);
+            const sc = await invoke<LivingScene>("load_song_scene", { path });
+            syncScene(sc);
+            showToast(`已原子化 ${sc.phrases.length} 个呼吸乐句 · 调性 ${sc.scale.label}`);
           } catch (err) {
-            showToast(`导入失败: ${err}`, true);
+            showToast(`载入失败: ${err}`, true);
+          } finally {
+            setLoading(false);
           }
         }
       })
@@ -175,45 +183,68 @@ export function App() {
 
     return () => {
       unlistenMeter?.();
-      unlistenProg?.();
+      unlistenTile?.();
       unlistenDrop?.();
     };
-  }, [showToast, syncProject]);
+  }, [showToast, syncScene]);
 
-  // DAW keyboard shortcuts
+  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       if (e.code === "Space") {
         e.preventDefault();
-        invoke(meter.is_playing ? "transport_pause" : "transport_play").catch(() => undefined);
+        invoke(meter.is_playing ? "scene_pause" : "scene_play").catch(() => undefined);
+      } else if (e.key === "r" || e.key === "R") {
+        toggleRecord();
+      } else if (e.key === "l" || e.key === "L") {
+        setLabOpen((v) => !v);
       } else if (e.key === "1") {
-        handleMonitorChange("original");
+        handleMonitorMode("living_stage");
       } else if (e.key === "2") {
-        handleMonitorChange("cover");
-      } else if (e.key === "3") {
-        handleMonitorChange("vocal_only");
-      } else if (e.key === "4") {
-        handleMonitorChange("backing_only");
-      } else if (e.key === "p" || e.key === "P") {
-        setDrawerOpen((o) => !o);
+        handleMonitorMode("original");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const handleMonitorChange = (mode: MonitorMode) => {
-    setConfig((prev) => ({
-      ...prev,
-      mix_params: { ...prev.mix_params, monitor_mode: mode },
-    }));
-    invoke("set_monitor_mode", { mode }).catch(() => undefined);
+  const recordPoint = (actorId: string, override?: Partial<GestureKeyframe>) => {
+    if (!isRecording || !sceneRef.current) return;
+    const a = sceneRef.current.actors.find((x) => x.actor_id === actorId);
+    if (!a) return;
+    gestureBufRef.current.push({
+      time_sec: meter.playhead_seconds,
+      actor_id: a.actor_id,
+      x: override?.x ?? a.position.x,
+      y: override?.y ?? a.position.y,
+      z: override?.z ?? a.position.z,
+      tension: override?.tension ?? a.expression.tension,
+      breath: override?.breath ?? a.expression.breath,
+      body: override?.body ?? a.expression.body,
+      timbre_x: override?.timbre_x ?? a.timbre_x,
+      timbre_y: override?.timbre_y ?? a.timbre_y,
+    });
   };
 
-  const handleMixChange = (mix_params: MixRackParams) => {
-    setConfig((prev) => ({ ...prev, mix_params }));
-    invoke("update_mix_params", { params: mix_params }).catch(() => undefined);
+  const toggleRecord = () => {
+    if (isRecording) {
+      setIsRecording(false);
+      const pts = gestureBufRef.current;
+      gestureBufRef.current = [];
+      if (pts.length > 0) {
+        invoke<LivingScene>("record_gesture_keyframes", { keyframes: pts })
+          .then((sc) => {
+            syncScene(sc);
+            showToast(`已固化 ${pts.length} 帧舞台表情手势轨迹`);
+          })
+          .catch(() => undefined);
+      }
+    } else {
+      gestureBufRef.current = [];
+      setIsRecording(true);
+      showToast("正在录制实时手势：拖动舞台声部、星座或声门表情盘");
+    }
   };
 
   const pickSong = async () => {
@@ -222,315 +253,418 @@ export function App() {
       filters: [{ name: "Audio", extensions: ["wav", "flac", "mp3", "ogg", "m4a", "aac"] }],
     });
     if (typeof sel !== "string") return;
+    setLoading(true);
     try {
-      const p = await invoke<ProjectSummary>("load_source_song", { path: sel });
-      syncProject(p);
-      setStageStates({
-        ingest: undefined,
-        separate: undefined,
-        de_reverb: undefined,
-        pitch_extract: undefined,
-        voice_convert: undefined,
-        mix_master: undefined,
-      });
-      showToast(`已导入并完成 48 kHz Sinc 前级体检`);
+      const sc = await invoke<LivingScene>("load_song_scene", { path: sel });
+      syncScene(sc);
+      showToast(`已原子化 ${sc.phrases.length} 个呼吸乐句 · 调性 ${sc.scale.label}`);
     } catch (e) {
-      showToast(`导入失败: ${e}`, true);
+      showToast(`载入失败: ${e}`, true);
+    } finally {
+      setLoading(false);
     }
   };
 
-  const loadDemo = async () => {
+  const launchDemo = async () => {
+    setLoading(true);
     try {
-      const p = await invoke<ProjectSummary>("load_demo_studio_song");
-      syncProject(p);
-      showToast("已载入内置声学测试工程（含歌曲 + 参考干声）");
+      const sc = await invoke<LivingScene>("load_demo_scene");
+      syncScene(sc);
+      showToast(`Obsidian 活体声场就绪 · ${sc.phrases.length} 乐句 · 后台流式神经结晶中`);
     } catch (e) {
-      showToast(`载入测试工程失败: ${e}`, true);
+      showToast(`演示声场启动失败: ${e}`, true);
+    } finally {
+      setLoading(false);
     }
   };
 
-  const pickReference = async () => {
+  const handleMoveActor = (id: string, pos: StagePosition, commit: boolean) => {
+    setScene((prev) =>
+      prev
+        ? { ...prev, actors: prev.actors.map((a) => (a.actor_id === id ? { ...a, position: pos } : a)) }
+        : prev
+    );
+    recordPoint(id, { x: pos.x, y: pos.y, z: pos.z });
+    if (commit) {
+      invoke<LivingScene>("move_actor_stage", { actorId: id, position: pos }).catch(() => undefined);
+    } else {
+      invoke("move_actor_stage", { actorId: id, position: pos }).catch(() => undefined);
+    }
+  };
+
+  const handleMoveTimbre = (actorId: string, x: number, y: number, commit: boolean) => {
+    setScene((prev) =>
+      prev
+        ? {
+            ...prev,
+            actors: prev.actors.map((a) =>
+              a.actor_id === actorId ? { ...a, timbre_x: x, timbre_y: y } : a
+            ),
+          }
+        : prev
+    );
+    recordPoint(actorId, { timbre_x: x, timbre_y: y });
+    invoke<LivingScene>("move_actor_timbre", {
+      actorId,
+      timbreX: x,
+      timbreY: y,
+      crystallize: commit,
+    })
+      .then((sc) => {
+        if (commit) syncScene(sc);
+      })
+      .catch(() => undefined);
+  };
+
+  const handleUpdateExpression = (actorId: string, expr: ExpressionParams, commit: boolean) => {
+    setScene((prev) =>
+      prev
+        ? {
+            ...prev,
+            actors: prev.actors.map((a) =>
+              a.actor_id === actorId ? { ...a, expression: expr } : a
+            ),
+          }
+        : prev
+    );
+    recordPoint(actorId, { tension: expr.tension, breath: expr.breath, body: expr.body });
+    invoke<LivingScene>("update_actor_expression", { actorId, expression: expr })
+      .then((sc) => {
+        if (commit) syncScene(sc);
+      })
+      .catch(() => undefined);
+  };
+
+  const handleMonitorMode = (mode: SceneMonitorMode) => {
+    setScene((prev) => (prev ? { ...prev, monitor_mode: mode } : prev));
+    invoke("set_scene_monitor_mode", { mode }).catch(() => undefined);
+  };
+
+  const handleDirection = async (prompt: string) => {
+    try {
+      const outcome = await invoke<DirectionOutcome>("apply_scene_direction", { prompt });
+      syncScene(outcome.scene);
+      showToast(`导演已执导：${outcome.summary}`);
+    } catch (e) {
+      showToast(`执导失败: ${e}`, true);
+    }
+  };
+
+  const handleAddReferenceStar = async () => {
     const sel = await open({
       multiple: false,
       filters: [{ name: "Dry Vocal", extensions: ["wav", "flac", "mp3", "ogg", "m4a"] }],
     });
     if (typeof sel !== "string") return;
     try {
-      const p = await invoke<ProjectSummary>("load_reference_vocal", { path: sel });
-      syncProject(p);
-      showToast("参考干声已分析并锁定最佳 10 秒音色窗");
+      const sc = await invoke<LivingScene>("add_reference_star", { path: sel });
+      syncScene(sc);
+      showToast("已将参考干声分析并点亮为星座节点");
     } catch (e) {
-      showToast(`参考干声加载失败: ${e}`, true);
+      showToast(`干声星添加失败: ${e}`, true);
     }
   };
 
-  const importModel = async () => {
-    const weight = await open({
+  const handleImportModelStar = async () => {
+    const sel = await open({
       multiple: false,
-      filters: [{ name: "Model Weight", extensions: ["pth", "onnx", "safetensors"] }],
+      filters: [{ name: "RVC Model", extensions: ["pth", "onnx", "safetensors"] }],
     });
-    if (typeof weight !== "string") return;
-    const baseName = weight.split(/[\\/]/).pop() ?? "Model";
-    const kind = baseName.toLowerCase().includes("roformer") || baseName.toLowerCase().includes("mdx")
-      ? "separator"
-      : baseName.toLowerCase().includes("rmvpe")
-        ? "f0"
-        : "rvc_v2";
+    if (typeof sel !== "string") return;
+    const name = sel.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "VoiceStar";
     try {
-      const rec = await invoke<ModelRecord>("import_voice_model", {
-        name: baseName.replace(/\.[^.]+$/, ""),
-        kind,
-        weightPath: weight,
+      const sc = await invoke<LivingScene>("import_model_star", {
+        name,
+        weightPath: sel,
         indexPath: null,
       });
-      setModels((prev) => [rec, ...prev]);
-      showToast(`已导入模型: ${rec.name}`);
+      syncScene(sc);
+      showToast(`神经音色星已挂载: ${name}`);
     } catch (e) {
-      showToast(`导入模型失败: ${e}`, true);
+      showToast(`模型星导入失败: ${e}`, true);
     }
   };
 
-  const handleResolveCharacter = async (query: string) => {
-    showToast(`正在检索并下载角色模型「${query}」...`);
+  const handleResolveCharacterStar = async (query: string) => {
+    showToast(`正在跨星域召唤角色「${query}」...`);
     try {
-      const rec = await invoke<ModelRecord>("resolve_character_model", { query });
-      setModels((prev) => [rec, ...prev.filter((m) => m.model_id !== rec.model_id)]);
-      setConfig((prev) => ({
-        ...prev,
-        pitch_method: "rmvpe",
-        voice_target: {
-          kind: "rvc_model",
-          model_id: rec.model_id,
-          index_rate: prev.index_rate,
-          protect: prev.protect,
-        },
-      }));
-      showToast(`已挂载 48 kHz 角色模型: ${rec.name}`);
+      const sc = await invoke<LivingScene>("resolve_character_star", { query });
+      syncScene(sc);
+      showToast(`角色星已点亮并开启流式结晶: ${query}`);
     } catch (e) {
-      showToast(`角色模型获取失败: ${e}`, true);
+      showToast(`角色召唤失败: ${e}`, true);
     }
   };
 
-  const runPipeline = async () => {
-    if (!project) return;
-    setIsRunning(true);
-    try {
-      const updated = await invoke<ProjectSummary>("run_cover_pipeline", { config });
-      syncProject(updated);
-      const b = await invoke<BootstrapState>("get_bootstrap_state");
-      setHardware(b.hardware);
-      setCacheStats(b.cache_stats);
-      showToast(
-        `母带生成完成 · ${updated.artifacts.master_loudness?.integrated_lufs.toFixed(1) ?? "--"} LUFS · ${updated.artifacts.master_true_peak_dbtp?.toFixed(2) ?? "--"} dBTP`
-      );
-    } catch (e) {
-      showToast(`管线执行中断: ${e}`, true);
-    } finally {
-      setIsRunning(false);
-    }
-  };
-
-  const handleExport = async (
-    outputPath: string,
-    format: ExportBitDepth,
-    targetSampleRate: number,
-    exportStems: boolean
-  ): Promise<ExportResult> => {
-    return invoke<ExportResult>("export_master_audio", {
-      req: { outputPath, format, targetSampleRate, exportStems },
-    });
-  };
+  const activeActor =
+    scene?.actors.find((a) => a.actor_id === selectedActorId) ?? scene?.actors[0] ?? null;
 
   return (
-    <div className="veora-shell">
-      <TransportBar
-        title={project?.title ?? ""}
-        meter={meter}
-        monitorMode={config.mix_params.monitor_mode}
-        loopEnabled={loopEnabled}
-        hardware={hardware}
-        drawerOpen={drawerOpen}
-        canExport={Boolean(project?.artifacts.master_blob)}
-        onPlayToggle={() =>
-          invoke(meter.is_playing ? "transport_pause" : "transport_play").catch(() => undefined)
-        }
-        onStop={() => invoke("transport_stop").catch(() => undefined)}
-        onLoopToggle={() => {
-          const next = !loopEnabled;
-          setLoopEnabled(next);
-          invoke("transport_set_loop", {
-            enabled: next,
-            startSec: 0,
-            endSec: meter.duration_seconds,
-          }).catch(() => undefined);
-        }}
-        onMonitorChange={handleMonitorChange}
-        onToggleDrawer={() => setDrawerOpen((o) => !o)}
-        onOpenExport={() => setExportOpen(true)}
-      />
-
-      {recoveries.map((rec) => (
-        <div key={rec.job_id} className="recovery-banner">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <RotateCcw size={14} color="#e89b3c" />
-            <span>
-              检测到上次异常中断任务 <strong>{rec.project_title}</strong>（已提交检查点:{" "}
-              {rec.completed_stages.join(", ") || "无"}）
+    <div className="obs-shell">
+      {/* Top Living Observatory Bar */}
+      <header className="obs-topbar">
+        <div className="obs-brand">
+          <div className="obs-brand-orb" />
+          <span>VEORA</span>
+          <span className="obs-tag cyan">v2 Living Engine</span>
+          {scene && (
+            <span style={{ color: "var(--ink-secondary)", fontWeight: 400, marginLeft: 4 }}>
+              {scene.title}
             </span>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              className="primary"
-              onClick={async () => {
-                setIsRunning(true);
-                try {
-                  const p = await invoke<ProjectSummary>("resume_interrupted_job", {
-                    jobId: rec.job_id,
-                    projectId: rec.project_id,
-                  });
-                  syncProject(p);
-                  setRecoveries((prev) => prev.filter((r) => r.job_id !== rec.job_id));
-                  showToast("已从 SQLite WAL 检查点无损续算完成");
-                } catch (e) {
-                  showToast(`恢复失败: ${e}`, true);
-                } finally {
-                  setIsRunning(false);
-                }
-              }}
-            >
-              一键断点续算
-            </button>
-            <button
-              className="ghost"
-              onClick={() => {
-                invoke("dismiss_recovery", { jobId: rec.job_id }).catch(() => undefined);
-                setRecoveries((prev) => prev.filter((r) => r.job_id !== rec.job_id));
-              }}
-            >
-              忽略
-            </button>
-          </div>
+          )}
         </div>
-      ))}
 
-      <main className="workspace-body">
-        <div className="main-stage">
-          <WaveformStage
-            project={project}
-            playheadSeconds={meter.playhead_seconds}
-            monitorMode={config.mix_params.monitor_mode}
-            onSeek={(sec) => invoke("transport_seek", { seconds: sec }).catch(() => undefined)}
-            onPickSong={pickSong}
-            onLoadDemo={loadDemo}
-          />
-          <VoiceTargetDock
-            project={project}
-            models={models}
-            config={config}
-            isRunning={isRunning}
-            stageStates={stageStates}
-            onConfigChange={setConfig}
-            onPickReference={pickReference}
-            onImportModel={importModel}
-            onResolveCharacter={handleResolveCharacter}
-            onRunPipeline={runPipeline}
-            onCancelPipeline={() => invoke("cancel_pipeline").catch(() => undefined)}
-          />
-        </div>
-      </main>
-
-      {drawerOpen && (
-        <section className="pro-drawer">
-          <div className="pro-tabs">
-            <div className="segmented">
-              <button className={proTab === "pitch" ? "active" : ""} onClick={() => setProTab("pitch")}>
-                <AudioLines size={12} />
-                音高精修台 (F0)
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            className="cta-cyan"
+            disabled={!scene}
+            onClick={() => invoke(meter.is_playing ? "scene_pause" : "scene_play").catch(() => undefined)}
+          >
+            {meter.is_playing ? <Pause size={12} /> : <Play size={12} />}
+            {meter.is_playing ? "Pause" : "Play"}
+          </button>
+          <button disabled={!scene} onClick={() => invoke("scene_stop").catch(() => undefined)}>
+            <Square size={11} />
+          </button>
+          <button
+            className={loopEnabled ? "pill-active" : ""}
+            disabled={!scene}
+            onClick={() => {
+              const next = !loopEnabled;
+              setLoopEnabled(next);
+              invoke("scene_set_loop", {
+                enabled: next,
+                startSec: 0,
+                endSec: scene?.duration_seconds ?? 0,
+              }).catch(() => undefined);
+            }}
+          >
+            <Repeat size={11} />
+          </button>
+          <span className="mono" style={{ minWidth: 86, textAlign: "center", fontSize: 11.5 }}>
+            {fmtTime(meter.playhead_seconds)} / {fmtTime(scene?.duration_seconds ?? 0)}
+          </span>
+          {scene && (
+            <div className="obs-seg">
+              <button
+                className={scene.monitor_mode === "living_stage" ? "active" : ""}
+                onClick={() => handleMonitorMode("living_stage")}
+              >
+                Living Stage
               </button>
-              <button className={proTab === "mix" ? "active" : ""} onClick={() => setProTab("mix")}>
-                <Sliders size={12} />
-                混音母带台 (R128)
+              <button
+                className={scene.monitor_mode === "original" ? "active" : ""}
+                onClick={() => handleMonitorMode("original")}
+              >
+                Original
               </button>
-              <button className={proTab === "models" ? "active" : ""} onClick={() => setProTab("models")}>
-                <Cpu size={12} />
-                模型 / 显存 / 缓存
+              <button
+                className={scene.monitor_mode === "actors_only" ? "active" : ""}
+                onClick={() => handleMonitorMode("actors_only")}
+              >
+                Actors
+              </button>
+              <button
+                className={scene.monitor_mode === "world_only" ? "active" : ""}
+                onClick={() => handleMonitorMode("world_only")}
+              >
+                World
               </button>
             </div>
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              按 P 折叠 · Space 播放/暂停 · 1-4 瞬切原唱/翻唱/干声/伴奏
-            </span>
+          )}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button onClick={pickSong} disabled={loading}>
+            <FolderOpen size={12} /> 载入歌曲
+          </button>
+          <button onClick={() => setLabOpen(true)}>
+            <Sliders size={12} /> Acoustics Lab
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      {!scene || !activeActor ? (
+        <main className="obs-empty">
+          <div className="obs-brand-orb" style={{ width: 52, height: 52 }} />
+          <h1>活体声学表演引擎 · Living Acoustic Observatory</h1>
+          <p>
+            忘掉音轨、参数墙和进度条。拖入任意歌曲，Veora 将它原子化为呼吸乐句，
+            让你在 3D 物理双耳声场中拖动歌者、在引力音色星图间融合多重声线、
+            用指尖雕塑声门张力与泪腔气声，并通过自然语言导演指令瞬间重塑整场演出——
+            播放永不中断，神经结晶在耳边实时显影。
+          </p>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button className="cta-cyan" onClick={launchDemo} disabled={loading}>
+              <Sparkles size={14} /> {loading ? "正在原子化声场..." : "启动 Obsidian 演示声场"}
+            </button>
+            <button onClick={pickSong} disabled={loading}>
+              <FolderOpen size={14} /> 导入本地歌曲
+            </button>
           </div>
-          <div className="pro-content">
-            {proTab === "pitch" && (
-              <PitchEditorCanvas
-                project={project}
-                config={config}
-                isRunning={isRunning}
-                onConfigChange={setConfig}
-                onCommitPitchEdits={(edits) => {
-                  invoke<ProjectSummary>("update_pitch_edits", { edits })
-                    .then(syncProject)
-                    .catch((e) => showToast(`音高保存失败: ${e}`, true));
-                }}
-                onResetPitch={(semitones) => {
-                  invoke<ProjectSummary>("reset_pitch_edits", { semitones })
-                    .then(syncProject)
-                    .catch((e) => showToast(`音高重置失败: ${e}`, true));
-                }}
-                onRerenderVc={runPipeline}
+        </main>
+      ) : (
+        <>
+          <div className="obs-arena">
+            <AcousticStageCanvas
+              scene={scene}
+              meter={meter}
+              selectedActorId={activeActor.actor_id}
+              onSelectActor={setSelectedActorId}
+              onMoveActor={handleMoveActor}
+              onChangeVenue={(venue: AcousticVenueParams) => {
+                setScene((prev) => (prev ? { ...prev, venue } : prev));
+                invoke("update_scene_venue", { venue }).catch(() => undefined);
+              }}
+              onSummonActor={(harmony: HarmonyRole, name: string) => {
+                invoke<LivingScene>("summon_scene_actor", { name, harmony, position: null })
+                  .then((sc) => {
+                    syncScene(sc);
+                    showToast(`已召唤声部「${name}」进入声场`);
+                  })
+                  .catch((e) => showToast(`${e}`, true));
+              }}
+              onRemoveActor={(id) => {
+                invoke<LivingScene>("remove_scene_actor", { actorId: id })
+                  .then(syncScene)
+                  .catch((e) => showToast(`${e}`, true));
+              }}
+              onToggleMute={(id, muted) => {
+                invoke<LivingScene>("toggle_actor_mute_solo", { actorId: id, muted, solo: null })
+                  .then(syncScene)
+                  .catch(() => undefined);
+              }}
+            />
+
+            <div className="obs-right-col">
+              <VoiceConstellationCanvas
+                scene={scene}
+                actor={activeActor}
+                onMoveTimbre={handleMoveTimbre}
+                onAddReferenceStar={handleAddReferenceStar}
+                onImportModelStar={handleImportModelStar}
+                onResolveCharacterStar={handleResolveCharacterStar}
               />
-            )}
-            {proTab === "mix" && (
-              <MixMasterConsole
-                params={config.mix_params}
-                meter={meter}
-                onChange={handleMixChange}
-              />
-            )}
-            {proTab === "models" && (
-              <ModelsPipelinePanel
-                project={project}
-                models={models}
-                hardware={hardware}
-                cacheStats={cacheStats}
-                onImportModel={importModel}
-                onSetVramBudget={(mb) => {
-                  invoke<HardwareStatus>("set_vram_budget", { maxVramMb: mb })
-                    .then(setHardware)
+
+              <GlottalExpressionPad
+                actor={activeActor}
+                scale={scene.scale}
+                onUpdateExpression={handleUpdateExpression}
+                onUpdateHarmony={(actorId, harmony, gainDb) => {
+                  invoke<LivingScene>("update_actor_harmony", {
+                    actorId,
+                    harmony,
+                    gainDb: gainDb ?? null,
+                  })
+                    .then(syncScene)
                     .catch(() => undefined);
                 }}
-                onPurgeVram={() => {
-                  invoke<HardwareStatus>("purge_vram")
-                    .then((h) => {
-                      setHardware(h);
-                      showToast("已释放推理显存缓存");
-                    })
-                    .catch(() => undefined);
-                }}
-                onGcCache={() => {
-                  invoke<CacheStats>("gc_blob_cache")
-                    .then((s) => {
-                      setCacheStats(s);
-                      showToast("已清理未引用 .vblob 缓存");
-                    })
-                    .catch(() => undefined);
-                }}
               />
-            )}
+            </div>
           </div>
-        </section>
+
+          <PhraseRibbonCanvas
+            scene={scene}
+            actor={activeActor}
+            meter={meter}
+            onSeek={(sec) => invoke("scene_seek", { seconds: sec }).catch(() => undefined)}
+            onPrioritizePhrase={(phraseIdx) => {
+              invoke("prioritize_phrase_crystallize", { phraseIdx }).catch(() => undefined);
+              showToast(`优先流式结晶第 #${phraseIdx + 1} 呼吸乐句`);
+            }}
+            onSculptRibbon={(layer, points, commit) => {
+              invoke<LivingScene>("sculpt_phrase_ribbon", {
+                layer,
+                points,
+                commitCrystallize: commit,
+              })
+                .then(syncScene)
+                .catch(() => undefined);
+            }}
+          />
+        </>
       )}
 
-      {exportOpen && project && (
-        <ExportModal
-          project={project}
-          onClose={() => setExportOpen(false)}
-          onExport={handleExport}
+      {/* Semantic Director Command Bar */}
+      <DirectorCommandBar
+        isRecording={isRecording}
+        hasGestures={(scene?.gestures.length ?? 0) > 0}
+        onDirect={handleDirection}
+        onToggleRecord={toggleRecord}
+        onClearGestures={() => {
+          invoke<LivingScene>("clear_gesture_automation")
+            .then((sc) => {
+              syncScene(sc);
+              showToast("已清除录制的手势自动化轨迹");
+            })
+            .catch(() => undefined);
+        }}
+      />
+
+      {labOpen && scene && (
+        <AcousticsLabDrawer
+          scene={scene}
+          meter={meter}
+          hardware={hardware}
+          cacheStats={cacheStats}
+          onClose={() => setLabOpen(false)}
+          onUpdateMaster={(settings) => {
+            invoke<LivingScene>("update_scene_master_settings", settings)
+              .then(syncScene)
+              .catch(() => undefined);
+          }}
+          onSetVramBudget={(mb) => {
+            invoke<HardwareStatus>("set_vram_budget", { maxVramMb: mb })
+              .then(setHardware)
+              .catch(() => undefined);
+          }}
+          onPurgeVram={() => {
+            invoke<HardwareStatus>("purge_vram")
+              .then((h) => {
+                setHardware(h);
+                showToast("已释放 Warm GPU 显存缓存");
+              })
+              .catch(() => undefined);
+          }}
+          onGcCache={() => {
+            invoke<CacheStats>("gc_blob_cache")
+              .then((s) => {
+                setCacheStats(s);
+                showToast("已清理未引用 .vblob 缓存");
+              })
+              .catch(() => undefined);
+          }}
+          onExportAudio={async (outputPath, format: ExportBitDepth, targetSampleRate, exportStems) => {
+            try {
+              const res = await invoke<ExportResult>("export_living_scene_audio", {
+                req: { outputPath, format, targetSampleRate, exportStems },
+              });
+              showToast(
+                `母带已导出 (${res.integrated_lufs.toFixed(1)} LUFS · ${res.true_peak_dbtp.toFixed(2)} dBTP · ${res.stem_paths.length} 分轨)`
+              );
+            } catch (e) {
+              showToast(`导出失败: ${e}`, true);
+            }
+          }}
+          onExportVideo={async (outputMp4Path, aspectRatio) => {
+            try {
+              const res = await invoke<VideoExportResult>("export_living_scene_video", {
+                outputMp4Path,
+                aspectRatio,
+                coverImagePath: null,
+              });
+              showToast(`MP4 已渲染 (${res.width}×${res.height}, ${res.duration_seconds.toFixed(1)}s)`);
+            } catch (e) {
+              showToast(`视频渲染失败: ${e}`, true);
+            }
+          }}
         />
       )}
 
-      {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
+      {toast && <div className={`obs-toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
     </div>
   );
 }
+
 export default App;

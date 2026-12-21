@@ -610,6 +610,7 @@ impl PipelineOrchestrator {
         let dr_model = find_model_path("dereverb");
         let dr_fp = Self::sha256_str(&[
             "de_reverb",
+            "karaoke-rescue-v1",
             &raw_vocal_hash,
             &format!("{:.3}", project.config.dereverb_strength),
             if project.config.gate_enabled { "gate1" } else { "gate0" },
@@ -765,6 +766,7 @@ impl PipelineOrchestrator {
             &lead_dry_hash,
             &f0_edit_hash,
             &voice_target_json,
+            if project.config.auto_transpose { "auto_oct1" } else { "auto_oct0" },
             &format!(
                 "{:.2}:{:.3}:{:.3}:{:.3}",
                 project.config.semitones,
@@ -1271,6 +1273,7 @@ impl PipelineOrchestrator {
                 target_f0_shm_path: tf0_slab.path().to_string_lossy().into_owned(),
                 hop_samples: F0_HOP_SAMPLES,
                 semitones: cfg.semitones,
+                auto_transpose: cfg.auto_transpose,
                 index_rate,
                 protect,
                 formant_shift,

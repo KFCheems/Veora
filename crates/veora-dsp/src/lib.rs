@@ -6,39 +6,60 @@
 pub mod alignment;
 pub mod buffer;
 pub mod codec;
+pub mod constellation;
 pub mod dynamics;
 pub mod eq;
+pub mod expression;
 pub mod fft_meter;
 pub mod gate;
 pub mod limiter;
+pub mod live_pitch;
 pub mod loudness;
 pub mod mixer;
 pub mod morph;
+pub mod phrase;
 pub mod pitch;
 pub mod resampler;
 pub mod reverb;
+pub mod scene_mixer;
+pub mod spatial;
 pub mod stem_dsp;
 
 pub use alignment::{align_sub_sample_gcc_phat, apply_fractional_shift, AlignmentResult, DelayLine};
 pub use buffer::{AudioBuffer, HygieneReport};
 pub use codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
+pub use constellation::{
+    builtin_voice_archetypes, compute_constellation_weights, extract_voice_fingerprint,
+    morph_vocal_constellation, ArchetypeStarSpec, VoiceFingerprint, CEPSTRAL_BINS,
+};
 pub use dynamics::{
     DeEsserParams, PocketDuckerParams, SidechainPocketDucker, SplitBandDeEsser, VocalCompressor,
     VocalCompressorParams,
 };
 pub use eq::{EqBandParams, EqBandType, ParametricEq4Band};
+pub use expression::{ExpressionParams, GlottalExpressionProcessor};
 pub use fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter};
 pub use gate::{GateParams, VocalHysteresisGate};
 pub use limiter::{measure_true_peak_dbtp, TruePeakLimiter};
+pub use live_pitch::LivePitchShifter;
 pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
 pub use mixer::{
     compute_auto_vocal_match_gain_db, render_master_offline, MasteringMixer, MixRackParams,
     MonitorMode,
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
+pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, MusicalMode, PhraseSegment};
 pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
 pub use resampler::{resample_buffer, PolyphaseSincResampler};
 pub use reverb::{HadamardFdnReverb, ReverbParams};
+pub use scene_mixer::{
+    render_scene_offline, ActorLiveTelemetry, ActorRuntimeState, HarmonyRole, LivingSceneMixer,
+    SceneMonitorMode, SceneRuntimeAudio, MAX_SCENE_ACTORS, TILE_CROSSFADE_FRAMES,
+};
+pub use spatial::{
+    compute_image_source_rays, AcousticVenueParams, BinauralActorSpatializer, EarlyReflectionRay,
+    StagePosition, VenuePreset,
+};
 pub use stem_dsp::{dereverb_and_harmony_dsp, separate_stems_dsp, DeReverbResult, StemSeparationResult};
 
 /// Canonical workstation sample rate (Hz).

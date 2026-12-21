@@ -106,6 +106,8 @@ pub struct PipelineConfig {
     pub gate_enabled: bool,
     pub pitch_method: String, // "rmvpe" | "fcpe" | "yin_fft"
     pub semitones: f32,
+    #[serde(default)]
+    pub auto_transpose: bool,
     pub index_rate: f32,
     pub protect: f32,
     pub formant_shift: f32,
@@ -122,6 +124,7 @@ impl Default for PipelineConfig {
             gate_enabled: true,
             pitch_method: "rmvpe".to_string(),
             semitones: 0.0,
+            auto_transpose: false,
             index_rate: 0.65,
             protect: 0.33,
             formant_shift: 1.0,

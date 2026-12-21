@@ -135,11 +135,11 @@ impl BiquadState {
     }
 }
 
-/// Default studio crystal-clear ("通透") vocal 4-band EQ curve:
+/// Default studio balanced vocal 4-band EQ curve:
 /// Band 0: 100 Hz 24 dB/oct HPF (clean sub-bass rumble)
-/// Band 1: 280 Hz -2.5 dB Q=1.3 (clear boxy low-mid mud)
-/// Band 2: 3.6 kHz +2.4 dB Q=1.0 (crisp presence & articulation)
-/// Band 3: 10.5 kHz +2.8 dB Q=0.65 (silky transparent air)
+/// Band 1: 280 Hz -1.5 dB Q=1.2 (clear boxy low-mid mud without thinning)
+/// Band 2: 3.4 kHz +0.6 dB Q=1.0 (gentle presence without harshness)
+/// Band 3: 11.0 kHz +1.4 dB Q=0.65 (smooth transparent air without shrillness)
 pub fn default_vocal_eq_bands() -> [EqBandParams; 4] {
     [
         EqBandParams {
@@ -153,21 +153,21 @@ pub fn default_vocal_eq_bands() -> [EqBandParams; 4] {
             enabled: true,
             band_type: EqBandType::Peak,
             freq_hz: 280.0,
-            gain_db: -2.5,
-            q: 1.3,
+            gain_db: -1.5,
+            q: 1.2,
         },
         EqBandParams {
             enabled: true,
             band_type: EqBandType::Peak,
-            freq_hz: 3600.0,
-            gain_db: 2.4,
+            freq_hz: 3400.0,
+            gain_db: 0.6,
             q: 1.0,
         },
         EqBandParams {
             enabled: true,
             band_type: EqBandType::HighShelf,
-            freq_hz: 10500.0,
-            gain_db: 2.8,
+            freq_hz: 11000.0,
+            gain_db: 1.4,
             q: 0.65,
         },
     ]

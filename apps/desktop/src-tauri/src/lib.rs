@@ -7,8 +7,8 @@ use std::time::Duration;
 use commands::AppState;
 use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
-use veora_audio::RealtimeAudioEngine;
-use veora_core::{default_data_dir, resolve_worker_dir, PipelineOrchestrator};
+use veora_audio::{LivingSceneAudioEngine, RealtimeAudioEngine};
+use veora_core::{default_data_dir, resolve_worker_dir, PipelineOrchestrator, SceneDirector};
 use veora_dsp::MixRackParams;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -27,12 +27,13 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
             let dev_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../worker");
             let worker_dir = resolve_worker_dir(resource_dir.as_deref(), Some(&dev_worker), &data_dir);
-            tracing::info!("Veora data_dir={} worker_dir={}", data_dir.display(), worker_dir.display());
+            tracing::info!("Veora v2 data_dir={} worker_dir={}", data_dir.display(), worker_dir.display());
 
             let orch = Arc::new(
                 PipelineOrchestrator::open(&data_dir, &worker_dir)
                     .expect("initialize Veora PipelineOrchestrator"),
             );
+            let director = Arc::new(SceneDirector::new(Arc::clone(&orch)));
             let recoveries = orch.detect_crash_recovery().unwrap_or_default();
             if !recoveries.is_empty() {
                 tracing::info!(
@@ -42,13 +43,19 @@ pub fn run() {
             }
 
             let audio = Arc::new(RealtimeAudioEngine::new(MixRackParams::default(), false));
+            let scene_audio = Arc::new(LivingSceneAudioEngine::new(false));
             let orch_bg = Arc::clone(&orch);
+            let dir_bg = Arc::clone(&director);
             let audio_bg = Arc::clone(&audio);
+            let scene_audio_bg = Arc::clone(&scene_audio);
 
             app.manage(AppState {
                 orch,
+                director,
                 audio,
+                scene_audio,
                 active_project_id: Mutex::new(None),
+                active_scene_id: Mutex::new(None),
                 pending_recoveries: Mutex::new(recoveries),
             });
 
@@ -63,15 +70,27 @@ pub fn run() {
                 }
             });
 
-            // Forward 60 Hz real-time telemetry snapshots (never blocks audio thread).
+            // Forward live Dual-Reality phrase tile crystallization updates.
+            let mut tile_rx = dir_bg.subscribe_tiles();
+            let h_tile = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(evt) = tile_rx.recv().await {
+                    let _ = h_tile.emit("veora://tile-update", evt);
+                }
+            });
+
+            // Forward 60 Hz real-time telemetry snapshots (never blocks audio threads).
             let h_meter = handle.clone();
             let audio_meter = Arc::clone(&audio_bg);
+            let scene_meter = Arc::clone(&scene_audio_bg);
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(16));
                 loop {
                     ticker.tick().await;
                     let snap = audio_meter.poll_meter();
                     let _ = h_meter.emit("veora://meters", snap);
+                    let sc_snap = scene_meter.poll_meter();
+                    let _ = h_meter.emit("veora://scene-meters", sc_snap);
                 }
             });
 
@@ -80,6 +99,7 @@ pub fn run() {
         .on_window_event(move |window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 if let Some(state) = window.try_state::<AppState>() {
+                    state.director.cancel_crystallization();
                     let w = Arc::clone(&state.orch.worker);
                     tauri::async_runtime::spawn(async move {
                         w.shutdown().await;
@@ -113,6 +133,35 @@ pub fn run() {
             commands::export_master_audio,
             commands::resolve_character_model,
             commands::export_music_video,
+            // Veora v2 Living Acoustic Observatory commands
+            commands::get_living_bootstrap,
+            commands::load_song_scene,
+            commands::load_demo_scene,
+            commands::add_reference_star,
+            commands::import_model_star,
+            commands::resolve_character_star,
+            commands::move_actor_stage,
+            commands::move_actor_timbre,
+            commands::update_actor_expression,
+            commands::update_actor_harmony,
+            commands::toggle_actor_mute_solo,
+            commands::summon_scene_actor,
+            commands::remove_scene_actor,
+            commands::update_scene_venue,
+            commands::set_scene_monitor_mode,
+            commands::update_scene_master_settings,
+            commands::sculpt_phrase_ribbon,
+            commands::prioritize_phrase_crystallize,
+            commands::apply_scene_direction,
+            commands::record_gesture_keyframes,
+            commands::clear_gesture_automation,
+            commands::scene_play,
+            commands::scene_pause,
+            commands::scene_stop,
+            commands::scene_seek,
+            commands::scene_set_loop,
+            commands::export_living_scene_audio,
+            commands::export_living_scene_video,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Veora desktop workstation");

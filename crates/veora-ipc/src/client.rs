@@ -23,8 +23,9 @@ type IpcStream = TcpStream;
 
 use crate::protocol::{
     DeReverbResultIpc, HardwareInfo, JsonRpcFrame, JsonRpcRequest, ModelInspection,
-    PitchExtractResultIpc, ProgressEvent, ResolvedCharacter, SeparateResult, VoiceConvertRequest,
-    VoiceConvertResultIpc,
+    PhraseTileRequest, PhraseTileResultIpc, PitchExtractResultIpc, ProgressEvent,
+    ResolvedCharacter, SeparateResult, VoiceConvertRequest, VoiceConvertResultIpc,
+    VoiceStarAnalysis,
 };
 use crate::IpcError;
 
@@ -433,6 +434,25 @@ impl InferenceClient {
     ) -> Result<VoiceConvertResultIpc, IpcError> {
         self.call("run_voice_convert", serde_json::to_value(req)?)
             .await
+    }
+
+    pub async fn synthesize_phrase_tile(
+        &self,
+        req: &PhraseTileRequest,
+    ) -> Result<PhraseTileResultIpc, IpcError> {
+        self.call("synthesize_phrase_tile", serde_json::to_value(req)?)
+            .await
+    }
+
+    pub async fn analyze_voice_star(
+        &self,
+        input_shm_path: &Path,
+    ) -> Result<VoiceStarAnalysis, IpcError> {
+        self.call(
+            "analyze_voice_star",
+            serde_json::json!({ "input_shm_path": input_shm_path.to_string_lossy() }),
+        )
+        .await
     }
 
     pub async fn shutdown(&self) {

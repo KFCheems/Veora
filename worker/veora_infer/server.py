@@ -26,6 +26,7 @@ from veora_infer.shm_bridge import (
     read_shm_array,
     write_shm_array,
 )
+from veora_infer.tile_engine import WarmTileEngine, analyze_voice_star
 from veora_infer.vram_governor import VramGovernor
 
 LEN_STRUCT = struct.Struct(">I")
@@ -38,6 +39,7 @@ class WorkerServer:
         self.socket_path = socket_path
         self.tcp_addr = tcp_addr
         self.governor = VramGovernor()
+        self.tile_engine = WarmTileEngine(self.governor)
         self.cancelled_jobs: set[str] = set()
         self.stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -89,7 +91,11 @@ class WorkerServer:
         if method == "set_vram_budget":
             return self.governor.set_budget_mb(int(params.get("max_vram_mb", 4096)))
         if method == "purge_vram":
+            self.tile_engine.evict_all()
             return self.governor.evict_all()
+        if method == "analyze_voice_star":
+            audio, sr, _ = read_shm_array(params["input_shm_path"], verify_crc=False)
+            return await asyncio.to_thread(analyze_voice_star, audio, sr)
         if method == "inspect_model":
             return inspect_model_file(params["path"])
         if method == "resolve_character_model":
@@ -99,6 +105,7 @@ class WorkerServer:
             self.cancelled_jobs.add(str(params.get("job_id", "")))
             return {"ok": True}
         if method == "shutdown":
+            self.tile_engine.evict_all()
             self.governor.evict_all()
             self.stop_event.set()
             return {"ok": True}
@@ -203,6 +210,7 @@ class WorkerServer:
                 target_f0=tgt_f0,
                 hop_samples=int(params.get("hop_samples", 480)),
                 semitones=float(params.get("semitones", 0.0)),
+                auto_transpose=bool(params.get("auto_transpose", False)),
                 index_rate=float(params.get("index_rate", 0.5)),
                 protect=float(params.get("protect", 0.33)),
                 formant_shift=float(params.get("formant_shift", 1.0)),
@@ -218,6 +226,41 @@ class WorkerServer:
             self.governor.evict_all()
             return {
                 "converted_vocal": conv_ref,
+                "backend": backend,
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                "warnings": warnings,
+            }
+
+        if method == "synthesize_phrase_tile":
+            t0 = time.perf_counter()
+            vocal, sr, _ = read_shm_array(params["vocal_shm_path"], verify_crc=False)
+            src_f0, _, _ = read_shm_array(params["source_f0_shm_path"], verify_crc=False)
+            tgt_f0, _, _ = read_shm_array(params["target_f0_shm_path"], verify_crc=False)
+            keep_warm = bool(params.get("keep_warm", True))
+            cb = lambda f, msg: self._emit_progress_sync(loop, writer, job_id, "voice_convert", f, msg)  # noqa: E731
+            tile_wav, backend, warnings = await asyncio.to_thread(
+                self.tile_engine.synthesize_phrase_tile,
+                vocal=vocal,
+                sample_rate=sr,
+                source_f0=src_f0,
+                target_f0=tgt_f0,
+                hop_samples=int(params.get("hop_samples", 480)),
+                stars=list(params.get("stars") or []),
+                expression=dict(params.get("expression") or {}),
+                index_rate=float(params.get("index_rate", 0.60)),
+                protect=float(params.get("protect", 0.33)),
+                formant_shift=float(params.get("formant_shift", 1.0)),
+                force_dsp=bool(params.get("force_dsp", False)),
+                keep_warm=keep_warm,
+                progress_cb=cb,
+                cancel_check=cancel_check,
+            )
+            tile_ref = write_shm_array(tile_wav, sr, LAYOUT_PLANAR_AUDIO_F32, prefix="veora_tile")
+            if not keep_warm:
+                self.tile_engine.evict_all()
+                self.governor.evict_all()
+            return {
+                "tile_audio": tile_ref,
                 "backend": backend,
                 "elapsed_ms": int((time.perf_counter() - t0) * 1000),
                 "warnings": warnings,

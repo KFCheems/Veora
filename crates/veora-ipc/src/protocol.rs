@@ -99,6 +99,8 @@ pub struct VoiceConvertRequest {
     pub target_f0_shm_path: String,
     pub hop_samples: usize,
     pub semitones: f32,
+    #[serde(default)]
+    pub auto_transpose: bool,
     pub index_rate: f32,
     pub protect: f32,
     pub formant_shift: f32,
@@ -116,6 +118,56 @@ pub struct VoiceConvertResultIpc {
     pub backend: String,
     pub elapsed_ms: u64,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceStarBlendSpec {
+    pub id: String,
+    pub kind: String, // "rvc_model" | "reference" | "archetype"
+    pub weight: f32,
+    pub formant_shift: f32,
+    #[serde(default)]
+    pub model_path: Option<String>,
+    #[serde(default)]
+    pub index_path: Option<String>,
+    #[serde(default)]
+    pub contentvec_path: Option<String>,
+    #[serde(default)]
+    pub cepstral_env: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhraseTileRequest {
+    pub job_id: String,
+    pub vocal_shm_path: String,
+    pub source_f0_shm_path: String,
+    pub target_f0_shm_path: String,
+    pub hop_samples: usize,
+    pub stars: Vec<VoiceStarBlendSpec>,
+    pub expression: serde_json::Value,
+    pub index_rate: f32,
+    pub protect: f32,
+    pub formant_shift: f32,
+    pub force_dsp: bool,
+    pub keep_warm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhraseTileResultIpc {
+    pub tile_audio: ShmRef,
+    pub backend: String,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceStarAnalysis {
+    pub brightness_x: f32,
+    pub register_y: f32,
+    pub median_midi: Option<f32>,
+    pub centroid_hz: f32,
+    pub breathiness: f32,
+    pub cepstral_env: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

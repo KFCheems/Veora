@@ -8,10 +8,12 @@
 pub mod backend;
 pub mod engine;
 pub mod meters;
+pub mod scene_engine;
 
 pub use backend::AudioBackendKind;
 pub use engine::{LoadedStems, RealtimeAudioEngine};
 pub use meters::MeterSnapshot;
+pub use scene_engine::{LivingSceneAudioEngine, SceneMeterSnapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {

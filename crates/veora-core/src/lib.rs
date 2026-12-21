@@ -5,10 +5,13 @@
 //! - Model registry & inspector + studio acoustic demo fixture generator
 
 pub mod blob_store;
+pub mod conductor;
 pub mod dag;
 pub mod db;
+pub mod director;
 pub mod fixtures;
 pub mod models;
+pub mod scene;
 pub mod types;
 pub mod video;
 pub mod waveform;
@@ -17,10 +20,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use blob_store::{BlobMeta, BlobStore};
+pub use conductor::{apply_direction, sample_gesture_automation};
 pub use dag::PipelineOrchestrator;
 pub use db::StateDb;
+pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
 pub use models::ModelManager;
+pub use scene::*;
 pub use types::*;
 pub use video::{render_music_video, VideoExportRequest, VideoExportResult};
 pub use waveform::build_waveform_peaks;
