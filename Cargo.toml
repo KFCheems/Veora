@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/veora-dsp",
-    "crates/veora-ipc",
+    "crates/veora-nn",
     "crates/veora-audio",
     "crates/veora-core",
     "crates/veora-cli",
@@ -35,7 +35,7 @@ libloading = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 veora-dsp = { path = "crates/veora-dsp" }
-veora-ipc = { path = "crates/veora-ipc" }
+veora-nn = { path = "crates/veora-nn" }
 veora-audio = { path = "crates/veora-audio" }
 veora-core = { path = "crates/veora-core" }
 
@@ -46,4 +46,7 @@ codegen-units = 1
 panic = "abort"
 
 [profile.dev.package.veora-dsp]
+opt-level = 2
+
+[profile.dev.package.veora-nn]
 opt-level = 2

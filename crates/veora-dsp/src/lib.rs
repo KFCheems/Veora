@@ -53,12 +53,13 @@ pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
 pub use resampler::{resample_buffer, PolyphaseSincResampler};
 pub use reverb::{HadamardFdnReverb, ReverbParams};
 pub use scene_mixer::{
-    render_scene_offline, ActorLiveTelemetry, ActorRuntimeState, HarmonyRole, LivingSceneMixer,
-    SceneMonitorMode, SceneRuntimeAudio, MAX_SCENE_ACTORS, TILE_CROSSFADE_FRAMES,
+    render_scene_offline, ActorLiveTelemetry, ActorRuntimeState, GesturePointRuntime, HarmonyRole,
+    LivingSceneMixer, SceneMonitorMode, SceneRenderOutput, SceneRuntimeAudio, MAX_SCENE_ACTORS,
+    TILE_CROSSFADE_FRAMES,
 };
 pub use spatial::{
-    compute_image_source_rays, AcousticVenueParams, BinauralActorSpatializer, EarlyReflectionRay,
-    StagePosition, VenuePreset,
+    compute_image_source_rays, AcousticVenueParams, BinauralActorSpatializer, ChoreographyMode,
+    EarlyReflectionRay, StagePosition, VenuePreset,
 };
 pub use stem_dsp::{dereverb_and_harmony_dsp, separate_stems_dsp, DeReverbResult, StemSeparationResult};
 

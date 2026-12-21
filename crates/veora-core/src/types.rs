@@ -27,10 +27,10 @@ impl StageId {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Ingest => "前级体检与重采样",
-            Self::Separate => "人声伴奏分离",
+            Self::Separate => "双分辨率人声伴奏分离",
             Self::DeReverb => "去混响与静音门",
             Self::PitchExtract => "音高曲线提取",
-            Self::VoiceConvert => "歌声转换与相位对齐",
+            Self::VoiceConvert => "原生神经 HNM 合成",
             Self::MixMaster => "混音母带与真峰值限幅",
         }
     }
@@ -67,23 +67,14 @@ pub struct StageProgressEvent {
     pub backend: String,
     pub message: String,
     pub cache_hit: bool,
-    pub vram_used_mb: u64,
-    pub vram_total_mb: u64,
     pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VoiceTargetConfig {
-    RvcModel {
-        model_id: String,
-        index_rate: f32,
-        protect: f32,
-    },
-    SeedVcReference {
-        reference_blob: String,
-        diffusion_steps: u32,
-        cfg_rate: f32,
+    NativeCapsule {
+        capsule_path: String,
     },
     AcousticMorph {
         reference_blob: Option<String>,
@@ -104,17 +95,13 @@ impl Default for VoiceTargetConfig {
 pub struct PipelineConfig {
     pub dereverb_strength: f32,
     pub gate_enabled: bool,
-    pub pitch_method: String, // "rmvpe" | "fcpe" | "yin_fft"
+    pub pitch_method: String,
     pub semitones: f32,
-    #[serde(default)]
-    pub auto_transpose: bool,
     pub index_rate: f32,
     pub protect: f32,
     pub formant_shift: f32,
     pub voice_target: VoiceTargetConfig,
     pub mix_params: MixRackParams,
-    #[serde(default)]
-    pub force_dsp: bool,
 }
 
 impl Default for PipelineConfig {
@@ -122,15 +109,13 @@ impl Default for PipelineConfig {
         Self {
             dereverb_strength: 0.55,
             gate_enabled: true,
-            pitch_method: "rmvpe".to_string(),
+            pitch_method: "yin_fft".to_string(),
             semitones: 0.0,
-            auto_transpose: false,
             index_rate: 0.65,
-            protect: 0.33,
+            protect: 0.35,
             formant_shift: 1.0,
             voice_target: VoiceTargetConfig::default(),
             mix_params: MixRackParams::default(),
-            force_dsp: false,
         }
     }
 }
@@ -139,7 +124,6 @@ impl Default for PipelineConfig {
 pub struct WaveformPeaks {
     pub num_bins: usize,
     pub duration_seconds: f64,
-    /// Interleaved `(min, max)` normalized `[-1.0, 1.0]` values flattened to length `num_bins * 2`.
     pub min_max: Vec<f32>,
 }
 
@@ -161,7 +145,6 @@ pub struct PitchContourData {
     pub hop_samples: usize,
     pub original_f0_hz: Vec<f32>,
     pub confidence: Vec<f32>,
-    /// User-editable target F0 curve (already transposed by `semitones` or brushed directly).
     pub edited_f0_hz: Vec<f32>,
     pub source_median_midi: Option<f32>,
     pub recommended_semitones: i32,
@@ -223,7 +206,7 @@ pub struct ProjectSummary {
 pub struct ModelRecord {
     pub model_id: String,
     pub name: String,
-    pub kind: String, // "rvc_v2" | "separator" | "dereverb" | "f0" | "contentvec" | "seed_vc"
+    pub kind: String, // "vvoice" | "safetensors"
     pub weight_path: String,
     pub index_path: Option<String>,
     pub sha256: String,
@@ -269,16 +252,14 @@ pub struct CacheStats {
     pub total_bytes: u64,
 }
 
+/// Pure-native runtime telemetry (zero Python, zero PyTorch, zero external daemon).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareStatus {
     pub backend: String,
     pub device_name: String,
-    pub vram_total_mb: u64,
-    pub vram_used_mb: u64,
-    pub vram_budget_mb: u64,
+    pub cpu_threads: usize,
+    pub simd_profile: String,
+    pub capsule_count: usize,
+    pub capsule_total_bytes: u64,
     pub audio_backend: String,
-    pub worker_connected: bool,
-    pub has_torch: bool,
-    pub has_onnxruntime: bool,
-    pub has_faiss: bool,
 }

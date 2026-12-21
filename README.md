@@ -1,66 +1,42 @@
-# Veora v2 — Living Acoustic Performance Engine
+# Veora v2 — 100% Pure-Native Living Acoustic Engine
 
-Veora v2 reinvents vocal creation from first principles as a **Living Acoustic Observatory** built with **Rust + Tauri v2 + React 19 + PyTorch (ROCm/CUDA)**. Instead of tracks, parameter walls, and blocking progress bars, Veora atomizes songs into breath-bounded phrases and lets you direct voices, emotion, harmony, timbre, and 3D binaural space live while neural synthesis crystallizes seamlessly mid-playback.
+A zero-dependency, single-binary **Living Acoustic Performance Engine** built purely in **Rust + Tauri v2 + React 19**. No Python. No PyTorch. No `pip`/`uv`. No multi-GB model environments.
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system blueprint.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the complete pure-native system blueprint.
 
-## What's New in v2 (`v2-next`)
+## Highlights
 
-- **Dual-Reality Live Engine**: 0 ms lock-free physical DSP (`LivePitchShifter` + `GlottalExpressionProcessor` + `BinauralActorSpatializer`) paired with playhead-prioritized streaming neural tile crystallization hot-swapped via `ArcSwap` with 15 ms raised-cosine crossfading.
-- **3D Acoustic Stage & Binaural Wavefield**: Place up to 8 vocal actors inside 6 physical venues (`Booth`, `Studio`, `Hall`, `Cathedral`, `Arena`, `Void`) with Woodworth-Schlosberg ITD/ILD, air absorption, proximity bass, 6-wall image-source reflections, and shared 8-ch Walsh-Hadamard FDN diffusion.
-- **Voice Constellation**: Position RVC v2 models, reference dry vocals, and 4 built-in physical archetypes in a continuous acoustic timbre starfield; drag an actor's Identity Orb to morph and phase-align multi-star hybrids.
-- **Semantic Director & Gesture Automation**: Shape performances with natural Chinese/English commands (`"高潮泪腔爆发 + 左侧三度和声 + 玻璃教堂"`) or record live stage/expression gestures directly.
-- **Breath-Bounded Phrase Ribbon & Scale Lock**: Krumhansl-Schmuckler 24-key detection locks diatonic harmonies (`+3rd`, `-3rd`, `+5th`, `±8va`, `Whisper`) to the song's key.
-- **Studio RVC v2 Fidelity & Multi-Register Pipeline**: Cross-gender ContentVec guide pre-shift (`>= +5 st`) with voiced log-F0 smoothing, Karaoke Lead-Preservation Rescue Guard (prevents `mel_band_roformer_karaoke` from stripping distorted/layered lead vocals), and Dual-Register Adaptive Octave Lock (`--transpose auto`) with breath-snapped switching and harmonic glitch folding.
-
-## Workspace Layout
-
-- `crates/veora-dsp` — Pure-Rust, zero-allocation 48 kHz DSP, codecs, phrase atomization, 3D binaural spatializer, glottal expression, live pitch shifter, Voice Constellation, and `LivingSceneMixer`.
-- `crates/veora-ipc` — 64-byte aligned `/dev/shm` slab transport + UDS/TCP JSON-RPC 2.0 client.
-- `crates/veora-audio` — Lock-free `LivingSceneAudioEngine` (and legacy `RealtimeAudioEngine`).
-- `crates/veora-core` — `.vblob` mmap store, SQLite WAL state, `SceneDirector`, Semantic Conductor, 6-stage DAG orchestrator, and FFmpeg MP4 renderer.
-- `crates/veora-cli` — `veora` CLI (`direct`, `produce`, `train`, `characters`).
-- `apps/desktop` — Tauri v2 + React 19 + High-DPI Canvas Living Acoustic Observatory UI.
-- `worker/veora_infer` — Isolated Python daemon with `WarmTileEngine`, `VramGovernor`, BS-RoFormer, RMVPE, RVC v2 synthesis & TITAN-48k training.
+- **On-Device Voice DNA Forging (`crates/veora-nn`)**: Drop any 5–30 s vocal or song clip and distill a CRC32-verified **~62 KB `.vvoice` Neural Voice DNA Capsule** in under 1 second on CPU via pure-Rust AdamW backpropagation.
+- **Neural Harmonic-Plus-Noise (HNM) Synthesis**: Phase-continuous 56-harmonic glottal synthesis blended directly in neural latent space across multiple Voice Stars, preserving crisp human consonants and breaths.
+- **Create From Void & Live Keyboard Singing**: Open a zero-input sanctuary and sculpt melodies directly on the phrase ribbon — or play keys `A–K` live through the active 3D venue acoustics.
+- **3D Binaural Stage & Autonomous Choreography**: Place up to 8 vocal actors across 6 physical venues (`Booth`, `Studio`, `Hall`, `Cathedral`, `Arena`, `Void`) with live `Static / Orbit / Sway / Surge` motion and inline gesture automation playback.
+- **Semantic Director**: Direct performances with natural Chinese/English commands (`"高潮泪腔爆发 + 左侧三度和声 + 玻璃教堂 + 环绕轨道"`).
+- **Standalone Native Binaries**: Release packages contain only the native executable and installers — zero runtime setup required.
 
 ## Build & Verify
 
 ```bash
+pnpm --dir apps/desktop run build
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-uv run --project worker pytest -v
-pnpm --dir apps/desktop run build
 cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
-cargo build --release --locked -p veora-cli
+cargo build --release -p veora-cli
 ```
 
 ## CLI Usage
 
-### Direct a Living Acoustic Scene (`veora direct`)
-
 ```bash
-./target/release/veora direct \
-  --demo \
-  --direction "高潮泪腔爆发 + 左侧三度和声 + 玻璃教堂" \
-  --dsp-only \
-  --output-dir "./outputs/living_scene"
-```
+# Forge a portable ~62 KB .vvoice Neural Voice DNA Capsule
+./target/release/veora forge --input vocal.wav --name MyStar --output mystar.vvoice
 
-Pass `--song <path|url|query>` and repeatable `--character <alias|hf://...|model.pth>` (omitting `--dsp-only`) for full warm GPU RVC v2 crystallization and multi-star spatial mastering.
+# Inspect a .vvoice capsule or .safetensors header
+./target/release/veora inspect mystar.vvoice
 
-### Legacy Batch Cover (`veora produce`) & Training (`veora train`)
+# Direct a Living Acoustic Scene (demo / void / local song)
+./target/release/veora direct --demo --direction "高潮泪腔爆发 + 左侧三度和声 + 玻璃教堂 + 环绕轨道" --output-dir ./outputs/demo
+./target/release/veora direct --void --venue cathedral --output-dir ./outputs/void
+./target/release/veora direct --song song.wav --voice mystar.vvoice --output-dir ./outputs/song
 
-```bash
-ROCR_VISIBLE_DEVICES=0 ./target/release/veora produce \
-  --song "<local audio | URL | query>" \
-  --character "<alias | hf://owner/repo/subdir | /path/to/model.pth>" \
-  --transpose auto \
-  --target-lufs -11.0 \
-  --output-dir "./outputs/cover"
-
-ROCR_VISIBLE_DEVICES=0 ./target/release/veora train \
-  --input "<dry vocal or song directory>" \
-  --name "<ModelName>" \
-  --output-dir "./outputs/trained_models/<ModelName>" \
-  --separate-vocals --epochs 80 --batch-size 16
+# Legacy 6-stage pure-native cover pipeline
+./target/release/veora produce --song song.wav --voice mystar.vvoice --output-dir ./outputs/cover
 ```

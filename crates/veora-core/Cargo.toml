@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 veora-dsp.workspace = true
-veora-ipc.workspace = true
+veora-nn.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 crc32fast.workspace = true

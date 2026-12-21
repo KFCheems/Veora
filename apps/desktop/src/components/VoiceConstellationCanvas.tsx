@@ -1,27 +1,26 @@
-import { useEffect, useRef, useState } from "react";
-import { Search, Sparkles, Upload } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { Download, Sparkles, Upload } from "lucide-react";
 import type { LivingScene, SceneActor } from "../types";
 
 interface Props {
   scene: LivingScene;
   actor: SceneActor;
   onMoveTimbre: (actorId: string, x: number, y: number, commit: boolean) => void;
-  onAddReferenceStar: () => void;
-  onImportModelStar: () => void;
-  onResolveCharacterStar: (query: string) => void;
+  onForgeVoiceStar: () => void;
+  onImportVvoiceStar: () => void;
+  onExportVvoiceStar: (starId: string, starName: string) => void;
 }
 
 export function VoiceConstellationCanvas({
   scene,
   actor,
   onMoveTimbre,
-  onAddReferenceStar,
-  onImportModelStar,
-  onResolveCharacterStar,
+  onForgeVoiceStar,
+  onImportVvoiceStar,
+  onExportVvoiceStar,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingRef = useRef(false);
-  const [query, setQuery] = useState("");
 
   useEffect(() => {
     let raf = 0;
@@ -41,7 +40,6 @@ export function VoiceConstellationCanvas({
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, w, h);
 
-          // Deep nebula backdrop
           const g = ctx.createRadialGradient(w * 0.65, h * 0.35, 10, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
           g.addColorStop(0, "rgba(155, 123, 247, 0.14)");
           g.addColorStop(0.55, "rgba(12, 18, 29, 0.6)");
@@ -49,7 +47,6 @@ export function VoiceConstellationCanvas({
           ctx.fillStyle = g;
           ctx.fillRect(0, 0, w, h);
 
-          // Subtle coordinate axes (Brightness X / Register Y)
           ctx.strokeStyle = "rgba(154,178,214,0.08)";
           ctx.lineWidth = 1;
           ctx.beginPath();
@@ -73,10 +70,8 @@ export function VoiceConstellationCanvas({
             x: 22 + nx * (w - 44),
             y: h - 22 - ny * (h - 44),
           });
-
           const orbPt = toPx(actor.timbre_x, actor.timbre_y);
 
-          // Weighted gravitational energy tethers from Actor Orb to active Stars
           for (const sw of actor.star_weights) {
             const star = scene.stars.find((s) => s.star_id === sw.star_id);
             if (!star) continue;
@@ -91,11 +86,10 @@ export function VoiceConstellationCanvas({
             ctx.globalAlpha = 1;
           }
 
-          // Render every Voice Star node
           for (const star of scene.stars) {
             const sp = toPx(star.x, star.y);
             const wt = actor.star_weights.find((wItem) => wItem.star_id === star.star_id)?.weight ?? 0;
-            const r = star.kind === "rvc_model" ? 9 : star.kind === "reference" ? 8 : 6;
+            const r = star.kind === "distilled_neural" ? 9 : star.kind === "imported_capsule" ? 8.5 : 6;
             const halo = ctx.createRadialGradient(sp.x, sp.y, 1, sp.x, sp.y, r * 3.2);
             halo.addColorStop(0, star.color);
             halo.addColorStop(1, "rgba(0,0,0,0)");
@@ -110,7 +104,7 @@ export function VoiceConstellationCanvas({
             ctx.beginPath();
             ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
             ctx.fill();
-            if (star.kind === "rvc_model") {
+            if (star.kind !== "archetype") {
               ctx.strokeStyle = "#ffffff";
               ctx.lineWidth = 1.4;
               ctx.stroke();
@@ -123,7 +117,6 @@ export function VoiceConstellationCanvas({
             ctx.fillText(`${star.name}${pct}`, sp.x, sp.y - r - 5);
           }
 
-          // Render draggable Actor Identity Orb
           ctx.beginPath();
           ctx.arc(orbPt.x, orbPt.y, 11, 0, Math.PI * 2);
           ctx.fillStyle = actor.color;
@@ -134,7 +127,7 @@ export function VoiceConstellationCanvas({
           ctx.fillStyle = "#06090d";
           ctx.font = "700 8px JetBrains Mono, monospace";
           ctx.textAlign = "center";
-          ctx.fillText("ID", orbPt.x, orbPt.y + 3);
+          ctx.fillText("DNA", orbPt.x, orbPt.y + 3);
         }
       }
       raf = requestAnimationFrame(draw);
@@ -145,27 +138,28 @@ export function VoiceConstellationCanvas({
 
   const ptrToNorm = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const nx = (e.clientX - rect.left - 22) / Math.max(1, rect.width - 44);
-    const ny = 1 - (e.clientY - rect.top - 22) / Math.max(1, rect.height - 44);
     return {
-      x: Math.max(0.02, Math.min(0.98, nx)),
-      y: Math.max(0.02, Math.min(0.98, ny)),
+      x: Math.max(0.02, Math.min(0.98, (e.clientX - rect.left - 22) / Math.max(1, rect.width - 44))),
+      y: Math.max(0.02, Math.min(0.98, 1 - (e.clientY - rect.top - 22) / Math.max(1, rect.height - 44))),
     };
   };
+
+  const primaryStar =
+    scene.stars.find((s) => s.star_id === actor.star_weights[0]?.star_id) ?? scene.stars[0];
 
   return (
     <section className="obs-card">
       <div className="obs-card-head">
         <div className="obs-card-title">
           <Sparkles size={12} color="#9b7bf7" />
-          Voice Constellation
+          Voice DNA Constellation
         </div>
         <div style={{ display: "flex", gap: 4 }}>
-          <button onClick={onAddReferenceStar} title="导入参考干声为星节点">
-            <Upload size={11} /> 干声星
+          <button className="pill-active" onClick={onForgeVoiceStar} title="用任意干声/音频在 1 秒内纯原生蒸馏训练 ~62KB .vvoice 神经音色 DNA">
+            <Sparkles size={11} /> 锻造 DNA
           </button>
-          <button onClick={onImportModelStar} title="导入 RVC v2 .pth 为神经星">
-            <Upload size={11} /> .pth
+          <button onClick={onImportVvoiceStar} title="导入便携 .vvoice 神经音色胶囊">
+            <Upload size={11} /> .vvoice
           </button>
         </div>
       </div>
@@ -194,31 +188,20 @@ export function VoiceConstellationCanvas({
         />
       </div>
 
-      <div className="const-footer">
-        <input
-          type="text"
-          style={{ flex: 1 }}
-          placeholder="召唤角色星 (kkr / kasumi / hf://...)"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && query.trim()) {
-              onResolveCharacterStar(query.trim());
-              setQuery("");
-            }
-          }}
-        />
-        <button
-          className="pill-active"
-          onClick={() => {
-            if (query.trim()) {
-              onResolveCharacterStar(query.trim());
-              setQuery("");
-            }
-          }}
-        >
-          <Search size={11} /> 召唤
-        </button>
+      <div className="const-footer" style={{ justifyContent: "space-between" }}>
+        <span className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+          {primaryStar
+            ? `${primaryStar.name} · ${(primaryStar.capsule_bytes / 1024).toFixed(0)} KB · vib ${primaryStar.natural_vibrato_hz.toFixed(1)}Hz`
+            : "拖拽光球融合多重声线"}
+        </span>
+        {primaryStar && (
+          <button
+            onClick={() => onExportVvoiceStar(primaryStar.star_id, primaryStar.name)}
+            title="导出当前主导星为便携 .vvoice 神经胶囊"
+          >
+            <Download size={10} /> 导出胶囊
+          </button>
+        )}
       </div>
     </section>
   );

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 veora-core.workspace = true
 veora-dsp.workspace = true
+veora-nn.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

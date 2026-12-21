@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { Cpu, Download, Film, Trash2, X } from "lucide-react";
+import { Cpu, Download, FileJson, Film, X } from "lucide-react";
 import type {
   CacheStats,
   ExportBitDepth,
@@ -21,10 +21,9 @@ interface Props {
     master_target_lufs?: number;
     true_peak_ceiling_dbtp?: number;
   }) => void;
-  onSetVramBudget: (mb: number) => void;
-  onPurgeVram: () => void;
   onGcCache: () => void;
   onExportAudio: (path: string, format: ExportBitDepth, sampleRate: number, stems: boolean) => Promise<void>;
+  onExportCapsuleJson: (path: string) => Promise<void>;
   onExportVideo: (path: string, aspect: "9:16" | "16:9") => Promise<void>;
 }
 
@@ -35,10 +34,9 @@ export function AcousticsLabDrawer({
   cacheStats,
   onClose,
   onUpdateMaster,
-  onSetVramBudget,
-  onPurgeVram,
   onGcCache,
   onExportAudio,
+  onExportCapsuleJson,
   onExportVideo,
 }: Props) {
   const fftRef = useRef<HTMLCanvasElement | null>(null);
@@ -88,6 +86,20 @@ export function AcousticsLabDrawer({
     }
   };
 
+  const triggerCapsuleExport = async () => {
+    const dest = await save({
+      defaultPath: `${scene.title}.veora.json`,
+      filters: [{ name: "Veora Scene Capsule", extensions: ["json"] }],
+    });
+    if (!dest) return;
+    setBusy(true);
+    try {
+      await onExportCapsuleJson(dest);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const triggerVideoExport = async () => {
     const dest = await save({
       defaultPath: `${scene.title}_living_stage.mp4`,
@@ -109,7 +121,7 @@ export function AcousticsLabDrawer({
           <div>
             <div style={{ fontWeight: 700, fontSize: 15 }}>Acoustics Lab & Mastering Vault</div>
             <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-              EBU R128 · 4× True Peak · Warm GPU Residency · Lossless Export
+              100% Pure-Native Rust · Zero Python · EBU R128 · 4× True Peak
             </div>
           </div>
           <button onClick={onClose}>
@@ -187,29 +199,25 @@ export function AcousticsLabDrawer({
           <div className="lab-section-title">
             <span>
               <Cpu size={11} style={{ marginRight: 4 }} />
-              Warm GPU & Blob Store
+              Native Neural Engine
             </span>
-            <span className="mono" style={{ color: hardware?.worker_connected ? "#46d6c9" : "#f0a34b" }}>
-              {hardware?.backend ?? "offline"}
-            </span>
+            <span className="obs-tag cyan" style={{ fontSize: 9.5 }}>Zero Python</span>
           </div>
           <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-            {hardware?.device_name ?? "Worker idle"} · VRAM {hardware?.vram_used_mb ?? 0}/{hardware?.vram_total_mb ?? 0} MB
+            {hardware?.device_name ?? "Native CPU"}
+          </div>
+          <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+            .vvoice 胶囊库: {hardware?.capsule_count ?? 0} 个 · {((hardware?.capsule_total_bytes ?? 0) / 1024).toFixed(1)} KB
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button onClick={() => onSetVramBudget(8192)}>8 GB 预算</button>
-            <button onClick={() => onSetVramBudget(16384)}>16 GB 预算</button>
-            <button onClick={onPurgeVram}>
-              <Trash2 size={11} /> 释放显存
-            </button>
             <button onClick={onGcCache}>
-              清理缓存 ({cacheStats.blob_count} · {(cacheStats.total_bytes / 1_048_576).toFixed(1)} MB)
+              清理音频缓存 ({cacheStats.blob_count} · {(cacheStats.total_bytes / 1_048_576).toFixed(1)} MB)
             </button>
           </div>
         </div>
 
         <div className="lab-section">
-          <div className="lab-section-title">Lossless Master & Spatial Stems</div>
+          <div className="lab-section-title">Lossless Master & Portable Capsules</div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
             <select value={fmt} onChange={(e) => setFmt(e.target.value as ExportBitDepth)}>
               <option value="wav24">WAV 24-bit TPDF</option>
@@ -228,7 +236,9 @@ export function AcousticsLabDrawer({
           <button className="cta-cyan" onClick={triggerAudioExport} disabled={busy}>
             <Download size={12} /> {busy ? "正在母带渲染..." : "导出无损母带"}
           </button>
-
+          <button onClick={triggerCapsuleExport} disabled={busy}>
+            <FileJson size={12} /> 导出便携场景胶囊 (.veora.json)
+          </button>
           <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
             <select value={aspect} onChange={(e) => setAspect(e.target.value as "9:16" | "16:9")} style={{ flex: 1 }}>
               <option value="9:16">9:16 竖屏 MV</option>

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -6,8 +6,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 use veora_dsp::fft_meter::SPECTRUM_BANDS;
 use veora_dsp::{
-    linear_to_db, ActorLiveTelemetry, AudioBuffer, LivingSceneMixer, SceneRuntimeAudio,
-    INTERNAL_SAMPLE_RATE,
+    linear_to_db, ActorLiveTelemetry, AudioBuffer, HadamardFdnReverb, LivingSceneMixer,
+    ReverbParams, SceneRuntimeAudio, INTERNAL_SAMPLE_RATE,
 };
 
 use crate::backend::{start_audio_stream, AudioBackendKind, AudioStreamHandle};
@@ -77,6 +77,9 @@ pub struct LivingSceneAudioEngine {
     playhead_frame: Arc<AtomicU64>,
     loop_start_frame: Arc<AtomicU64>,
     loop_end_frame: Arc<AtomicU64>,
+    /// Lock-free live keyboard vocal synth voice (0 ms response, plays even when transport paused).
+    live_note_freq_bits: Arc<AtomicU32>,
+    live_note_gate: Arc<AtomicBool>,
     backend_kind: AudioBackendKind,
     _stream: Mutex<AudioStreamHandle>,
     meter_rx: Mutex<Consumer<SceneMeterSnapshot>>,
@@ -94,6 +97,8 @@ impl LivingSceneAudioEngine {
         let playhead_frame = Arc::new(AtomicU64::new(0));
         let loop_start_frame = Arc::new(AtomicU64::new(0));
         let loop_end_frame = Arc::new(AtomicU64::new(0));
+        let live_note_freq_bits = Arc::new(AtomicU32::new(261.63_f32.to_bits()));
+        let live_note_gate = Arc::new(AtomicBool::new(false));
 
         let (mut meter_tx, meter_rx) = RingBuffer::<SceneMeterSnapshot>::new(64);
         let (garbage_tx, garbage_rx) = RingBuffer::<Arc<SceneRuntimeAudio>>::new(64);
@@ -104,8 +109,14 @@ impl LivingSceneAudioEngine {
         let rt_playhead = Arc::clone(&playhead_frame);
         let rt_loop_start = Arc::clone(&loop_start_frame);
         let rt_loop_end = Arc::clone(&loop_end_frame);
+        let rt_note_freq = Arc::clone(&live_note_freq_bits);
+        let rt_note_gate = Arc::clone(&live_note_gate);
 
         let mut mixer = LivingSceneMixer::new(INTERNAL_SAMPLE_RATE, -1.0);
+        let mut live_reverb = HadamardFdnReverb::new(INTERNAL_SAMPLE_RATE);
+        let mut live_phase = [0.0_f32; 8];
+        let mut live_env = 0.0_f32;
+        let mut live_smooth_freq = 261.63_f32;
         let mut backend_label = if force_null_backend {
             AudioBackendKind::NullClock.label().to_string()
         } else {
@@ -119,13 +130,58 @@ impl LivingSceneAudioEngine {
                 let frame_count = out_interleaved.len() / 2;
                 let is_playing = rt_playing.load(Ordering::Acquire);
                 let active_guard = rt_scene.load();
+                let gate_on = rt_note_gate.load(Ordering::Acquire);
+                let target_note_hz = f32::from_bits(rt_note_freq.load(Ordering::Acquire)).clamp(65.0, 1200.0);
+
+                // Helper rendering zero-allocation live formant vocal keyboard synth through venue reverb.
+                let mut mix_live_note = |ol: &mut f32, or: &mut f32, decay_s: f32| {
+                    let target_e = if gate_on { 0.24_f32 } else { 0.0_f32 };
+                    live_env += (target_e - live_env) * if gate_on { 0.004 } else { 0.0012 };
+                    live_smooth_freq += (target_note_hz - live_smooth_freq) * 0.008;
+                    if live_env > 1.0e-4 {
+                        let mut s = 0.0_f32;
+                        for (h, ph) in live_phase.iter_mut().enumerate() {
+                            let k = (h + 1) as f32;
+                            *ph = (*ph + 2.0 * std::f32::consts::PI * live_smooth_freq * k / INTERNAL_SAMPLE_RATE as f32)
+                                % (2.0 * std::f32::consts::PI);
+                            let formant_w = if h == 0 { 0.55 } else if h == 1 { 0.42 } else if h == 2 { 0.28 } else { 0.14 / k };
+                            s += ph.sin() * formant_w;
+                        }
+                        let mut rl = s * live_env;
+                        let mut rr = rl;
+                        let rparams = ReverbParams {
+                            enabled: true,
+                            pre_delay_ms: 22.0,
+                            decay_seconds: decay_s,
+                            damping: 0.30,
+                            mix: 0.28,
+                            size: 1.05,
+                        };
+                        live_reverb.process_stereo(&mut rl, &mut rr, &rparams);
+                        *ol = (*ol + rl).clamp(-0.88, 0.88);
+                        *or = (*or + rr).clamp(-0.88, 0.88);
+                    }
+                };
+
                 let Some(active_scene) = active_guard.as_ref() else {
-                    out_interleaved.fill(0.0);
+                    for f in 0..frame_count {
+                        let mut l = 0.0_f32;
+                        let mut r = 0.0_f32;
+                        mix_live_note(&mut l, &mut r, 1.4);
+                        out_interleaved[f * 2] = l;
+                        out_interleaved[f * 2 + 1] = r;
+                    }
                     return;
                 };
 
                 if !is_playing || active_scene.duration_frames == 0 {
-                    out_interleaved.fill(0.0);
+                    for f in 0..frame_count {
+                        let mut l = 0.0_f32;
+                        let mut r = 0.0_f32;
+                        mix_live_note(&mut l, &mut r, active_scene.venue.decay_seconds);
+                        out_interleaved[f * 2] = l;
+                        out_interleaved[f * 2 + 1] = r;
+                    }
                     return;
                 }
 
@@ -160,7 +216,8 @@ impl LivingSceneAudioEngine {
                             break;
                         }
                     }
-                    let (ol, or) = mixer.process_scene_frame(pos as usize, active_scene);
+                    let (mut ol, mut or) = mixer.process_scene_frame(pos as usize, active_scene);
+                    mix_live_note(&mut ol, &mut or, active_scene.venue.decay_seconds);
                     out_interleaved[f * 2] = ol;
                     out_interleaved[f * 2 + 1] = or;
                     peak_l = peak_l.max(ol.abs());
@@ -215,6 +272,8 @@ impl LivingSceneAudioEngine {
             playhead_frame,
             loop_start_frame,
             loop_end_frame,
+            live_note_freq_bits,
+            live_note_gate,
             backend_kind,
             _stream: Mutex::new(handle),
             meter_rx: Mutex::new(meter_rx),
@@ -326,6 +385,17 @@ impl LivingSceneAudioEngine {
 
     pub fn playhead_seconds(&self) -> f64 {
         self.playhead_frame.load(Ordering::Acquire) as f64 / INTERNAL_SAMPLE_RATE as f64
+    }
+
+    /// Trigger or release the 0 ms live keyboard formant vocal synthesizer voice.
+    pub fn trigger_live_note(&self, freq_hz: Option<f32>) {
+        if let Some(hz) = freq_hz {
+            self.live_note_freq_bits
+                .store(hz.clamp(65.0, 1200.0).to_bits(), Ordering::Release);
+            self.live_note_gate.store(true, Ordering::Release);
+        } else {
+            self.live_note_gate.store(false, Ordering::Release);
+        }
     }
 
     pub fn set_loop(&self, enabled: bool, start_sec: f64, end_sec: f64) {

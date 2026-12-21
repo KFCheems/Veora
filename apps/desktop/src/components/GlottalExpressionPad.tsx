@@ -7,7 +7,19 @@ interface Props {
   scale: DetectedScale;
   onUpdateExpression: (actorId: string, expr: ExpressionParams, commit: boolean) => void;
   onUpdateHarmony: (actorId: string, harmony: HarmonyRole, gainDb?: number) => void;
+  onTriggerNote: (freqHz: number | null) => void;
 }
+
+const SYNTH_KEYS: { note: string; key: string; hz: number }[] = [
+  { note: "C", key: "A", hz: 261.63 },
+  { note: "D", key: "S", hz: 293.66 },
+  { note: "E", key: "D", hz: 329.63 },
+  { note: "F", key: "F", hz: 349.23 },
+  { note: "G", key: "G", hz: 392.0 },
+  { note: "A", key: "H", hz: 440.0 },
+  { note: "B", key: "J", hz: 493.88 },
+  { note: "C5", key: "K", hz: 523.25 },
+];
 
 const HARMONY_CHIPS: { label: string; role: HarmonyRole }[] = [
   { label: "Lead", role: { kind: "lead" } },
@@ -19,7 +31,13 @@ const HARMONY_CHIPS: { label: string; role: HarmonyRole }[] = [
   { label: "Whisper", role: { kind: "whisper_double" } },
 ];
 
-export function GlottalExpressionPad({ actor, scale, onUpdateExpression, onUpdateHarmony }: Props) {
+export function GlottalExpressionPad({
+  actor,
+  scale,
+  onUpdateExpression,
+  onUpdateHarmony,
+  onTriggerNote,
+}: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingRef = useRef(false);
 
@@ -178,6 +196,21 @@ export function GlottalExpressionPad({ actor, scale, onUpdateExpression, onUpdat
                 </button>
               );
             })}
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 2 }}>
+            {SYNTH_KEYS.map((sk) => (
+              <button
+                key={sk.key}
+                style={{ padding: "3px 0", justifyContent: "center", fontSize: 9.5 }}
+                title={`实时发声 ${sk.note} (键盘 ${sk.key})`}
+                onPointerDown={() => onTriggerNote(sk.hz)}
+                onPointerUp={() => onTriggerNote(null)}
+                onPointerLeave={() => onTriggerNote(null)}
+              >
+                {sk.note}
+              </button>
+            ))}
           </div>
         </div>
       </div>

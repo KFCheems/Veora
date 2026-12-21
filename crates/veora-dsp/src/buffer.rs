@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{linear_to_db, DspError};
 
 /// Planar 32-bit floating-point audio buffer (`channels[ch][frame]`).
-/// Planar layout optimizes SIMD vectorization and zero-copy interop with `/dev/shm` and Python NumPy.
+/// Planar layout optimizes cache locality and SIMD auto-vectorization in pure Rust DSP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioBuffer {
     pub sample_rate: u32,

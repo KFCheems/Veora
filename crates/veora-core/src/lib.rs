@@ -1,8 +1,9 @@
-//! Veora core orchestration plane:
+//! Veora pure-native core orchestration plane:
 //! - Content-addressed immutable `.vblob` mmap audio cache (atomic write + CRC32)
 //! - SQLite WAL crash-recoverable state machine & checkpoint resumption
-//! - Deterministic SHA-256 6-stage DAG orchestrator with partial invalidation
-//! - Model registry & inspector + studio acoustic demo fixture generator
+//! - Deterministic SHA-256 6-stage pure-Rust DAG orchestrator with partial invalidation
+//! - Living Scene Director with parallel multi-core `veora-nn` HNM crystallization,
+//!   `.vvoice` DNA capsule forging, Void Creation, and Orbital Stage Choreography.
 
 pub mod blob_store;
 pub mod conductor;
@@ -16,8 +17,7 @@ pub mod types;
 pub mod video;
 pub mod waveform;
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub use blob_store::{BlobMeta, BlobStore};
 pub use conductor::{apply_direction, sample_gesture_automation};
@@ -31,7 +31,29 @@ pub use types::*;
 pub use video::{render_music_video, VideoExportRequest, VideoExportResult};
 pub use waveform::build_waveform_peaks;
 
-/// Cross-platform default persistent data directory for Veora projects, cache blobs, and worker venv.
+/// Detect native SIMD acceleration profile at compile/runtime.
+pub fn native_simd_profile() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "AVX-512 Native".to_string();
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "AVX2 + FMA Native".to_string();
+        }
+        "SSE4.2 / Scalar Native".to_string()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "ARM64 NEON Native".to_string()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        format!("{} Native", std::env::consts::ARCH)
+    }
+}
+
+/// Cross-platform default persistent data directory for Veora projects, cache blobs, and `.vvoice` capsules.
 pub fn default_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -75,177 +97,14 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
-fn dir_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".veora_write_probe_{}", std::process::id()));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn copy_py_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "__pycache__" || name_str == ".venv" {
-            continue;
-        }
-        let path = entry.path();
-        let target = dst.join(&name);
-        if path.is_dir() {
-            copy_py_tree(&path, &target)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("py") {
-            fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
-}
-
-fn stage_worker_sources(src: &Path, data_dir: &Path) -> std::io::Result<PathBuf> {
-    let dest = data_dir.join("worker");
-    let version = env!("CARGO_PKG_VERSION");
-    let stamp = dest.join(".veora-worker-version");
-    let already_current = stamp
-        .is_file()
-        .then(|| fs::read_to_string(&stamp).ok())
-        .flatten()
-        .is_some_and(|s| s.trim() == version)
-        && dest.join("veora_infer").is_dir();
-    if already_current {
-        return Ok(dest);
-    }
-
-    fs::create_dir_all(&dest)?;
-    for meta_file in ["pyproject.toml", "uv.lock"] {
-        let src_file = src.join(meta_file);
-        if src_file.is_file() {
-            fs::copy(&src_file, dest.join(meta_file))?;
-        }
-    }
-    copy_py_tree(&src.join("veora_infer"), &dest.join("veora_infer"))?;
-    fs::write(&stamp, version)?;
-    Ok(dest)
-}
-
-/// Resolve the Python `veora_infer` worker directory across dev repos, portable CLI archives,
-/// and read-only desktop app bundles (staging sources into `data_dir/worker` while preserving `.venv`).
-pub fn resolve_worker_dir(
-    resource_dir: Option<&Path>,
-    dev_worker_dir: Option<&Path>,
-    data_dir: &Path,
-) -> PathBuf {
-    if let Ok(explicit) = std::env::var("VEORA_WORKER_DIR") {
-        let p = PathBuf::from(explicit.trim());
-        if !p.as_os_str().is_empty() && p.is_dir() {
-            return p;
-        }
-    }
-
-    if let Some(dev) = dev_worker_dir {
-        if dev.join("veora_infer").is_dir() {
-            return dev.to_path_buf();
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let mut candidates = vec![exe_dir.join("worker")];
-            if let Some(parent) = exe_dir.parent() {
-                candidates.push(parent.join("worker"));
-            }
-            for cand in candidates {
-                if cand.join("veora_infer").is_dir() {
-                    if cand.join(".venv").is_dir() || dir_is_writable(&cand) {
-                        return cand;
-                    }
-                    match stage_worker_sources(&cand, data_dir) {
-                        Ok(staged) => return staged,
-                        Err(e) => {
-                            tracing::warn!(
-                                "failed to stage worker sources from {}: {e}",
-                                cand.display()
-                            );
-                            return cand;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(res) = resource_dir {
-        let bundled = res.join("worker");
-        if bundled.join("veora_infer").is_dir() {
-            match stage_worker_sources(&bundled, data_dir) {
-                Ok(staged) => return staged,
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to stage bundled worker sources from {}: {e}",
-                        bundled.display()
-                    );
-                    return bundled;
-                }
-            }
-        }
-    }
-
-    let cwd_worker = PathBuf::from("worker");
-    if cwd_worker.is_dir() {
-        return cwd_worker;
-    }
-
-    data_dir.join("worker")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_stage_worker_sources_preserves_venv_and_skips_pycache() {
-        let tmp = std::env::temp_dir().join(format!("veora_stage_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let src = tmp.join("bundle/worker");
-        let data_dir = tmp.join("data");
-        fs::create_dir_all(src.join("veora_infer/__pycache__")).unwrap();
-        fs::create_dir_all(src.join("veora_infer/models")).unwrap();
-        fs::write(src.join("pyproject.toml"), "[project]\nname='veora-infer'\n").unwrap();
-        fs::write(src.join("uv.lock"), "version = 1\n").unwrap();
-        fs::write(src.join("veora_infer/__init__.py"), "").unwrap();
-        fs::write(src.join("veora_infer/models/rvc_v2.py"), "# model\n").unwrap();
-        fs::write(src.join("veora_infer/__pycache__/junk.pyc"), b"junk").unwrap();
-
-        let existing_venv = data_dir.join("worker/.venv/marker");
-        fs::create_dir_all(existing_venv.parent().unwrap()).unwrap();
-        fs::write(&existing_venv, "keep-me").unwrap();
-
-        let staged = stage_worker_sources(&src, &data_dir).unwrap();
-        assert!(staged.join("pyproject.toml").is_file());
-        assert!(staged.join("uv.lock").is_file());
-        assert!(staged.join("veora_infer/models/rvc_v2.py").is_file());
-        assert!(!staged.join("veora_infer/__pycache__").exists());
-        assert_eq!(fs::read_to_string(&existing_venv).unwrap(), "keep-me");
-        assert_eq!(
-            fs::read_to_string(staged.join(".veora-worker-version")).unwrap(),
-            env!("CARGO_PKG_VERSION")
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_default_data_dir_non_empty() {
-        let dir = default_data_dir();
-        assert!(!dir.as_os_str().is_empty());
+    fn test_default_data_dir_and_simd_profile() {
+        assert!(!default_data_dir().as_os_str().is_empty());
+        assert!(!native_simd_profile().is_empty());
     }
 }
 
@@ -253,7 +112,7 @@ mod tests {
 pub enum CoreError {
     #[error("project not found: {0}")]
     ProjectNotFound(String),
-    #[error("model not found: {0}")]
+    #[error("model or capsule not found: {0}")]
     ModelNotFound(String),
     #[error("pipeline cancelled")]
     Cancelled,
@@ -263,8 +122,8 @@ pub enum CoreError {
     Db(#[from] rusqlite::Error),
     #[error("dsp error: {0}")]
     Dsp(#[from] veora_dsp::DspError),
-    #[error("ipc error: {0}")]
-    Ipc(#[from] veora_ipc::IpcError),
+    #[error("neural engine error: {0}")]
+    Nn(#[from] veora_nn::NnError),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io error: {0}")]

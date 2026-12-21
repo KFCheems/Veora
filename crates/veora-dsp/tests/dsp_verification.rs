@@ -479,10 +479,33 @@ fn test_constellation_weights_and_living_scene_render() {
         phrases: std::sync::Arc::new(phrases.clone()),
         tension_curve: std::sync::Arc::new(vec![0.2; frames / F0_HOP_SAMPLES]),
         breath_curve: std::sync::Arc::new(vec![0.1; frames / F0_HOP_SAMPLES]),
+        gestures: std::sync::Arc::new(vec![
+            GesturePointRuntime {
+                time_sec: 0.0,
+                actor_idx: 0,
+                x: -0.5,
+                y: 1.0,
+                z: 0.0,
+                tension: 0.0,
+                breath: 0.1,
+                body: 0.0,
+            },
+            GesturePointRuntime {
+                time_sec: 2.0,
+                actor_idx: 0,
+                x: 0.5,
+                y: 1.3,
+                z: 0.2,
+                tension: 0.6,
+                breath: 0.3,
+                body: -0.1,
+            },
+        ]),
         actors: vec![
             ActorRuntimeState {
                 actor_id: "lead".into(),
                 position: StagePosition { x: 0.0, y: 1.0, z: 0.0 },
+                choreography: ChoreographyMode::SlowOrbit,
                 gain_db: 1.5,
                 muted: false,
                 solo: false,
@@ -493,6 +516,7 @@ fn test_constellation_weights_and_living_scene_render() {
             ActorRuntimeState {
                 actor_id: "twin".into(),
                 position: StagePosition { x: -1.6, y: 1.9, z: 0.3 },
+                choreography: ChoreographyMode::ChorusSurge,
                 gain_db: -2.0,
                 muted: false,
                 solo: false,
@@ -502,6 +526,10 @@ fn test_constellation_weights_and_living_scene_render() {
             },
         ],
     };
+
+    let orbit_a = StagePosition { x: 1.0, y: 1.4, z: 0.0 }.animated(ChoreographyMode::SlowOrbit, 0.0, 0.5);
+    let orbit_b = StagePosition { x: 1.0, y: 1.4, z: 0.0 }.animated(ChoreographyMode::SlowOrbit, 2.5, 0.5);
+    assert!((orbit_a.x - orbit_b.x).abs() > 0.2, "SlowOrbit must move actor over time");
 
     let (master, _trim, stems) = render_scene_offline(&scene, true).unwrap();
     assert_eq!(master.num_frames(), frames);

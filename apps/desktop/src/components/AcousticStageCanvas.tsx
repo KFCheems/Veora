@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Plus, Trash2, Volume2, VolumeX } from "lucide-react";
+import { Orbit, Plus, Trash2, Volume2, VolumeX } from "lucide-react";
 import {
   harmonyLabel,
   VENUE_PRESETS,
   type AcousticVenueParams,
+  type ChoreographyMode,
   type HarmonyRole,
   type LivingScene,
   type SceneActor,
@@ -18,11 +19,20 @@ interface Props {
   selectedActorId: string;
   onSelectActor: (id: string) => void;
   onMoveActor: (id: string, pos: StagePosition, commit: boolean) => void;
+  onCycleChoreography: (id: string, mode: ChoreographyMode) => void;
   onChangeVenue: (venue: AcousticVenueParams) => void;
   onSummonActor: (harmony: HarmonyRole, name: string) => void;
   onRemoveActor: (id: string) => void;
   onToggleMute: (id: string, muted: boolean) => void;
 }
+
+const CHOREO_CYCLE: ChoreographyMode[] = ["static", "slow_orbit", "breathing_sway", "chorus_surge"];
+const CHOREO_LABELS: Record<ChoreographyMode, string> = {
+  static: "Static",
+  slow_orbit: "Orbit",
+  breathing_sway: "Sway",
+  chorus_surge: "Surge",
+};
 
 const SUMMON_OPTIONS: { label: string; harmony: HarmonyRole }[] = [
   { label: "+3rd 和声", harmony: { kind: "diatonic_third_up" } },
@@ -39,6 +49,7 @@ export function AcousticStageCanvas({
   selectedActorId,
   onSelectActor,
   onMoveActor,
+  onCycleChoreography,
   onChangeVenue,
   onSummonActor,
   onRemoveActor,
@@ -172,15 +183,32 @@ export function AcousticStageCanvas({
             ctx.setLineDash([]);
           }
 
-          // Render every Vocal Actor Orb + expanding live wavefront rings
+          // Render every Vocal Actor Orb at live choreographed coordinates + expanding wavefront rings
           const pulseBase = (time * 0.001) % 1;
           for (const actor of scene.actors) {
             const tel = meter.actors.find((t) => t.actor_id === actor.actor_id);
             const rms = tel?.rms_level ?? 0;
             const isNeural = tel?.is_neural_active ?? false;
-            const pt = stageToCanvas(actor.position, w, h);
+            const livePos: StagePosition =
+              tel && meter.is_playing
+                ? { x: tel.live_x, y: tel.live_y, z: tel.live_z }
+                : actor.position;
+            const pt = stageToCanvas(livePos, w, h);
+            const anchorPt = stageToCanvas(actor.position, w, h);
             const isSelected = actor.actor_id === selectedActorId;
             const baseR = (15 + (isSelected ? 4 : 0)) * (0.78 + 0.22 * pt.persp);
+
+            // Subtle orbital trajectory dashed ring when autonomous choreography is active
+            if (actor.choreography !== "static") {
+              ctx.save();
+              ctx.strokeStyle = actor.color;
+              ctx.globalAlpha = 0.22;
+              ctx.setLineDash([2, 4]);
+              ctx.beginPath();
+              ctx.ellipse(anchorPt.x, anchorPt.y, 26, 14, 0, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.restore();
+            }
 
             // Live expanding acoustic wavefront ripples
             if (!actor.muted && rms > 0.006) {
@@ -396,6 +424,18 @@ export function AcousticStageCanvas({
             <span className="mono" style={{ color: "var(--ink-muted)", fontSize: 10 }}>
               {harmonyLabel(a.harmony)}
             </span>
+            <button
+              style={{ padding: "1px 4px", border: "1px solid var(--hairline)", borderRadius: 4, background: "transparent", fontSize: 9.5 }}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                const idx = CHOREO_CYCLE.indexOf(a.choreography ?? "static");
+                onCycleChoreography(a.actor_id, CHOREO_CYCLE[(idx + 1) % CHOREO_CYCLE.length]);
+              }}
+              title="切换舞台自动走位编排 (Static / Orbit / Sway / Surge)"
+            >
+              <Orbit size={10} color={a.choreography !== "static" ? "#46d6c9" : "#7c889c"} />
+              {CHOREO_LABELS[a.choreography ?? "static"]}
+            </button>
             <button
               style={{ padding: "1px 3px", border: "none", background: "transparent" }}
               onClick={(ev) => {

@@ -248,7 +248,7 @@ export function PhraseRibbonCanvas({
           <Waves size={12} color="#46d6c9" />
           Living Phrase Ribbon · {scene.phrases.length} Breath Atoms
           <span className="obs-tag cyan">
-            {neuralCount}/{actor.tiles.length} Neural
+            {neuralCount}/{actor.tiles.length} HNM-NN
           </span>
         </div>
         <div className="obs-seg">

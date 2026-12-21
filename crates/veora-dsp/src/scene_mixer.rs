@@ -19,7 +19,9 @@ use crate::loudness::{measure_loudness, RealtimeLoudnessTracker};
 use crate::live_pitch::LivePitchShifter;
 use crate::phrase::{DetectedScale, PhraseSegment};
 use crate::reverb::{HadamardFdnReverb, ReverbParams};
-use crate::spatial::{AcousticVenueParams, BinauralActorSpatializer, StagePosition};
+use crate::spatial::{
+    AcousticVenueParams, BinauralActorSpatializer, ChoreographyMode, StagePosition,
+};
 use crate::{db_to_linear, AudioBuffer, DspError, F0_HOP_SAMPLES};
 
 pub const MAX_SCENE_ACTORS: usize = 8;
@@ -100,10 +102,24 @@ pub enum SceneMonitorMode {
     WorldOnly,
 }
 
+/// Allocation-free automation keyframe sampled directly inside the real-time audio callback.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GesturePointRuntime {
+    pub time_sec: f64,
+    pub actor_idx: usize,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub tension: f32,
+    pub breath: f32,
+    pub body: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActorRuntimeState {
     pub actor_id: String,
     pub position: StagePosition,
+    pub choreography: ChoreographyMode,
     pub gain_db: f32,
     pub muted: bool,
     pub solo: bool,
@@ -135,6 +151,7 @@ pub struct SceneRuntimeAudio {
     pub phrases: Arc<Vec<PhraseSegment>>,
     pub tension_curve: Arc<Vec<f32>>,
     pub breath_curve: Arc<Vec<f32>>,
+    pub gestures: Arc<Vec<GesturePointRuntime>>,
     pub actors: Vec<ActorRuntimeState>,
 }
 
@@ -143,6 +160,9 @@ pub struct ActorLiveTelemetry {
     pub actor_id: String,
     pub rms_level: f32,
     pub is_neural_active: bool,
+    pub live_x: f32,
+    pub live_y: f32,
+    pub live_z: f32,
 }
 
 struct ActorDspLane {
@@ -152,6 +172,9 @@ struct ActorDspLane {
     smooth_gain: f32,
     rms_sq: f32,
     last_neural_active: bool,
+    live_x: f32,
+    live_y: f32,
+    live_z: f32,
 }
 
 impl ActorDspLane {
@@ -163,6 +186,9 @@ impl ActorDspLane {
             smooth_gain: 1.0,
             rms_sq: 0.0,
             last_neural_active: false,
+            live_x: 0.0,
+            live_y: 1.1,
+            live_z: 0.0,
         }
     }
 
@@ -172,6 +198,50 @@ impl ActorDspLane {
         self.spatializer.reset();
         self.rms_sq = 0.0;
         self.last_neural_active = false;
+    }
+}
+
+#[inline]
+fn sample_gesture_runtime(
+    gestures: &[GesturePointRuntime],
+    actor_idx: usize,
+    time_sec: f64,
+) -> Option<GesturePointRuntime> {
+    if gestures.is_empty() {
+        return None;
+    }
+    let mut prev: Option<&GesturePointRuntime> = None;
+    let mut next: Option<&GesturePointRuntime> = None;
+    for g in gestures {
+        if g.actor_idx != actor_idx {
+            continue;
+        }
+        if g.time_sec <= time_sec {
+            prev = Some(g);
+        } else {
+            next = Some(g);
+            break;
+        }
+    }
+    match (prev, next) {
+        (Some(a), Some(b)) => {
+            let dt = (b.time_sec - a.time_sec).max(1.0e-5);
+            let t = ((time_sec - a.time_sec) / dt).clamp(0.0, 1.0) as f32;
+            let lerp = |u: f32, v: f32| u + (v - u) * t;
+            Some(GesturePointRuntime {
+                time_sec,
+                actor_idx,
+                x: lerp(a.x, b.x),
+                y: lerp(a.y, b.y),
+                z: lerp(a.z, b.z),
+                tension: lerp(a.tension, b.tension),
+                breath: lerp(a.breath, b.breath),
+                body: lerp(a.body, b.body),
+            })
+        }
+        (Some(a), None) => Some(*a),
+        (None, Some(b)) => Some(*b),
+        (None, None) => None,
     }
 }
 
@@ -320,6 +390,9 @@ impl LivingSceneMixer {
                 actor_id: actor.actor_id.clone(),
                 rms_level: lane.rms_sq.sqrt().clamp(0.0, 1.0),
                 is_neural_active: lane.last_neural_active,
+                live_x: lane.live_x,
+                live_y: lane.live_y,
+                live_z: lane.live_z,
             });
         }
     }
@@ -425,6 +498,12 @@ impl LivingSceneMixer {
         let mut late_send_sum = 0.0_f32;
         let mut sc_env = 0.0_f32;
 
+        let time_sec = frame_idx as f64 / self.sample_rate as f64;
+        let energy_rank = phrase_idx
+            .and_then(|pi| scene.phrases.get(pi))
+            .map(|p| p.energy_rank)
+            .unwrap_or(0.5);
+
         for (i, actor) in scene.actors.iter().take(MAX_SCENE_ACTORS).enumerate() {
             let lane = &mut self.lanes[i];
             let audible = if any_solo { actor.solo } else { !actor.muted };
@@ -440,17 +519,29 @@ impl LivingSceneMixer {
             );
             lane.last_neural_active = is_neural;
 
-            // Combine actor base expression with live phrase ribbon sculpting curves.
+            let g_auto = sample_gesture_runtime(&scene.gestures, i, time_sec);
+            let anchor_pos = g_auto
+                .map(|g| StagePosition { x: g.x, y: g.y, z: g.z })
+                .unwrap_or(actor.position);
+            let live_pos = anchor_pos.animated(actor.choreography, time_sec as f32, energy_rank);
+            lane.live_x = live_pos.x;
+            lane.live_y = live_pos.y;
+            lane.live_z = live_pos.z;
+
+            // Combine actor base expression + gesture automation + live phrase ribbon sculpting curves.
             let is_whisper = matches!(actor.harmony, HarmonyRole::WhisperDouble);
+            let base_t = g_auto.map(|g| g.tension).unwrap_or(actor.expression.tension);
+            let base_b = g_auto.map(|g| g.breath).unwrap_or(actor.expression.breath);
+            let base_body = g_auto.map(|g| g.body).unwrap_or(actor.expression.body);
             let eff_expr = ExpressionParams {
-                tension: (actor.expression.tension + ribbon_tension * 0.75)
+                tension: (base_t + ribbon_tension * 0.75)
                     .clamp(-1.0, 1.0)
                     - if is_whisper { 0.45 } else { 0.0 },
-                breath: (actor.expression.breath
+                breath: (base_b
                     + ribbon_breath * 0.65
                     + if is_whisper { 0.42 } else { 0.0 })
                 .clamp(0.0, 1.0),
-                body: actor.expression.body.clamp(-1.0, 1.0),
+                body: base_body.clamp(-1.0, 1.0),
                 warmth: actor.expression.warmth.clamp(0.0, 1.0),
             };
             let expressed = lane.expression.process_sample(raw_s, &eff_expr) * lane.smooth_gain;
@@ -460,7 +551,7 @@ impl LivingSceneMixer {
 
             let (al, ar, late) =
                 lane.spatializer
-                    .process_sample(expressed, actor.position, &scene.venue);
+                    .process_sample(expressed, live_pos, &scene.venue);
             actors_l += al;
             actors_r += ar;
             late_send_sum += late;

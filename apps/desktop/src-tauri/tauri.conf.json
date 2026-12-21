@@ -12,12 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "Veora — AI Vocal Cover Workstation",
+        "title": "Veora — Pure-Native Living Acoustic Engine",
         "width": 1440,
         "height": 900,
         "minWidth": 1120,
         "minHeight": 720,
-        "backgroundColor": "#141517",
+        "backgroundColor": "#07090d",
         "resizable": true
       }
     ],
@@ -30,8 +30,8 @@
     "targets": "all",
     "category": "Music",
     "license": "MIT OR Apache-2.0",
-    "shortDescription": "AI Vocal Cover Workstation",
-    "longDescription": "Decoupled desktop AI vocal cover workstation combining stem separation, de-reverb, RMVPE pitch extraction, 48 kHz RVC v2 singing voice conversion, real-time mastering, lossless WAV/FLAC export, and music video rendering.",
+    "shortDescription": "Pure-Native Living Acoustic Engine",
+    "longDescription": "100% pure-native Rust living acoustic performance engine with on-device neural Voice DNA distillation (.vvoice), HNM synthesis, 3D binaural spatial acoustics, Voice Constellation morphing, Create From Void, and zero Python dependencies.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -40,13 +40,6 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "resources": {
-      "../../../worker/pyproject.toml": "worker/pyproject.toml",
-      "../../../worker/uv.lock": "worker/uv.lock",
-      "../../../worker/veora_infer/*.py": "worker/veora_infer/",
-      "../../../worker/veora_infer/models/*.py": "worker/veora_infer/models/",
-      "../../../worker/veora_infer/pipelines/*.py": "worker/veora_infer/pipelines/"
-    },
     "macOS": {
       "minimumSystemVersion": "12.0"
     }

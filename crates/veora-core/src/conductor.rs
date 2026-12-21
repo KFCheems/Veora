@@ -6,8 +6,8 @@
 
 use uuid::Uuid;
 use veora_dsp::{
-    compute_constellation_weights, AcousticVenueParams, ExpressionParams, HarmonyRole,
-    StagePosition, VenuePreset,
+    compute_constellation_weights, AcousticVenueParams, ChoreographyMode, ExpressionParams,
+    HarmonyRole, StagePosition, VenuePreset,
 };
 
 use crate::scene::{
@@ -64,6 +64,7 @@ fn spawn_actor(
         name: name.to_string(),
         color: color.to_string(),
         position: pos.clamped(),
+        choreography: ChoreographyMode::BreathingSway,
         timbre_x: timbre_x.clamp(0.05, 0.95),
         timbre_y: timbre_y.clamp(0.05, 0.95),
         star_weights: Vec::new(),
@@ -72,8 +73,8 @@ fn spawn_actor(
         gain_db,
         muted: false,
         solo: false,
-        index_rate: 0.60,
-        protect: 0.33,
+        vibrato_depth: 0.20,
+        protect: 0.35,
         formant_shift: 1.0,
         tiles,
     };
@@ -305,8 +306,8 @@ pub fn apply_direction(scene: &mut LivingScene, prompt: &str) -> DirectionOutcom
         needs_recrystallize = true;
     }
 
-    if scene.actors.len() < veora_dsp::MAX_SCENE_ACTORS
-        && has(&["对唱", "duet", "合唱", "choir"])
+    if has(&["对唱", "duet", "合唱", "choir"])
+        && scene.actors.len() < veora_dsp::MAX_SCENE_ACTORS
     {
         let x2 = if x_side < 0.0 { 1.45 } else { -1.45 };
         spawn_actor(
@@ -322,6 +323,29 @@ pub fn apply_direction(scene: &mut LivingScene, prompt: &str) -> DirectionOutcom
         );
         actions.push("召唤对唱声部并自动分配至对称舞台侧".to_string());
         needs_recrystallize = true;
+    }
+
+    // 7. Autonomous stage choreography commands.
+    if has(&["环绕", "轨道", "旋转", "orbit", "circle"]) {
+        for a in &mut scene.actors {
+            a.choreography = ChoreographyMode::SlowOrbit;
+        }
+        actions.push("开启全员 3D 环绕轨道走位 (SlowOrbit)".to_string());
+    } else if has(&["摇曳", "呼吸感", "摆动", "sway", "drift"]) {
+        for a in &mut scene.actors {
+            a.choreography = ChoreographyMode::BreathingSway;
+        }
+        actions.push("开启自然呼吸摇曳走位 (BreathingSway)".to_string());
+    } else if has(&["副歌前推", "涌动", "推进", "surge"]) {
+        for a in &mut scene.actors {
+            a.choreography = ChoreographyMode::ChorusSurge;
+        }
+        actions.push("开启副歌能量贴耳涌动 (ChorusSurge)".to_string());
+    } else if has(&["静止", "固定", "static"]) {
+        for a in &mut scene.actors {
+            a.choreography = ChoreographyMode::Static;
+        }
+        actions.push("舞台声部回归静止锚点 (Static)".to_string());
     }
 
     if actions.is_empty() {

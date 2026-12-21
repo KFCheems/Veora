@@ -20,6 +20,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 veora-dsp.workspace = true
-veora-ipc.workspace = true
+veora-nn.workspace = true
 veora-audio.workspace = true
 veora-core.workspace = true

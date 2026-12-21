@@ -129,6 +129,28 @@ impl AcousticVenueParams {
     }
 }
 
+/// Autonomous spatial motion choreography running zero-allocation on the real-time audio thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoreographyMode {
+    #[default]
+    Static,
+    SlowOrbit,
+    BreathingSway,
+    ChorusSurge,
+}
+
+impl ChoreographyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::SlowOrbit => "Orbit",
+            Self::BreathingSway => "Sway",
+            Self::ChorusSurge => "Surge",
+        }
+    }
+}
+
 /// 3D stage coordinates in meters relative to listener head at `(0.0, 0.0, 0.0)`.
 /// `x`: left (`-`) / right (`+`); `y`: behind (`-`) / forward (`+`); `z`: height (`-` down / `+` up).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -160,6 +182,45 @@ impl StagePosition {
             x: self.x.clamp(-6.5, 6.5),
             y: self.y.clamp(0.35, 9.0),
             z: self.z.clamp(-1.5, 4.0),
+        }
+    }
+
+    /// Apply autonomous zero-allocation stage choreography relative to anchor position.
+    #[inline]
+    pub fn animated(self, mode: ChoreographyMode, time_sec: f32, energy_rank: f32) -> Self {
+        match mode {
+            ChoreographyMode::Static => self.clamped(),
+            ChoreographyMode::SlowOrbit => {
+                let cx = 0.0_f32;
+                let cy = 1.45_f32;
+                let dx = self.x - cx;
+                let dy = self.y - cy;
+                let r = (dx * dx + dy * dy).sqrt().max(0.85);
+                let base_ang = dy.atan2(dx);
+                let ang = base_ang + 2.0 * PI * 0.14 * time_sec;
+                Self {
+                    x: cx + r * ang.cos(),
+                    y: cy + r * ang.sin() * 0.72 + 0.35,
+                    z: self.z + 0.12 * (2.0 * PI * 0.07 * time_sec).sin(),
+                }
+                .clamped()
+            }
+            ChoreographyMode::BreathingSway => Self {
+                x: self.x + 0.55 * (2.0 * PI * 0.22 * time_sec).sin(),
+                y: self.y + 0.25 * (2.0 * PI * 0.11 * time_sec).sin(),
+                z: self.z + 0.08 * (2.0 * PI * 0.18 * time_sec).cos(),
+            }
+            .clamped(),
+            ChoreographyMode::ChorusSurge => {
+                let surge = ((energy_rank - 0.45) / 0.55).clamp(0.0, 1.0);
+                let breathe = 0.14 * (2.0 * PI * 0.20 * time_sec).sin();
+                Self {
+                    x: self.x * (1.0 - 0.28 * surge) + breathe * 0.6,
+                    y: (self.y - 0.65 * surge).max(0.55) + breathe * 0.4,
+                    z: self.z + 0.12 * surge,
+                }
+                .clamped()
+            }
         }
     }
 }

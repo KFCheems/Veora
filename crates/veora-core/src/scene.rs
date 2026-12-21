@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use veora_dsp::{
-    AcousticVenueParams, DetectedScale, ExpressionParams, HarmonyRole, HygieneReport,
-    LoudnessReport, PhraseSegment, SceneMonitorMode, StagePosition,
+    AcousticVenueParams, ChoreographyMode, DetectedScale, ExpressionParams, HarmonyRole,
+    HygieneReport, LoudnessReport, PhraseSegment, SceneMonitorMode, StagePosition,
 };
 
 use crate::types::WaveformPeaks;
@@ -12,11 +12,11 @@ use crate::types::WaveformPeaks;
 #[serde(rename_all = "snake_case")]
 pub enum VoiceStarKind {
     Archetype,
-    Reference,
-    RvcModel,
+    DistilledNeural,
+    ImportedCapsule,
 }
 
-/// A Star inside the Voice Constellation continuous timbre field.
+/// A Star inside the Voice Constellation continuous timbre field backed by a `.vvoice` Neural DNA Capsule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceStarNode {
     pub star_id: String,
@@ -28,10 +28,11 @@ pub struct VoiceStarNode {
     /// Normalized pitch register coordinate (`0.0..=1.0`).
     pub y: f32,
     pub formant_shift: f32,
-    pub model_id: Option<String>,
-    pub model_path: Option<String>,
-    pub index_path: Option<String>,
-    pub contentvec_path: Option<String>,
+    pub capsule_path: Option<String>,
+    pub capsule_bytes: usize,
+    pub training_loss: Option<f32>,
+    pub natural_vibrato_hz: f32,
+    pub mean_hnr: f32,
     pub reference_blob: Option<String>,
     pub cepstral_env: Vec<f32>,
     pub median_midi: Option<f32>,
@@ -70,6 +71,8 @@ pub struct SceneActor {
     pub name: String,
     pub color: String,
     pub position: StagePosition,
+    #[serde(default)]
+    pub choreography: ChoreographyMode,
     /// Continuous Identity Orb coordinates inside the Voice Constellation (`0.0..=1.0`).
     pub timbre_x: f32,
     pub timbre_y: f32,
@@ -79,7 +82,7 @@ pub struct SceneActor {
     pub gain_db: f32,
     pub muted: bool,
     pub solo: bool,
-    pub index_rate: f32,
+    pub vibrato_depth: f32,
     pub protect: f32,
     pub formant_shift: f32,
     pub tiles: Vec<TileRealityState>,
@@ -120,6 +123,8 @@ pub struct LivingScene {
     pub title: String,
     pub source_name: String,
     pub source_path: String,
+    #[serde(default)]
+    pub is_void_scene: bool,
     pub sample_rate: u32,
     pub duration_seconds: f64,
     pub f0_hop_samples: usize,
@@ -135,6 +140,8 @@ pub struct LivingScene {
     pub f0_confidence: Vec<f32>,
     pub tension_curve: Vec<f32>,
     pub breath_curve: Vec<f32>,
+    #[serde(default)]
+    pub vowel_curve: Vec<f32>,
     pub phrases: Vec<PhraseSegment>,
     pub stars: Vec<VoiceStarNode>,
     pub actors: Vec<SceneActor>,

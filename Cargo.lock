@@ -4141,6 +4141,7 @@ dependencies = [
  "tracing-subscriber",
  "veora-core",
  "veora-dsp",
+ "veora-nn",
 ]
 
 [[package]]
@@ -4159,7 +4160,7 @@ dependencies = [
  "tracing",
  "uuid",
  "veora-dsp",
- "veora-ipc",
+ "veora-nn",
 ]
 
 [[package]]
@@ -4177,7 +4178,7 @@ dependencies = [
  "veora-audio",
  "veora-core",
  "veora-dsp",
- "veora-ipc",
+ "veora-nn",
 ]
 
 [[package]]
@@ -4194,17 +4195,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "veora-ipc"
+name = "veora-nn"
 version = "0.2.0"
 dependencies = [
  "crc32fast",
- "memmap2",
+ "rustfft",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
  "veora-dsp",
 ]
 

@@ -1,42 +1,38 @@
-# Veora v2 — Living Acoustic Performance Engine
+# Veora v2 — 100% Pure-Native Living Acoustic Performance Engine
 
-Veora v2 reinvents vocal creation from first principles: instead of 1990s DAW tracks, knob walls, and blocking progress bars, Veora is a **Living Acoustic Observatory** combining real-time physical vocal synthesis, playhead-prioritized streaming neural crystallization, a 3D binaural acoustic stage, a continuous Voice Constellation timbre field, and a natural-language Semantic Director.
+Veora v2 abolishes Python, PyTorch, `pip`/`uv`, IPC sidecar daemons, and multi-GB model environments. Every layer — from dual-resolution vocal isolation and on-device neural Voice DNA training to 3D binaural acoustics, orbital choreography, and real-time keyboard singing — runs inside **one pure-native Rust engine**.
 
-## Five First-Principles Breakthroughs
+## Core Architectural Breakthroughs
 
-1. **Breath-Bounded Phrase Atomization & Scale Intelligence (`veora-dsp/src/phrase.rs`)**
-   - Splits vocals at real breath/silence valleys (`1.4–4.2 s`) into contiguous `PhraseSegment` atoms with normalized `energy_rank` (verse vs chorus).
-   - Automatic Krumhansl-Schmuckler 24-key detection (`DetectedScale`) guarantees harmonic twins lock musically inside the song's key.
+1. **Pure-Rust Neural Vocal Engine (`crates/veora-nn`)**
+   - Scratch-built `f32` residual MLP runtime with exact reverse-mode backpropagation and mini-batch AdamW (`tensor.rs`, `voice_net.rs`).
+   - **On-Device Instant Voice DNA Distillation (`distill.rs`)**: Converts any 5–30 s vocal or song clip into a CRC32-verified **~62 KB `.vvoice` Neural Voice DNA Capsule** (`VEORAVOX` header + metadata + `f32` weights) in under 1 second on CPU.
+   - **Neural Harmonic-Plus-Noise (HNM) Synthesizer (`hnm_synth.rs`)**: Phase-continuous 56-harmonic glottal synthesis shaped directly in latent/output space by blended multi-star `VoiceDnaNet` predictions, combined with true aperiodic consonant/breath residual preservation.
+   - **Sing From Void (`synthesize_from_void_phrase`)**: Pure zero-input singing synthesis driven by melody F0, 5-vowel formant trajectories (`Ah/Eh/Ee/Oh/Oo`), and glottal emotion curves.
+   - **Zero-Dependency SafeTensors Inspector (`safetensors.rs`)**: Bounds-checked binary metadata reader.
 
-2. **Dual-Reality Live Engine (0 ms Physical DSP + Hot-Swapped Neural Tiles)**
-   - **Layer 0 (0 ms, Lock-Free Rust)**: `LivePitchShifter` + `GlottalExpressionProcessor` + `BinauralActorSpatializer` respond instantaneously as you sculpt pitch, cry/tension, breath, timbre, or 3D space.
-   - **Layer 1 (Warm Streaming Neural Crystallizer)**: `SceneDirector::crystallize_scene_streaming` orders breath-bounded phrase tiles starting at the edited phrase and live playhead, dispatches them to `WarmTileEngine` (LRU warm-residency RVC v2 GPU cache in `worker/veora_infer/tile_engine.py`), and hot-swaps them sample-accurately into `LivingSceneAudioEngine` via `ArcSwap` with **15 ms raised-cosine crossfading** while playback never pauses.
+2. **Dual-Resolution Separation, Autonomous Choreography & Live Gesture Playback (`crates/veora-dsp`)**
+   - Dual-resolution STFT (`nfft = 4096`) Mid-Side + temporal harmonicity percussive-suppression Wiener separator preserving exact `vocal + backing == input` reconstruction.
+   - Breath-bounded phrase atomization (`1.4–4.2 s`) and Krumhansl-Schmuckler 24-key scale locking.
+   - Zero-allocation `ChoreographyMode` (`Static`, `SlowOrbit`, `BreathingSway`, `ChorusSurge`) and inline `GesturePointRuntime` playback directly inside `LivingSceneMixer::process_scene_frame`.
+   - 3D binaural wavefield spatialization (Woodworth-Schlosberg ITD, head-shadow ILD/LPF, air absorption, near-field proximity bass, 6-wall 1st-order image-source reflections, shared 8-ch Walsh-Hadamard FDN diffusion).
 
-3. **3D Physical Acoustic Stage & Binaural Wavefield (`veora-dsp/src/spatial.rs` & `scene_mixer.rs`)**
-   - Up to 8 simultaneous `VocalActor`s placed at 3D coordinates `(x, y, z)` inside 6 architectural venues (`IntimateBooth`, `MidnightStudio`, `ConcertHall`, `GlassCathedral`, `NeonArena`, `OpenVoid`).
-   - Real Woodworth-Schlosberg ITD fractional cubic-Hermite delays, contralateral head-shadow ILD/LPF, inverse-distance attenuation + air absorption, near-field proximity bass warmth, 6-wall 1st-order image-source early reflections, and shared 8-channel Walsh-Hadamard FDN late diffusion.
-   - Shared verbatim by real-time playback and offline two-pass EBU R128 lossless mastering (`<= -1.0 dBTP` 4× oversampled True Peak limiter).
+3. **Zero-Latency Audio + Multi-Core Parallel Crystallizer (`crates/veora-audio` + `crates/veora-core`)**
+   - Wait-free `ArcSwap` hot-swapping of crystallized phrase tiles mid-playback with 15 ms raised-cosine crossfading.
+   - Built-in 0 ms lock-free formant vocal keyboard synth (`trigger_live_note`) routed through the active venue reverb.
+   - Playhead-first multi-core parallel HNM crystallization via `std::thread::scope`.
+   - Portable `.veora.json` scene capsules, immutable `.vblob` mmap cache (GC-protected for all scene stems & tiles), and SQLite WAL persistence.
 
-4. **Voice Constellation Continuous Timbre Field (`veora-dsp/src/constellation.rs` & `tile_engine.py`)**
-   - Voices (4 built-in physical vocal-tract archetypes, reference dry vocals, and RVC v2 `.pth` checkpoints) become Stars placed by real acoustic fingerprints `(brightness_x, register_y)`.
-   - Dragging an actor's Identity Orb computes smooth Gaussian RBF gravitational weights, morphing cepstral envelopes in real time and fusing multi-star neural renders via FFT GCC-PHAT phase alignment in the worker.
+4. **Observatory UI & Standalone Native CLI (`apps/desktop` + `crates/veora-cli`)**
+   - Three entry portals: Obsidian Demo Stage, **Create From Void**, and Local Audio.
+   - Voice DNA Forging, `.vvoice` Import/Export, Orbital Choreography cycling, Live `A–K` vocal keyboard synth, Semantic Director commands, and Pure-Native CPU/SIMD telemetry.
+   - Standalone CLI commands: `veora direct`, `veora forge`, `veora inspect`, `veora produce`, `veora --version`.
 
-5. **Living Acoustic Observatory UI & Semantic Director (`apps/desktop/src/` & `veora-core/src/conductor.rs`)**
-   - Full-bleed 60 fps High-DPI Canvas observatory: 3D Acoustic Stage, Voice Constellation, 2D Glottal Sculpture Pad, Living Phrase Ribbon brush sculptor, Chinese/English Semantic Director command bar, live gesture automation recording (`REC GESTURE`), and slide-over Acoustics Lab drawer (64-band FFT, EBU R128, Warm VRAM governance, WAV/FLAC/Spatial Stems/MP4 export).
+## Workspace Layout
 
-## Three-Plane Decoupling (Preserved)
-
-- **Plane 1 (`apps/desktop/src/`)**: Tauri v2 + React 19 + TypeScript + High-DPI HTML5 Canvas. Zero DSP/ML work on the JS thread; consumes 60 Hz `veora://scene-meters` and live `veora://tile-update` events.
-- **Plane 2 (`crates/`)**:
-  - `veora-dsp`: Zero-allocation 48 kHz planar `f32` (`f64` accumulators) DSP math, codecs, phrase atomization, 3D binaural spatializer, glottal expression, live dual-grain pitch shifter, Voice Constellation, and `LivingSceneMixer`.
-  - `veora-ipc`: 64-byte aligned `/dev/shm` mmap slabs + length-prefixed UDS/TCP JSON-RPC 2.0 (`synthesize_phrase_tile`, `analyze_voice_star`, plus legacy batch stage RPCs).
-  - `veora-audio`: Lock-free `LivingSceneAudioEngine` (`ArcSwap` + `rtrb`, PortAudio dynamic loading with precision headless clock fallback) alongside legacy `RealtimeAudioEngine`.
-  - `veora-core`: Content-addressed `.vblob` mmap store (GC-protected for all scene tiles & stars), SQLite WAL persistence (`living_scenes` + legacy `projects`), `SceneDirector`, Semantic Conductor, and FFmpeg MP4 renderer.
-  - `veora-cli`: `veora direct`, `veora produce`, `veora train`, and `veora characters`.
-- **Plane 3 (`worker/veora_infer/`)**: Isolated Python GPU/CPU worker daemon hosting `WarmTileEngine` (warm LRU RVC v2 cache + GCC-PHAT multi-star fusion + Voice Star analyzer), `VramGovernor`, BS-RoFormer/Karaoke/DeEcho, RMVPE, and RVC v2 48 kHz training.
-
-## Durability & Cache Rules
-
-- Every crystallized tile is content-addressed by `SHA-256(lead_dry_hash || actor_timbre_weights || expression || harmony || f0_slice || tension_slice || breath_slice)` and committed atomically to `.vblob` + SQLite WAL `living_scenes`.
-- All scene audio stems, reference stars, and crystallized tiles are protected from `.vblob` garbage collection.
-- Legacy `veora produce` 6-stage DAG checkpoints remain 100% supported and backwards compatible.
+- `crates/veora-dsp` — Pure-Rust 48 kHz DSP, codecs, phrase atomization, 3D binaural spatializer, choreography, glottal expression, live pitch shifter, and `LivingSceneMixer`.
+- `crates/veora-nn` — Pure-Rust neural runtime, AdamW Voice DNA distillation (`.vvoice`), HNM & Void singing synthesis, and SafeTensors inspector.
+- `crates/veora-audio` — Lock-free `LivingSceneAudioEngine` with 0 ms live vocal keyboard synth and telemetry.
+- `crates/veora-core` — `.vblob` mmap store, SQLite WAL state, `SceneDirector`, Semantic Conductor, pure-native 6-stage DAG, and FFmpeg MP4 renderer.
+- `crates/veora-cli` — Standalone single-binary CLI (`direct`, `forge`, `inspect`, `produce`).
+- `apps/desktop` — Tauri v2 + React 19 + High-DPI Canvas Living Acoustic Observatory.

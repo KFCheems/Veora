@@ -51,8 +51,8 @@ fn test_living_scene_engine_hotswap_and_spatial_telemetry() {
     use veora_audio::LivingSceneAudioEngine;
     use veora_dsp::{
         detect_musical_scale, segment_vocal_phrases, AcousticVenueParams, ActorRuntimeState,
-        ExpressionParams, HarmonyRole, SceneMonitorMode, SceneRuntimeAudio, StagePosition,
-        VenuePreset, F0_HOP_SAMPLES,
+        ChoreographyMode, ExpressionParams, HarmonyRole, SceneMonitorMode, SceneRuntimeAudio,
+        StagePosition, VenuePreset, F0_HOP_SAMPLES,
     };
 
     let engine = LivingSceneAudioEngine::new(true);
@@ -90,10 +90,12 @@ fn test_living_scene_engine_hotswap_and_spatial_telemetry() {
         phrases: Arc::new(phrases),
         tension_curve: Arc::new(vec![0.0; frames / F0_HOP_SAMPLES]),
         breath_curve: Arc::new(vec![0.1; frames / F0_HOP_SAMPLES]),
+        gestures: Arc::new(Vec::new()),
         actors: vec![
             ActorRuntimeState {
                 actor_id: "lead".into(),
                 position: StagePosition { x: 0.0, y: 1.0, z: 0.0 },
+                choreography: ChoreographyMode::SlowOrbit,
                 gain_db: 0.0,
                 muted: false,
                 solo: false,
@@ -104,6 +106,7 @@ fn test_living_scene_engine_hotswap_and_spatial_telemetry() {
             ActorRuntimeState {
                 actor_id: "twin".into(),
                 position: StagePosition { x: -1.8, y: 1.6, z: 0.2 },
+                choreography: ChoreographyMode::BreathingSway,
                 gain_db: -2.0,
                 muted: false,
                 solo: false,
@@ -116,7 +119,9 @@ fn test_living_scene_engine_hotswap_and_spatial_telemetry() {
 
     engine.load_scene(scene);
     engine.play();
+    engine.trigger_live_note(Some(392.0));
     thread::sleep(Duration::from_millis(90));
+    engine.trigger_live_note(None);
 
     // Mid-playback live 3D movement + neural tile hot-swap!
     engine.mutate_scene(|sc| {

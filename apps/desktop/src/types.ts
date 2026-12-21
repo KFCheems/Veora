@@ -19,7 +19,13 @@ export type TileStatus =
   | "crystallizing"
   | "neural_crystallized";
 
-export type VoiceStarKind = "archetype" | "reference" | "rvc_model";
+export type ChoreographyMode =
+  | "static"
+  | "slow_orbit"
+  | "breathing_sway"
+  | "chorus_surge";
+
+export type VoiceStarKind = "archetype" | "distilled_neural" | "imported_capsule";
 
 export type HarmonyRole =
   | { kind: "lead" }
@@ -87,10 +93,11 @@ export interface VoiceStarNode {
   x: number;
   y: number;
   formant_shift: number;
-  model_id: string | null;
-  model_path: string | null;
-  index_path: string | null;
-  contentvec_path: string | null;
+  capsule_path: string | null;
+  capsule_bytes: number;
+  training_loss: number | null;
+  natural_vibrato_hz: number;
+  mean_hnr: number;
   reference_blob: string | null;
   cepstral_env: number[];
   median_midi: number | null;
@@ -117,6 +124,7 @@ export interface SceneActor {
   name: string;
   color: string;
   position: StagePosition;
+  choreography: ChoreographyMode;
   timbre_x: number;
   timbre_y: number;
   star_weights: StarWeightDisplay[];
@@ -125,7 +133,7 @@ export interface SceneActor {
   gain_db: number;
   muted: boolean;
   solo: boolean;
-  index_rate: number;
+  vibrato_depth: number;
   protect: number;
   formant_shift: number;
   tiles: TileRealityState[];
@@ -191,6 +199,7 @@ export interface LivingScene {
   title: string;
   source_name: string;
   source_path: string;
+  is_void_scene: boolean;
   sample_rate: number;
   duration_seconds: number;
   f0_hop_samples: number;
@@ -206,6 +215,7 @@ export interface LivingScene {
   f0_confidence: number[];
   tension_curve: number[];
   breath_curve: number[];
+  vowel_curve: number[];
   phrases: PhraseSegment[];
   stars: VoiceStarNode[];
   actors: SceneActor[];
@@ -238,6 +248,9 @@ export interface ActorLiveTelemetry {
   actor_id: string;
   rms_level: number;
   is_neural_active: boolean;
+  live_x: number;
+  live_y: number;
+  live_z: number;
 }
 
 export interface SceneMeterSnapshot {
@@ -280,14 +293,28 @@ export interface ModelRecord {
 export interface HardwareStatus {
   backend: string;
   device_name: string;
-  vram_total_mb: number;
-  vram_used_mb: number;
-  vram_budget_mb: number;
+  cpu_threads: number;
+  simd_profile: string;
+  capsule_count: number;
+  capsule_total_bytes: number;
   audio_backend: string;
-  worker_connected: boolean;
-  has_torch: boolean;
-  has_onnxruntime: boolean;
-  has_faiss: boolean;
+}
+
+export interface DistillationReport {
+  elapsed_ms: number;
+  trained_frames: number;
+  initial_loss: number;
+  final_loss: number;
+  capsule_bytes: number;
+  median_midi: number | null;
+  centroid_hz: number;
+  vibrato_hz: number;
+  mean_hnr: number;
+}
+
+export interface ForgeVoiceResult {
+  scene: LivingScene;
+  report: DistillationReport;
 }
 
 export interface CacheStats {

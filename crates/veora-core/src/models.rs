@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use veora_ipc::InferenceClient;
+use veora_nn::{inspect_safetensors_file, VoiceDnaCapsule};
 
 use crate::db::StateDb;
 use crate::types::ModelRecord;
 use crate::CoreError;
 
-/// Manages imported RVC v2 (`.pth`/`.index`), ONNX separator, de-reverb, F0, and Seed-VC models.
+/// Pure-native model and `.vvoice` Neural Voice DNA Capsule vault.
 pub struct ModelManager {
     models_dir: PathBuf,
 }
@@ -41,18 +41,16 @@ impl ModelManager {
         Ok(format!("{:x}", hasher.finalize()))
     }
 
-    pub async fn import_model(
+    /// Import a `.vvoice` capsule or `.safetensors` file using pure-Rust validation.
+    pub fn import_native_model(
         &self,
         db: &StateDb,
-        worker: &InferenceClient,
         name: String,
-        kind: String,
         weight_src: &Path,
-        index_src: Option<&Path>,
     ) -> Result<ModelRecord, CoreError> {
         if !weight_src.is_file() {
             return Err(CoreError::Other(format!(
-                "model file does not exist: {}",
+                "file does not exist: {}",
                 weight_src.display()
             )));
         }
@@ -61,45 +59,76 @@ impl ModelManager {
         let ext = weight_src
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("bin");
+            .unwrap_or("bin")
+            .to_ascii_lowercase();
         let model_id = Uuid::new_v4().to_string();
-        let dest_weight = self
+        let dest = self
             .models_dir
             .join(format!("{}_{}.{}", &sha256[..12], safe_stem(weight_src), ext));
-        fs::copy(weight_src, &dest_weight)?;
+        fs::copy(weight_src, &dest)?;
 
-        let dest_index = if let Some(idx_src) = index_src {
-            if idx_src.is_file() {
-                let di = self
-                    .models_dir
-                    .join(format!("{}_{}.index", &sha256[..12], safe_stem(idx_src)));
-                fs::copy(idx_src, &di)?;
-                Some(di.to_string_lossy().into_owned())
-            } else {
-                None
+        let (kind, sr, version, valid, note) = if ext == "vvoice" {
+            match VoiceDnaCapsule::load_from_file(&dest) {
+                Ok(cap) => (
+                    "vvoice".to_string(),
+                    Some(veora_dsp::INTERNAL_SAMPLE_RATE),
+                    Some("v1".to_string()),
+                    true,
+                    format!(
+                        "Neural Voice DNA Capsule ({} params, loss {:.4}, vibrato {:.1} Hz)",
+                        cap.net.param_count(),
+                        cap.meta.training_loss_final,
+                        cap.meta.natural_vibrato_hz
+                    ),
+                ),
+                Err(e) => (
+                    "vvoice".to_string(),
+                    None,
+                    None,
+                    false,
+                    format!("Invalid .vvoice capsule: {e}"),
+                ),
+            }
+        } else if ext == "safetensors" {
+            match inspect_safetensors_file(&dest) {
+                Ok(info) => (
+                    "safetensors".to_string(),
+                    None,
+                    Some("st".to_string()),
+                    true,
+                    format!(
+                        "{} tensors · {} params ({})",
+                        info.tensor_count,
+                        info.total_parameters,
+                        info.dtypes.join(",")
+                    ),
+                ),
+                Err(e) => (
+                    "safetensors".to_string(),
+                    None,
+                    None,
+                    false,
+                    format!("Invalid safetensors header: {e}"),
+                ),
             }
         } else {
-            None
-        };
-
-        let (sample_rate, version, valid, note) = match worker.inspect_model(&dest_weight).await {
-            Ok(info) => (info.sample_rate, info.version, info.valid, info.note),
-            Err(e) => (
+            (
+                ext,
                 None,
                 None,
-                dest_weight.metadata().map(|m| m.len() > 16).unwrap_or(false),
-                format!("Stored locally (worker inspection offline: {e})"),
-            ),
+                false,
+                "Stored locally (unsupported native neural format; import .vvoice or distill from audio)".to_string(),
+            )
         };
 
         let rec = ModelRecord {
             model_id,
             name,
             kind,
-            weight_path: dest_weight.to_string_lossy().into_owned(),
-            index_path: dest_index,
+            weight_path: dest.to_string_lossy().into_owned(),
+            index_path: None,
             sha256,
-            sample_rate,
+            sample_rate: sr,
             version,
             valid,
             note,
@@ -108,12 +137,27 @@ impl ModelManager {
         db.upsert_model(&rec)?;
         Ok(rec)
     }
+
+    pub fn capsule_stats(&self) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.models_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("vvoice") {
+                    count += 1;
+                    bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+        }
+        (count, bytes)
+    }
 }
 
 fn safe_stem(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("model")
+        .unwrap_or("voice")
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
