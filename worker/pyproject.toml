@@ -6,6 +6,8 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "numpy>=2.0",
     "scipy>=1.14",
+    "soundfile>=0.12",
+    "huggingface_hub>=0.25",
 ]
 
 [project.optional-dependencies]
