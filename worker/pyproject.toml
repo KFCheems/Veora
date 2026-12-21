@@ -17,6 +17,12 @@ dev = [
 gpu = [
     "onnxruntime>=1.19",
 ]
+neural = [
+    "audio-separator>=0.24",
+    "transformers>=4.45",
+    "safetensors>=0.4",
+    "faiss-cpu>=1.8",
+]
 
 [build-system]
 requires = ["hatchling"]

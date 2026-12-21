@@ -353,8 +353,10 @@ def run_voice_convert(
             except Exception as exc:
                 warnings.append(f"RVC v2 ONNX runner failed ({exc}); using Acoustic Morph DSP engine.")
 
-    if engine == "seed_vc" and model_path and not Path(model_path).is_file():
-        warnings.append("Seed-VC neural checkpoint not installed; using VAD-trimmed cepstral Acoustic Morph engine.")
+    if engine == "seed_vc":
+        warnings.append(
+            "Neural Seed-VC inference is not yet integrated; falling back to VAD-trimmed cepstral Acoustic Morph DSP."
+        )
     elif engine == "rvc_v2" and not model_path:
         warnings.append("RVC v2 checkpoint missing; using Acoustic Morph DSP engine.")
 

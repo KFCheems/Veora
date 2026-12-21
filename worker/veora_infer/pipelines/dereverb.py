@@ -8,7 +8,6 @@ prior to RMVPE F0 extraction and RVC v2 singing conversion.
 from __future__ import annotations
 
 import logging
-import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -24,8 +23,9 @@ DEFAULT_DEREVERB_MODEL = "UVR-DeEcho-DeReverb.pth"
 
 
 def _separator_model_dir() -> Path:
-    xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) / "veora" / "models" / "separator" if xdg else Path.home() / ".local/share/veora/models/separator"
+    from veora_infer.character_catalog import veora_models_root
+
+    base = veora_models_root() / "separator"
     base.mkdir(parents=True, exist_ok=True)
     return base
 

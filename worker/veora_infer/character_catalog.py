@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -49,8 +50,18 @@ CHARACTER_ALIASES: dict[str, tuple[str, str, str]] = {
 
 
 def veora_models_root() -> Path:
-    xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) / "veora" / "models" if xdg else Path.home() / ".local/share/veora/models"
+    """Resolve cross-platform model cache root matching Rust `veora_core::default_data_dir()`."""
+    override = os.environ.get("VEORA_MODELS_DIR", "").strip()
+    if override:
+        base = Path(override)
+    elif sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        base = (Path(local) / "Veora" / "models") if local else (Path.home() / "AppData" / "Local" / "Veora" / "models")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "Veora" / "models"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = (Path(xdg) / "veora" / "models") if xdg else (Path.home() / ".local" / "share" / "veora" / "models")
     base.mkdir(parents=True, exist_ok=True)
     return base
 
