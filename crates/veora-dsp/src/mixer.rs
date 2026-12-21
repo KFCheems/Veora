@@ -215,6 +215,39 @@ impl MasteringMixer {
         harmony_r: f32,
         params: &MixRackParams,
     ) -> (f32, f32) {
+        self.process_frame_with_limiter(
+            orig_l,
+            orig_r,
+            conv_voc_l,
+            conv_voc_r,
+            dry_voc_l,
+            dry_voc_r,
+            backing_l,
+            backing_r,
+            harmony_l,
+            harmony_r,
+            params,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn process_frame_with_limiter(
+        &mut self,
+        orig_l: f32,
+        orig_r: f32,
+        conv_voc_l: f32,
+        conv_voc_r: f32,
+        dry_voc_l: f32,
+        dry_voc_r: f32,
+        backing_l: f32,
+        backing_r: f32,
+        harmony_l: f32,
+        harmony_r: f32,
+        params: &MixRackParams,
+        apply_limiter: bool,
+    ) -> (f32, f32) {
         self.eq.update_bands(&params.eq_bands);
         self.limiter.set_ceiling_dbtp(params.true_peak_ceiling_dbtp);
 
@@ -270,7 +303,9 @@ impl MasteringMixer {
         };
 
         // True Peak brickwall limiter runs on all monitored outputs to guarantee ear/DAC safety.
-        self.limiter.process_stereo(&mut out_l, &mut out_r);
+        if apply_limiter {
+            self.limiter.process_stereo(&mut out_l, &mut out_r);
+        }
         self.loudness.process_stereo_sample(out_l, out_r);
         self.spectrum.push_mono(0.5 * (out_l + out_r));
         self.correlation.push_stereo(out_l, out_r);
@@ -295,9 +330,13 @@ pub fn render_master_offline(
         return Err(DspError::EmptyBuffer);
     }
 
-    let run_pass = |p: &MixRackParams| -> AudioBuffer {
+    let run_pass = |p: &MixRackParams, apply_limiter: bool| -> AudioBuffer {
         let mut mixer = MasteringMixer::new(sr, p);
-        let la = mixer.limiter.latency_samples();
+        let la = if apply_limiter {
+            mixer.limiter.latency_samples()
+        } else {
+            0
+        };
         let mut out_l = Vec::with_capacity(frames);
         let mut out_r = Vec::with_capacity(frames);
 
@@ -325,7 +364,7 @@ pub fn render_master_offline(
         };
 
         for i in 0..(frames + la) {
-            let (l, r) = mixer.process_frame(
+            let (l, r) = mixer.process_frame_with_limiter(
                 sample_at(original, 0, i),
                 sample_at(original, 1, i),
                 sample_at(converted_vocal, 0, i),
@@ -337,6 +376,7 @@ pub fn render_master_offline(
                 sample_at(harmony, 0, i),
                 sample_at(harmony, 1, i),
                 p,
+                apply_limiter,
             );
             if i >= la {
                 out_l.push(l);
@@ -349,14 +389,14 @@ pub fn render_master_offline(
         }
     };
 
-    // Pass 1: measure natural loudness with user trims.
+    // Pass 1: measure true pre-limiter loudness with user trims.
     let mut pass1_params = params.clone();
     pass1_params.monitor_mode = MonitorMode::Cover;
     pass1_params.master_trim_db = 0.0;
-    let first = run_pass(&pass1_params);
+    let first = run_pass(&pass1_params, false);
     let measured = measure_loudness(&first)?.integrated_lufs;
-    let trim_db = if measured > -55.0 {
-        (params.master_target_lufs - measured).clamp(-18.0, 14.0)
+    let mut trim_db = if measured > -55.0 {
+        (params.master_target_lufs - measured).clamp(-24.0, 14.0)
     } else {
         0.0
     };
@@ -364,6 +404,14 @@ pub fn render_master_offline(
     // Pass 2: bounce with exact loudness trim into the 4x True Peak limiter.
     let mut pass2_params = pass1_params;
     pass2_params.master_trim_db = trim_db;
-    let final_buf = run_pass(&pass2_params);
+    let mut final_buf = run_pass(&pass2_params, true);
+
+    // Optional corrective Pass 3 if limiter compression shifted loudness by > 0.45 LU.
+    let lufs2 = measure_loudness(&final_buf)?.integrated_lufs;
+    if lufs2 > -55.0 && (lufs2 - params.master_target_lufs).abs() > 0.45 {
+        trim_db = (trim_db + (params.master_target_lufs - lufs2)).clamp(-24.0, 14.0);
+        pass2_params.master_trim_db = trim_db;
+        final_buf = run_pass(&pass2_params, true);
+    }
     Ok((final_buf, trim_db))
 }

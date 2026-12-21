@@ -473,6 +473,16 @@ impl LivingSceneMixer {
         frame_idx: usize,
         scene: &SceneRuntimeAudio,
     ) -> (f32, f32) {
+        self.process_scene_frame_with_limiter(frame_idx, scene, true)
+    }
+
+    #[inline]
+    pub fn process_scene_frame_with_limiter(
+        &mut self,
+        frame_idx: usize,
+        scene: &SceneRuntimeAudio,
+        apply_limiter: bool,
+    ) -> (f32, f32) {
         self.limiter.set_ceiling_dbtp(scene.true_peak_ceiling_dbtp);
         let f0_hop = scene.f0_hop_samples.max(1).max(F0_HOP_SAMPLES / 4);
         let f0_idx = frame_idx / f0_hop;
@@ -623,7 +633,9 @@ impl LivingSceneMixer {
             ),
         };
 
-        self.limiter.process_stereo(&mut out_l, &mut out_r);
+        if apply_limiter {
+            self.limiter.process_stereo(&mut out_l, &mut out_r);
+        }
         self.loudness.process_stereo_sample(out_l, out_r);
         self.spectrum.push_mono(0.5 * (out_l + out_r));
         self.correlation.push_stereo(out_l, out_r);
@@ -646,14 +658,18 @@ pub fn render_scene_offline(
     }
     let sr = scene.sample_rate;
 
-    let run_pass = |sc: &SceneRuntimeAudio| -> AudioBuffer {
+    let run_pass = |sc: &SceneRuntimeAudio, apply_limiter: bool| -> AudioBuffer {
         let mut mixer = LivingSceneMixer::new(sr, sc.true_peak_ceiling_dbtp);
-        let la = mixer.limiter_latency_samples();
+        let la = if apply_limiter {
+            mixer.limiter_latency_samples()
+        } else {
+            0
+        };
         mixer.smooth_master_gain = db_to_linear(sc.master_trim_db);
         let mut out_l = Vec::with_capacity(frames);
         let mut out_r = Vec::with_capacity(frames);
         for i in 0..(frames + la) {
-            let (l, r) = mixer.process_scene_frame(i, sc);
+            let (l, r) = mixer.process_scene_frame_with_limiter(i, sc, apply_limiter);
             if i >= la {
                 out_l.push(l);
                 out_r.push(r);
@@ -665,20 +681,30 @@ pub fn render_scene_offline(
         }
     };
 
+    // Pass 1: measure true pre-limiter loudness so hot mixes don't get masked by the ceiling.
     let mut pass1 = scene.clone();
     pass1.monitor_mode = SceneMonitorMode::LivingStage;
     pass1.master_trim_db = 0.0;
-    let first = run_pass(&pass1);
+    let first = run_pass(&pass1, false);
     let measured = measure_loudness(&first)?.integrated_lufs;
-    let trim_db = if measured > -55.0 {
-        (scene.master_target_lufs - measured).clamp(-18.0, 14.0)
+    let mut trim_db = if measured > -55.0 {
+        (scene.master_target_lufs - measured).clamp(-24.0, 14.0)
     } else {
         0.0
     };
 
+    // Pass 2: render with target trim into the 4x True Peak limiter.
     let mut pass2 = pass1;
     pass2.master_trim_db = trim_db;
-    let master = run_pass(&pass2);
+    let mut master = run_pass(&pass2, true);
+
+    // Optional corrective Pass 3 if limiter compression shifted loudness by > 0.45 LU.
+    let lufs2 = measure_loudness(&master)?.integrated_lufs;
+    if lufs2 > -55.0 && (lufs2 - scene.master_target_lufs).abs() > 0.45 {
+        trim_db = (trim_db + (scene.master_target_lufs - lufs2)).clamp(-24.0, 14.0);
+        pass2.master_trim_db = trim_db;
+        master = run_pass(&pass2, true);
+    }
 
     let mut actor_stems = Vec::new();
     if capture_actor_stems {
@@ -689,7 +715,7 @@ pub fn render_scene_offline(
                 a.solo = a.actor_id == actor.actor_id;
                 a.muted = a.actor_id != actor.actor_id;
             }
-            let buf = run_pass(&solo_sc);
+            let buf = run_pass(&solo_sc, true);
             actor_stems.push((actor.actor_id.clone(), buf));
         }
     }

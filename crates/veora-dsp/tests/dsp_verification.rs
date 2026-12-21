@@ -235,6 +235,36 @@ fn test_lossless_wav_and_flac_export_roundtrip() {
         assert!(max_err < 1.0e-4, "roundtrip error for {} too large: {max_err}", p.display());
     }
 
+    // Also verify wideband hot 24-bit stereo material compresses smaller than or near WAV (no 3x bloat).
+    let sr = 48_000_usize;
+    let mut left = Vec::with_capacity(sr);
+    let mut right = Vec::with_capacity(sr);
+    let mut rng: u32 = 0x1234_5678;
+    for i in 0..sr {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let noise = ((rng as f32) / u32::MAX as f32 * 2.0 - 1.0) * 0.08;
+        let t = i as f32 / sr as f32;
+        let tone = 0.35 * (2.0 * PI * 220.0 * t).sin()
+            + 0.22 * (2.0 * PI * 660.0 * t).sin()
+            + 0.14 * (2.0 * PI * 1760.0 * t).sin()
+            + 0.08 * (2.0 * PI * 5280.0 * t).sin();
+        left.push((tone + noise).clamp(-0.9, 0.9));
+        right.push((tone * 0.92 - noise * 0.5).clamp(-0.9, 0.9));
+    }
+    let hot = AudioBuffer::from_planar(48_000, vec![left, right]).unwrap();
+    let hot_wav = dir.join("hot_24.wav");
+    let hot_flac = dir.join("hot_24.flac");
+    export_wav(&hot, &hot_wav, WavBitDepth::Int24, 48_000).unwrap();
+    export_flac_24bit(&hot, &hot_flac, 48_000).unwrap();
+    let wav_size = std::fs::metadata(&hot_wav).unwrap().len();
+    let flac_size = std::fs::metadata(&hot_flac).unwrap().len();
+    assert!(
+        flac_size <= wav_size + 8192,
+        "expected wideband 24-bit FLAC ({flac_size} B) <= WAV ({wav_size} B) + 8192"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

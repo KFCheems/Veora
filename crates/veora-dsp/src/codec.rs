@@ -283,6 +283,10 @@ pub fn export_flac_24bit(buffer: &AudioBuffer, path: &Path, target_sr: u32) -> R
     if frames < config.block_size {
         config.block_size = frames.max(16);
     }
+    // Use exact bit counting for fixed-LPC order selection so high-energy 24-bit streams
+    // never fall through flacenc's ApproxEnt estimator into bloated 3x-WAV Rice residuals.
+    config.subframe_coding.fixed.order_sel = flacenc::config::OrderSel::BitCount;
+    config.subframe_coding.qlpc.lpc_order = 12;
     let config = config
         .into_verified()
         .map_err(|(_, e)| DspError::Encode(format!("flac config verify failed: {e:?}")))?;

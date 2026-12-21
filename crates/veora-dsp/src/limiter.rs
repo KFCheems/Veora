@@ -155,8 +155,8 @@ impl TruePeakLimiter {
 
         Self {
             lookahead_samples,
-            // 0.08 dB mastering headroom guards floating-point rounding at the ceiling.
-            ceiling_lin: db_to_linear(ceiling_dbtp - 0.08),
+            // 0.25 dB mastering headroom guards inter-sample overshoot across external BS.1770 oversamplers.
+            ceiling_lin: db_to_linear(ceiling_dbtp - 0.25),
             detector: TruePeakDetector4x::new(),
             delay_l: vec![0.0; lookahead_samples + DET_DELAY],
             delay_r: vec![0.0; lookahead_samples + DET_DELAY],
@@ -176,7 +176,7 @@ impl TruePeakLimiter {
     }
 
     pub fn set_ceiling_dbtp(&mut self, ceiling_dbtp: f32) {
-        self.ceiling_lin = db_to_linear(ceiling_dbtp - 0.08);
+        self.ceiling_lin = db_to_linear(ceiling_dbtp - 0.25);
     }
 
     pub fn latency_samples(&self) -> usize {

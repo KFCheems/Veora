@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -1088,29 +1088,45 @@ impl SceneDirector {
         }
         let total_tiles = tasks.len();
 
-        // Execute multi-core parallel synthesis across remaining tiles via std::thread::scope!
+        // Execute multi-core parallel synthesis across remaining tiles via a bounded worker pool
+        // inside `std::thread::scope` so long multi-minute tracks never spawn hundreds of OS threads.
         type TileCrystalResult = Result<Option<(String, usize, String, String, u64)>, CoreError>;
         let lead_arc = Arc::new(lead_buf);
-        let results: Vec<TileCrystalResult> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(tasks.len());
-                for (p_idx, a_idx, actor) in tasks {
-                    let scene_ref = &scene_snap;
-                    let lead_ref = &lead_arc;
-                    let caps_ref = &actor_caps[a_idx];
-                    let gen_ref = &self.generation;
-                    let lead_h = &lead_hash;
-                    let cb = &on_tile_ready;
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(tasks.len())
+            .max(1);
+        let next_idx = AtomicUsize::new(0);
+        let results: Vec<TileCrystalResult> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let tasks_ref = &tasks;
+                let cursor = &next_idx;
+                let scene_ref = &scene_snap;
+                let lead_ref = &lead_arc;
+                let caps_all = &actor_caps;
+                let gen_ref = &self.generation;
+                let lead_h = &lead_hash;
+                let cb = &on_tile_ready;
 
-                    handles.push(scope.spawn(move || {
-                        if gen_ref.load(Ordering::Acquire) != my_gen {
-                            return Ok(None);
+                handles.push(scope.spawn(move || {
+                    let mut local_results: Vec<TileCrystalResult> = Vec::new();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks_ref.len() {
+                            break;
                         }
+                        if gen_ref.load(Ordering::Acquire) != my_gen {
+                            break;
+                        }
+                        let (p_idx, a_idx, ref actor) = tasks_ref[idx];
+                        let caps_ref = &caps_all[a_idx];
                         let phrase = &scene_ref.phrases[p_idx];
                         let s_frame = phrase.start_frame.min(lead_ref.num_frames());
                         let e_frame = phrase.end_frame.min(lead_ref.num_frames());
                         if e_frame <= s_frame {
-                            return Ok(None);
+                            continue;
                         }
                         let f0_s = phrase.f0_start_idx.min(scene_ref.source_f0_hz.len());
                         let f0_e = phrase.f0_end_idx.min(scene_ref.source_f0_hz.len()).max(f0_s);
@@ -1139,7 +1155,7 @@ impl SceneDirector {
                         let fp = Self::tile_fingerprint(
                             scene_ref.is_void_scene,
                             lead_h,
-                            &actor,
+                            actor,
                             &actor_tgt,
                             ten,
                             br,
@@ -1149,7 +1165,7 @@ impl SceneDirector {
                                 if let Some(ref bh) = ex.blob_hash {
                                     if let Ok(cached) = self.orch.blobs.get_buffer(bh) {
                                         cb(&actor.actor_id, p_idx, Arc::new(cached));
-                                        return Ok(None);
+                                        continue;
                                     }
                                 }
                             }
@@ -1166,7 +1182,7 @@ impl SceneDirector {
                             f0_hop_samples: scene_ref.f0_hop_samples,
                         };
 
-                        let tile_buf = if scene_ref.is_void_scene {
+                        let tile_res = if scene_ref.is_void_scene {
                             synthesize_from_void_phrase(
                                 e_frame - s_frame,
                                 scene_ref.sample_rate,
@@ -1176,34 +1192,61 @@ impl SceneDirector {
                                 ten,
                                 br,
                                 &hnm_params,
-                            )?
+                            )
                         } else {
-                            let phrase_audio = AudioBuffer::from_planar(
+                            match AudioBuffer::from_planar(
                                 lead_ref.sample_rate,
                                 lead_ref
                                     .channels
                                     .iter()
                                     .map(|ch| ch[s_frame..e_frame].to_vec())
                                     .collect(),
-                            )?;
-                            synthesize_hnm_phrase(
-                                &phrase_audio,
-                                &cap_refs,
-                                src_f0,
-                                &actor_tgt,
-                                Some(ten),
-                                Some(br),
-                                &hnm_params,
-                            )?
+                            ) {
+                                Ok(phrase_audio) => synthesize_hnm_phrase(
+                                    &phrase_audio,
+                                    &cap_refs,
+                                    src_f0,
+                                    &actor_tgt,
+                                    Some(ten),
+                                    Some(br),
+                                    &hnm_params,
+                                ),
+                                Err(e) => Err(e.into()),
+                            }
+                        };
+                        let tile_buf = match tile_res {
+                            Ok(buf) => buf,
+                            Err(e) => {
+                                local_results.push(Err(e.into()));
+                                continue;
+                            }
                         };
                         let elapsed = t0.elapsed().as_millis() as u64;
-                        let meta = self.orch.blobs.put_buffer(&tile_buf)?;
+                        let meta = match self.orch.blobs.put_buffer(&tile_buf) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                local_results.push(Err(e));
+                                continue;
+                            }
+                        };
                         cb(&actor.actor_id, p_idx, Arc::new(tile_buf));
-                        Ok(Some((actor.actor_id, p_idx, meta.hash, fp, elapsed)))
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().expect("tile thread panicked")).collect()
-            });
+                        local_results.push(Ok(Some((
+                            actor.actor_id.clone(),
+                            p_idx,
+                            meta.hash,
+                            fp,
+                            elapsed,
+                        ))));
+                    }
+                    local_results
+                }));
+            }
+            let mut merged = Vec::new();
+            for h in handles {
+                merged.extend(h.join().expect("tile worker thread panicked"));
+            }
+            merged
+        });
 
         let mut live = self.load_scene_or_err(scene_id)?;
         let backend_label = if live.is_void_scene {

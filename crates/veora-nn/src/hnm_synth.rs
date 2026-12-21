@@ -204,6 +204,7 @@ pub fn synthesize_hnm_phrase(
         let mut cur_amps = [0.0_f32; MAX_HARMONICS];
         let nyq_cap = sr_f * 0.44;
         let bin_hz = sr_f / nfft as f32;
+        let fft_norm = 4.0 / nfft as f32;
         for (idx, amp_slot) in cur_amps.iter_mut().enumerate() {
             let k = (idx + 1) as f32;
             let f_src = k * src_f0;
@@ -228,7 +229,7 @@ pub fn synthesize_hnm_phrase(
             let ratio = ((t_env - s_env) * 0.65 + cry_boost).clamp(-1.35, 1.35).exp();
             // Natural harmonic roll-off keeps high harmonics silky rather than metallic.
             let rolloff = 1.0 / (1.0 + 0.012 * k * k * (1.0 - tension * 0.35));
-            *amp_slot = pk * ratio * rolloff;
+            *amp_slot = pk * fft_norm * ratio * rolloff;
         }
 
         // Synthesize phase-continuous additive harmonics + gated aspirated consonant/breath residual.
@@ -253,9 +254,9 @@ pub fn synthesize_hnm_phrase(
         // Energy-match synthesized harmonics to source frame RMS while blending consonant/breath texture.
         let harm_rms = (harm_e / seg_len as f32).sqrt();
         let gain = if harm_rms > 1.0e-6 {
-            (frame_rms / harm_rms).clamp(0.15, 6.0)
+            (frame_rms / harm_rms).clamp(0.0, 4.0)
         } else {
-            1.0
+            0.0
         };
         let hp_r = (-2.0 * PI * 2400.0 / sr_f).exp();
         let lp_a = 1.0 - (-2.0 * PI * 8600.0 / sr_f).exp();
@@ -274,7 +275,12 @@ pub fn synthesize_hnm_phrase(
             let orig_hi = mono[start + i];
             let crisp_consonant = orig_hi * (params.protect * 0.22);
             let air = noise_lp_y1 * frame_rms * asp_mix * 0.65;
-            out[start + i] = (h_sig * (1.0 - params.protect * 0.14) + crisp_consonant + air).clamp(-0.98, 0.98);
+            let raw_s = h_sig * (1.0 - params.protect * 0.14) + crisp_consonant + air;
+            out[start + i] = if raw_s.abs() > 0.85 {
+                raw_s.signum() * (0.85 + 0.12 * ((raw_s.abs() - 0.85) / 0.12).tanh())
+            } else {
+                raw_s
+            };
         }
 
         prev_amps = cur_amps;

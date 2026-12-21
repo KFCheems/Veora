@@ -82,6 +82,13 @@ fn test_hnm_multistar_synthesis_and_void_singing() {
     assert_eq!(out.num_frames(), src.num_frames());
     assert!(out.channels[0].iter().all(|s| s.is_finite()));
     assert!(out.rms() > 0.05);
+    let rms_ratio = out.rms() / src.rms().max(1.0e-6);
+    assert!(
+        (0.35..=2.0).contains(&rms_ratio),
+        "expected HNM output RMS matched to source (ratio 0.35..=2.0), got {rms_ratio:.3} (out={}, src={})",
+        out.rms(),
+        src.rms()
+    );
 
     let pitch = extract_f0_yin_fft(&out.channels[0][4800..48000], INTERNAL_SAMPLE_RATE, F0_HOP_SAMPLES, 150.0, 900.0);
     let voiced: Vec<f32> = pitch.f0_hz.into_iter().filter(|&f| f > 0.0).collect();
