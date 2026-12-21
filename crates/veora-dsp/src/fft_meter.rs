@@ -82,8 +82,8 @@ impl SpectrumAnalyzer {
         let scale = 2.0 / (self.nfft as f32 * 0.5); // Hann coherent gain compensation
         for (b, &(k0, k1)) in self.band_ranges.iter().enumerate() {
             let mut max_mag = 0.0_f32;
-            for k in k0..k1 {
-                let m = self.fft_buf[k].norm() * scale;
+            for c in self.fft_buf.iter().take(k1).skip(k0) {
+                let m = c.norm() * scale;
                 if m > max_mag {
                     max_mag = m;
                 }

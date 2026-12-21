@@ -219,6 +219,7 @@ pub fn export_wav(
         let mut dither = TpdfDither::new(0x5645_4F52_4132_3400);
         const SCALE_24: f64 = 8_388_607.0; // 2^23 - 1
 
+        #[allow(clippy::needless_range_loop)]
         for i in 0..frames {
             for ch in 0..ch_count {
                 let s = buf.channels[ch][i];
@@ -243,7 +244,12 @@ pub fn export_wav(
             .map_err(|e| DspError::Encode(format!("wav finalize failed: {e}")))?;
     }
 
-    File::open(&tmp_path)?.sync_all()?;
+    // On Windows, FlushFileBuffers (used by sync_all) requires write access (GENERIC_WRITE);
+    // File::open() is read-only and fails with ERROR_ACCESS_DENIED (os error 5).
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)?
+        .sync_all()?;
     fs::rename(&tmp_path, path)?;
     Ok(())
 }
@@ -265,6 +271,7 @@ pub fn export_flac_24bit(buffer: &AudioBuffer, path: &Path, target_sr: u32) -> R
     let mut dither = TpdfDither::new(0x464C_4143_3234_5450);
     const SCALE_24: f64 = 8_388_607.0;
     let mut interleaved_i32 = Vec::with_capacity(frames * ch_count);
+    #[allow(clippy::needless_range_loop)]
     for i in 0..frames {
         for ch in 0..ch_count {
             let d = (buf.channels[ch][i] as f64) * SCALE_24 + dither.next_tri();
