@@ -2,28 +2,39 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use veora_core::{
-    render_music_video, ExportRequest, PipelineConfig, PipelineOrchestrator, VideoExportRequest,
-    VoiceTargetConfig,
+    default_data_dir, render_music_video, resolve_worker_dir, ExportRequest, PipelineConfig,
+    PipelineOrchestrator, VideoExportRequest, VoiceTargetConfig,
 };
 use veora_dsp::ExportBitDepth;
 
-fn resolve_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        PathBuf::from(xdg).join("veora")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/veora")
-    } else {
-        std::env::temp_dir().join("veora-data")
-    }
+fn cli_worker_dir(data_dir: &Path) -> PathBuf {
+    let dev_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../worker");
+    resolve_worker_dir(None, Some(&dev_worker), data_dir)
 }
 
-fn resolve_worker_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_worker = manifest_dir.join("../../worker");
-    if repo_worker.is_dir() {
-        return repo_worker;
+fn resolve_python_cmd(worker_dir: &Path) -> (String, Vec<String>) {
+    if let Ok(explicit) = std::env::var("VEORA_PYTHON") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return (trimmed.to_string(), Vec::new());
+        }
     }
-    PathBuf::from("worker")
+    #[cfg(windows)]
+    let venv_py = worker_dir.join(".venv").join("Scripts").join("python.exe");
+    #[cfg(not(windows))]
+    let venv_py = worker_dir.join(".venv").join("bin").join("python");
+    if venv_py.is_file() {
+        return (venv_py.to_string_lossy().into_owned(), Vec::new());
+    }
+    (
+        "uv".to_string(),
+        vec![
+            "run".into(),
+            "--project".into(),
+            worker_dir.to_string_lossy().into_owned(),
+            "python".into(),
+        ],
+    )
 }
 
 fn acquire_song(song_arg: &str, cache_dir: &Path) -> Result<(PathBuf, String), String> {
@@ -49,7 +60,7 @@ fn acquire_song(song_arg: &str, cache_dir: &Path) -> Result<(PathBuf, String), S
     let status = Command::new("yt-dlp")
         .args([
             "--js-runtimes",
-            "node:/usr/bin/node",
+            "node",
             "--remote-components",
             "ejs:github",
             "-f",
@@ -119,6 +130,7 @@ for d in docs:\n\
     let out = Command::new("python3")
         .args(["-c", py, query])
         .output()
+        .or_else(|_| Command::new("python").args(["-c", py, query]).output())
         .map_err(|e| format!("archive.org query failed: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines();
@@ -154,6 +166,7 @@ USAGE:
   veora produce --song <path|url|query> --character <alias|hf://repo/dir|path.pth> [OPTIONS]
   veora train --input <dir_or_file> --name <model_name> --output-dir <dir> [OPTIONS]
   veora characters
+  veora --version
 
 OPTIONS (produce):
   --reference <clip.wav>   Zero-shot reference dry vocal (optional fallback or Seed-VC target)
@@ -197,6 +210,11 @@ async fn main() {
         std::process::exit(1);
     };
 
+    if matches!(cmd, "--version" | "-V" | "version") {
+        println!("veora {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     if cmd == "characters" {
         println!("Built-in character aliases (Wanlau/RVC_BanGDream 48 kHz RVC v2):");
         for line in [
@@ -216,16 +234,12 @@ async fn main() {
     }
 
     if cmd == "train" {
-        let worker_dir = resolve_worker_dir();
-        let py = worker_dir.join(".venv/bin/python");
-        let py_bin = if py.is_file() {
-            py.to_string_lossy().into_owned()
-        } else {
-            "python3".to_string()
-        };
+        let data_dir = default_data_dir();
+        let worker_dir = cli_worker_dir(&data_dir);
+        let (py_bin, mut py_args) = resolve_python_cmd(&worker_dir);
+        py_args.extend(["-m".into(), "veora_infer.trainer".into()]);
         let status = Command::new(&py_bin)
-            .arg("-m")
-            .arg("veora_infer.trainer")
+            .args(&py_args)
             .args(&args[1..])
             .current_dir(&worker_dir)
             .status()
@@ -277,8 +291,8 @@ async fn main() {
     let transpose_raw = parse_arg(&args, "--transpose").unwrap_or_else(|| "0".to_string());
     let semitones: f32 = transpose_raw.parse().unwrap_or(0.0);
 
-    let data_dir = resolve_data_dir();
-    let worker_dir = resolve_worker_dir();
+    let data_dir = default_data_dir();
+    let worker_dir = cli_worker_dir(&data_dir);
     let orch = PipelineOrchestrator::open(&data_dir, &worker_dir)
         .expect("open PipelineOrchestrator");
 

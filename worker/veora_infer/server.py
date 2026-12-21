@@ -1,4 +1,4 @@
-"""Asyncio Unix Domain Socket JSON-RPC 2.0 server for `veora-infer`.
+"""Asyncio UDS / loopback TCP JSON-RPC 2.0 server for `veora-infer`.
 
 Protocol framing: 4-byte big-endian uint32 payload length followed by UTF-8 JSON.
 """
@@ -32,8 +32,11 @@ LEN_STRUCT = struct.Struct(">I")
 
 
 class WorkerServer:
-    def __init__(self, socket_path: str) -> None:
+    def __init__(self, socket_path: str | None = None, tcp_addr: str | None = None) -> None:
+        if bool(socket_path) == bool(tcp_addr):
+            raise ValueError("Specify exactly one of socket_path or tcp_addr")
         self.socket_path = socket_path
+        self.tcp_addr = tcp_addr
         self.governor = VramGovernor()
         self.cancelled_jobs: set[str] = set()
         self.stop_event = asyncio.Event()
@@ -264,11 +267,17 @@ class WorkerServer:
                 pass
 
     async def serve(self) -> None:
-        sock = Path(self.socket_path)
-        if sock.exists():
-            sock.unlink()
-        server = await asyncio.start_unix_server(self.handle_client, path=self.socket_path)
-        os.chmod(self.socket_path, 0o600)
+        sock: Path | None = None
+        if self.tcp_addr is not None:
+            host, port_str = self.tcp_addr.rsplit(":", 1)
+            server = await asyncio.start_server(self.handle_client, host=host, port=int(port_str))
+        else:
+            assert self.socket_path is not None
+            sock = Path(self.socket_path)
+            if sock.exists():
+                sock.unlink()
+            server = await asyncio.start_unix_server(self.handle_client, path=self.socket_path)
+            os.chmod(self.socket_path, 0o600)
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -279,15 +288,17 @@ class WorkerServer:
 
         async with server:
             await self.stop_event.wait()
-        if sock.exists():
+        if sock is not None and sock.exists():
             sock.unlink()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Veora isolated inference daemon")
-    parser.add_argument("--socket", required=True, help="Unix domain socket path")
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--socket", help="Unix domain socket path")
+    transport.add_argument("--tcp", help="Loopback TCP bind address (host:port)")
     args = parser.parse_args()
-    server = WorkerServer(args.socket)
+    server = WorkerServer(socket_path=args.socket, tcp_addr=args.tcp)
     asyncio.run(server.serve())
 
 

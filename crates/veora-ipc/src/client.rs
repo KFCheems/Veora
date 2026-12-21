@@ -7,10 +7,19 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, oneshot, Mutex};
+#[cfg(unix)]
 use uuid::Uuid;
+
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(not(unix))]
+type IpcStream = TcpStream;
 
 use crate::protocol::{
     DeReverbResultIpc, HardwareInfo, JsonRpcFrame, JsonRpcRequest, ModelInspection,
@@ -22,14 +31,15 @@ use crate::IpcError;
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, IpcError>>>>>;
 
 struct InnerConn {
-    writer: Arc<Mutex<tokio::io::WriteHalf<UnixStream>>>,
+    writer: Arc<Mutex<tokio::io::WriteHalf<IpcStream>>>,
     child: Mutex<Option<Child>>,
-    socket_path: PathBuf,
+    socket_path: Option<PathBuf>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Supervises the isolated Python `veora-infer` daemon and multiplexes length-prefixed
-/// JSON-RPC 2.0 requests and live progress notifications over a Unix Domain Socket.
+/// JSON-RPC 2.0 requests and live progress notifications over a Unix Domain Socket
+/// (on Unix) or loopback TCP (on Windows).
 pub struct InferenceClient {
     worker_dir: PathBuf,
     conn: Mutex<Option<Arc<InnerConn>>>,
@@ -55,7 +65,19 @@ impl InferenceClient {
     }
 
     fn resolve_python(&self) -> (String, Vec<String>) {
-        let venv_python = self.worker_dir.join(".venv/bin/python");
+        if let Ok(explicit) = std::env::var("VEORA_PYTHON") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return (
+                    trimmed.to_string(),
+                    vec!["-m".into(), "veora_infer.server".into()],
+                );
+            }
+        }
+        #[cfg(windows)]
+        let venv_python = self.worker_dir.join(".venv").join("Scripts").join("python.exe");
+        #[cfg(not(windows))]
+        let venv_python = self.worker_dir.join(".venv").join("bin").join("python");
         if venv_python.is_file() {
             return (
                 venv_python.to_string_lossy().into_owned(),
@@ -91,18 +113,42 @@ impl InferenceClient {
             tracing::warn!("veora-infer worker exited; restarting isolated daemon");
         }
 
-        let socket_path = std::env::temp_dir().join(format!("veora_infer_{}.sock", Uuid::new_v4().simple()));
         let (program, mut args) = self.resolve_python();
-        args.push("--socket".into());
-        args.push(socket_path.to_string_lossy().into_owned());
 
-        let mut child = Command::new(&program)
-            .args(&args)
+        #[cfg(unix)]
+        let socket_path = {
+            let p = std::env::temp_dir().join(format!("veora_infer_{}.sock", Uuid::new_v4().simple()));
+            args.push("--socket".into());
+            args.push(p.to_string_lossy().into_owned());
+            Some(p)
+        };
+        #[cfg(not(unix))]
+        let (socket_path, tcp_port) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| IpcError::Transport(format!("failed to reserve loopback port: {e}")))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| IpcError::Transport(format!("failed to read loopback port: {e}")))?
+                .port();
+            drop(listener);
+            args.push("--tcp".into());
+            args.push(format!("127.0.0.1:{port}"));
+            (None::<PathBuf>, port)
+        };
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
             .current_dir(&self.worker_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW prevents flashing a console window when launched from the GUI.
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| IpcError::Transport(format!("failed to spawn {program}: {e}")))?;
 
@@ -125,22 +171,52 @@ impl InferenceClient {
             });
         }
 
-        // Wait up to 10s for UDS socket to bind.
-        let mut stream = None;
-        for _ in 0..200 {
-            if socket_path.exists() {
-                if let Ok(s) = UnixStream::connect(&socket_path).await {
-                    stream = Some(s);
-                    break;
+        // Wait up to 15s for the worker endpoint to bind, failing fast if the process exits.
+        let mut stream: Option<IpcStream> = None;
+        for _ in 0..300 {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Some(ref p) = socket_path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(IpcError::WorkerExited(format!(
+                        "veora-infer exited prematurely with status {status}"
+                    )));
                 }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!("failed to poll worker exit status: {e}");
+                }
+            }
+            #[cfg(unix)]
+            if let Some(ref p) = socket_path {
+                if p.exists() {
+                    if let Ok(s) = UnixStream::connect(p).await {
+                        stream = Some(s);
+                        break;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", tcp_port)).await {
+                let _ = s.set_nodelay(true);
+                stream = Some(s);
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let stream = stream.ok_or_else(|| {
-            IpcError::Transport(format!(
-                "timed out waiting for veora-infer socket {}",
-                socket_path.display()
-            ))
+            if let Some(ref p) = socket_path {
+                let _ = std::fs::remove_file(p);
+            }
+            #[cfg(unix)]
+            let endpoint = socket_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            #[cfg(not(unix))]
+            let endpoint = format!("127.0.0.1:{tcp_port}");
+            IpcError::Transport(format!("timed out waiting for veora-infer endpoint {endpoint}"))
         })?;
 
         let (mut reader, writer) = tokio::io::split(stream);
@@ -382,7 +458,9 @@ impl InferenceClient {
             if let Some(handle) = c.reader_task.lock().await.take() {
                 handle.abort();
             }
-            let _ = std::fs::remove_file(&c.socket_path);
+            if let Some(ref path) = c.socket_path {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }

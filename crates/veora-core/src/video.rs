@@ -30,10 +30,19 @@ pub struct VideoExportResult {
 
 fn find_cjk_font() -> Option<PathBuf> {
     let candidates = [
+        // Linux
         "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        // macOS
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        // Windows
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\malgun.ttf",
     ];
     for c in candidates {
         let p = PathBuf::from(c);
@@ -86,7 +95,10 @@ pub fn render_music_video(req: &VideoExportRequest) -> Result<VideoExportResult,
     let font_opt = find_cjk_font();
     let font_arg = font_opt
         .as_ref()
-        .map(|p| format!("fontfile={}:", escape_drawtext(&p.to_string_lossy())))
+        .map(|p| {
+            let normalized = p.to_string_lossy().replace('\\', "/");
+            format!("fontfile={}:", escape_drawtext(&normalized))
+        })
         .unwrap_or_default();
 
     let safe_title = escape_drawtext(&req.title);

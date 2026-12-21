@@ -121,7 +121,14 @@ impl BlobStore {
         }
 
         // Atomic replace on POSIX filesystems guarantees crash consistency.
-        fs::rename(&tmp_path, &final_path)?;
+        // On Windows, rename fails if the destination already exists (e.g., concurrent write
+        // of an identical content-addressed SHA-256 blob), so tolerate that race cleanly.
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            if !final_path.is_file() {
+                return Err(err.into());
+            }
+        }
 
         Ok(BlobMeta {
             hash,

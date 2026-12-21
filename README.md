@@ -18,6 +18,17 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system blueprint and dataf
   - Pure-PyTorch `RVC v2` 48 kHz synthesizer (HuggingFace ContentVec, FAISS retrieval, duration-preserving formant shift, ROCm native conv fast path)
   - Built-in `RVC v2` 48 kHz GPU trainer (`veora_infer/trainer.py`, TITAN-48k compatible, BF16 autocast, 64-frame bucketing, automatic FAISS index build)
 
+## Releases & Installers
+
+Pre-built cross-platform desktop installers and portable CLI archives are published via GitHub Actions on [GitHub Releases](https://github.com/KFCheems/Veora/releases):
+
+- **Linux (`x86_64`)**: `.deb`, `.rpm`, `.AppImage`, and `veora-*-linux-x86_64.tar.gz`
+- **Windows (`x86_64`)**: `.exe` (NSIS), `.msi`, and `veora-*-windows-x86_64.zip`
+- **macOS (`arm64` / `x86_64`)**: `.dmg`, `veora-*-macos-arm64.tar.gz`, and `veora-*-macos-x86_64.tar.gz` (if Gatekeeper blocks an unsigned build, run `xattr -cr /Applications/Veora.app`)
+- **Checksums**: `SHA256SUMS.txt`
+
+> **Python Worker & FFmpeg**: Release packages include the lightweight `worker/` source (no multi-GB `.venv`). Desktop builds automatically stage `worker/` into your user data dir (`~/.local/share/veora/worker` on Linux, `%LOCALAPPDATA%\Veora\worker` on Windows, `~/Library/Application Support/Veora/worker` on macOS). Run `uv sync --project <worker_dir>` (or point `VEORA_PYTHON` / `VEORA_WORKER_DIR` to an existing ROCm/CUDA venv), and install `ffmpeg` + `ffprobe` on `PATH` for MP4 rendering.
+
 ## Quickstart
 
 ### Build & Test

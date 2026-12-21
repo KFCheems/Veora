@@ -5,30 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use commands::AppState;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 use veora_audio::RealtimeAudioEngine;
-use veora_core::PipelineOrchestrator;
+use veora_core::{default_data_dir, resolve_worker_dir, PipelineOrchestrator};
 use veora_dsp::MixRackParams;
-
-fn resolve_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        PathBuf::from(xdg).join("veora")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/veora")
-    } else {
-        std::env::temp_dir().join("veora-data")
-    }
-}
-
-fn resolve_worker_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_worker = manifest_dir.join("../../../worker");
-    if repo_worker.is_dir() {
-        return repo_worker;
-    }
-    PathBuf::from("worker")
-}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -39,35 +20,38 @@ pub fn run() {
         )
         .try_init();
 
-    let data_dir = resolve_data_dir();
-    let worker_dir = resolve_worker_dir();
-    let orch = Arc::new(
-        PipelineOrchestrator::open(&data_dir, &worker_dir)
-            .expect("initialize Veora PipelineOrchestrator"),
-    );
-    let recoveries = orch.detect_crash_recovery().unwrap_or_default();
-    if !recoveries.is_empty() {
-        tracing::info!(
-            "detected {} interrupted pipeline job(s) ready for WAL checkpoint recovery",
-            recoveries.len()
-        );
-    }
-
-    let audio = Arc::new(RealtimeAudioEngine::new(MixRackParams::default(), false));
-    let app_state = AppState {
-        orch: Arc::clone(&orch),
-        audio: Arc::clone(&audio),
-        active_project_id: Mutex::new(None),
-        pending_recoveries: Mutex::new(recoveries),
-    };
-
-    let orch_bg = Arc::clone(&orch);
-    let audio_bg = Arc::clone(&audio);
-
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(app_state)
         .setup(move |app| {
+            let data_dir = default_data_dir();
+            let resource_dir = app.path().resource_dir().ok();
+            let dev_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../worker");
+            let worker_dir = resolve_worker_dir(resource_dir.as_deref(), Some(&dev_worker), &data_dir);
+            tracing::info!("Veora data_dir={} worker_dir={}", data_dir.display(), worker_dir.display());
+
+            let orch = Arc::new(
+                PipelineOrchestrator::open(&data_dir, &worker_dir)
+                    .expect("initialize Veora PipelineOrchestrator"),
+            );
+            let recoveries = orch.detect_crash_recovery().unwrap_or_default();
+            if !recoveries.is_empty() {
+                tracing::info!(
+                    "detected {} interrupted pipeline job(s) ready for WAL checkpoint recovery",
+                    recoveries.len()
+                );
+            }
+
+            let audio = Arc::new(RealtimeAudioEngine::new(MixRackParams::default(), false));
+            let orch_bg = Arc::clone(&orch);
+            let audio_bg = Arc::clone(&audio);
+
+            app.manage(AppState {
+                orch,
+                audio,
+                active_project_id: Mutex::new(None),
+                pending_recoveries: Mutex::new(recoveries),
+            });
+
             let handle = app.handle().clone();
 
             // Forward pipeline progress events to WebView.
@@ -93,12 +77,14 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(move |_window, event| {
+        .on_window_event(move |window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                let w = Arc::clone(&orch.worker);
-                tauri::async_runtime::spawn(async move {
-                    w.shutdown().await;
-                });
+                if let Some(state) = window.try_state::<AppState>() {
+                    let w = Arc::clone(&state.orch.worker);
+                    tauri::async_runtime::spawn(async move {
+                        w.shutdown().await;
+                    });
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

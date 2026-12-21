@@ -1,0 +1,320 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-cli:
+    name: CLI (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            ext: tar.gz
+            smoke_test: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            ext: zip
+            smoke_test: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            ext: tar.gz
+            smoke_test: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            ext: tar.gz
+            smoke_test: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute version
+        id: meta
+        shell: bash
+        run: |
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build veora CLI (release)
+        run: cargo build --release --locked -p veora-cli --target ${{ matrix.target }}
+
+      - name: Smoke test CLI (Unix)
+        if: matrix.smoke_test && runner.os != 'Windows'
+        run: |
+          ./target/${{ matrix.target }}/release/veora --version
+          ./target/${{ matrix.target }}/release/veora characters
+
+      - name: Smoke test CLI (Windows)
+        if: matrix.smoke_test && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\${{ matrix.target }}\release\veora.exe --version
+          .\target\${{ matrix.target }}\release\veora.exe characters
+
+      - name: Package CLI archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          PKG="veora-${{ steps.meta.outputs.version }}-${{ matrix.platform }}"
+          rm -rf "$PKG" dist-cli
+          mkdir -p "$PKG/worker/veora_infer" dist-cli
+          cp "target/${{ matrix.target }}/release/veora" "$PKG/veora"
+          chmod +x "$PKG/veora"
+          cp worker/pyproject.toml worker/uv.lock "$PKG/worker/"
+          (cd worker && find veora_infer -name '*.py' -exec cp --parents {} "../$PKG/worker/" \;)
+          cp README.md "$PKG/"
+          if [ -f ARCHITECTURE.md ]; then cp ARCHITECTURE.md "$PKG/"; fi
+          tar -czf "dist-cli/${PKG}.tar.gz" "$PKG"
+          ls -lh dist-cli/
+
+      - name: Package CLI archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pkg = "veora-${{ steps.meta.outputs.version }}-${{ matrix.platform }}"
+          Remove-Item -Recurse -Force $pkg, dist-cli -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$pkg/worker/veora_infer", "dist-cli" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/veora.exe" "$pkg/veora.exe"
+          Copy-Item "worker/pyproject.toml", "worker/uv.lock" "$pkg/worker/"
+          Get-ChildItem -Path "worker/veora_infer" -Recurse -Filter "*.py" | ForEach-Object {
+            $rel = $_.FullName.Substring((Resolve-Path "worker").Path.Length + 1)
+            $dst = Join-Path "$pkg/worker" $rel
+            New-Item -ItemType Directory -Force (Split-Path $dst -Parent) | Out-Null
+            Copy-Item $_.FullName $dst
+          }
+          Copy-Item "README.md" "$pkg/"
+          if (Test-Path "ARCHITECTURE.md") { Copy-Item "ARCHITECTURE.md" "$pkg/" }
+          Compress-Archive -Path $pkg -DestinationPath "dist-cli/${pkg}.zip" -Force
+          Get-ChildItem dist-cli/
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}
+          path: dist-cli/*
+          if-no-files-found: error
+
+  build-desktop:
+    name: Desktop (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            bundles: deb,rpm,appimage
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            bundles: nsis,msi
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            bundles: dmg
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            bundles: dmg
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri bundling dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            libasound2-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Build Tauri desktop installers
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: pnpm --dir apps/desktop run tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Collect desktop installers (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          BUNDLE="target/${{ matrix.target }}/release/bundle"
+          rm -rf dist-installers && mkdir -p dist-installers
+          cp "$BUNDLE"/deb/*.deb dist-installers/
+          cp "$BUNDLE"/rpm/*.rpm dist-installers/
+          cp "$BUNDLE"/appimage/*.AppImage dist-installers/
+          ls -lh dist-installers/
+
+      - name: Collect desktop installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundle = "target/${{ matrix.target }}/release/bundle"
+          Remove-Item -Recurse -Force dist-installers -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force dist-installers | Out-Null
+          Copy-Item "$bundle/nsis/*.exe" dist-installers/
+          Copy-Item "$bundle/msi/*.msi" dist-installers/
+          $count = (Get-ChildItem dist-installers/).Count
+          if ($count -lt 2) { throw "Expected both NSIS (.exe) and MSI (.msi) installers, found $count" }
+          Get-ChildItem dist-installers/
+
+      - name: Collect desktop installers (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          BUNDLE="target/${{ matrix.target }}/release/bundle"
+          rm -rf dist-installers && mkdir -p dist-installers
+          shopt -s nullglob
+          dmgs=("$BUNDLE"/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -eq 0 ]; then
+            echo "No .dmg bundle found under $BUNDLE/dmg/" >&2
+            ls -laR "$BUNDLE" || true
+            exit 1
+          fi
+          for f in "${dmgs[@]}"; do
+            base="$(basename "$f")"
+            cp "$f" "dist-installers/$base"
+          done
+          ls -lh dist-installers/
+
+      - name: Upload desktop installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: dist-installers/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-cli, build-desktop]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Veora ${{ steps.meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            ## Veora ${{ steps.meta.outputs.tag }} — Cross-Platform Release / 跨平台发行版
+
+            ### Desktop Installers / 桌面端安装包
+            | OS / 平台 | Architecture / 架构 | Formats / 格式 |
+            | --- | --- | --- |
+            | **Linux** | x86_64 | `.deb`, `.rpm`, `.AppImage` |
+            | **Windows** | x86_64 | `.exe` (NSIS), `.msi` |
+            | **macOS** | Apple Silicon (`aarch64`) | `.dmg` |
+            | **macOS** | Intel (`x86_64`) | `.dmg` |
+
+            ### CLI Portable Archives / 命令行便携包（含 `worker/`）
+            - `veora-*-linux-x86_64.tar.gz`
+            - `veora-*-windows-x86_64.zip`
+            - `veora-*-macos-arm64.tar.gz`
+            - `veora-*-macos-x86_64.tar.gz`
+
+            ### Checksums / 校验文件
+            - `SHA256SUMS.txt`
+
+            ### Post-Install Notes / 安装说明
+            1. **Python Inference Worker (AI 推理后端)**: Desktop and CLI packages bundle the lightweight `worker/` source (`pyproject.toml`, `uv.lock`, `veora_infer/`). On first launch, Veora stages `worker/` into your user data directory (`~/.local/share/veora/worker` on Linux, `%LOCALAPPDATA%\Veora\worker` on Windows, `~/Library/Application Support/Veora/worker` on macOS). Install [`uv`](https://docs.astral.sh/uv/) and run `uv sync --project <worker_dir>` (plus PyTorch ROCm/CUDA for GPU acceleration) or set `VEORA_PYTHON` / `VEORA_WORKER_DIR`.
+            2. **macOS Gatekeeper**: Builds are currently ad-hoc signed. If macOS reports an unverified developer warning, run:
+               ```bash
+               xattr -cr /Applications/Veora.app
+               ```
+            3. **FFmpeg**: Rendering MP4 music videos requires `ffmpeg` and `ffprobe` on `PATH`.

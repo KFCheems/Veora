@@ -136,3 +136,49 @@ def test_full_worker_pipeline_stages() -> None:
     peak_hz = float(freqs[band][np.argmax(spec[band])])
     assert abs(peak_hz - 392.4) < 8.0, f"expected fundamental peak ~392.4 Hz, got {peak_hz:.2f} Hz"
     assert os.getpid() > 0
+
+
+def test_worker_server_tcp_ping_and_shutdown() -> None:
+    import asyncio
+    import json
+    import socket
+    import struct
+
+    from veora_infer.server import WorkerServer
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    async def _run() -> None:
+        server = WorkerServer(tcp_addr=f"127.0.0.1:{port}")
+        task = asyncio.create_task(server.serve())
+        reader = writer = None
+        for _ in range(100):
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                break
+            except OSError:
+                await asyncio.sleep(0.02)
+        assert reader is not None and writer is not None
+
+        async def _rpc(req_id: int, method: str) -> dict:
+            payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": {}}).encode("utf-8")
+            writer.write(struct.pack(">I", len(payload)) + payload)
+            await writer.drain()
+            len_bytes = await reader.readexactly(4)
+            (frame_len,) = struct.unpack(">I", len_bytes)
+            body = await reader.readexactly(frame_len)
+            return json.loads(body.decode("utf-8"))
+
+        try:
+            ping_resp = await _rpc(1, "ping")
+            assert ping_resp["result"] == {"ok": True}
+            shut_resp = await _rpc(2, "shutdown")
+            assert shut_resp["result"] == {"ok": True}
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(task, timeout=5.0)
+
+    asyncio.run(_run())
