@@ -1,0 +1,474 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use veora_core::{
+    render_music_video, ExportRequest, PipelineConfig, PipelineOrchestrator, VideoExportRequest,
+    VoiceTargetConfig,
+};
+use veora_dsp::ExportBitDepth;
+
+fn resolve_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        PathBuf::from(xdg).join("veora")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".local/share/veora")
+    } else {
+        std::env::temp_dir().join("veora-data")
+    }
+}
+
+fn resolve_worker_dir() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_worker = manifest_dir.join("../../worker");
+    if repo_worker.is_dir() {
+        return repo_worker;
+    }
+    PathBuf::from("worker")
+}
+
+fn acquire_song(song_arg: &str, cache_dir: &Path) -> Result<(PathBuf, String), String> {
+    let p = Path::new(song_arg);
+    if p.is_file() {
+        let title = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Cover")
+            .to_string();
+        return Ok((p.to_path_buf(), title));
+    }
+
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let target_spec = if song_arg.starts_with("http://") || song_arg.starts_with("https://") {
+        song_arg.to_string()
+    } else {
+        format!("ytsearch1:{song_arg}")
+    };
+
+    let out_tmpl = cache_dir.join("%(title)s.%(ext)s");
+    println!("[Veora] Acquiring studio audio via yt-dlp: {target_spec}");
+    let status = Command::new("yt-dlp")
+        .args([
+            "--js-runtimes",
+            "node:/usr/bin/node",
+            "--remote-components",
+            "ejs:github",
+            "-f",
+            "bestaudio/best",
+            "-x",
+            "--audio-format",
+            "wav",
+            "--audio-quality",
+            "0",
+            "--no-playlist",
+            "--restrict-filenames",
+            "-o",
+            &out_tmpl.to_string_lossy(),
+            &target_spec,
+        ])
+        .status()
+        .map_err(|e| format!("failed to launch yt-dlp: {e}"))?;
+    if !status.success() {
+        if !song_arg.starts_with("http://") && !song_arg.starts_with("https://") {
+            println!("[Veora] yt-dlp failed; trying Archive.org audio search fallback for '{song_arg}'...");
+            if let Ok(fallback) = acquire_song_archive_org(song_arg, cache_dir) {
+                return Ok(fallback);
+            }
+        }
+        return Err(format!("yt-dlp exited with status {status}"));
+    }
+
+    // Return newest wav in cache_dir.
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(cache_dir).map_err(|e| e.to_string())? {
+        let e = entry.map_err(|err| err.to_string())?;
+        let ep = e.path();
+        if ep.extension().and_then(|x| x.to_str()) == Some("wav") {
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, ep));
+            }
+        }
+    }
+    let (_, path) = best.ok_or_else(|| "yt-dlp produced no WAV file".to_string())?;
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Cover")
+        .to_string();
+    Ok((path, title))
+}
+
+fn acquire_song_archive_org(query: &str, cache_dir: &Path) -> Result<(PathBuf, String), String> {
+    let py = "import sys, json, urllib.parse, urllib.request\n\
+q = sys.argv[1]\n\
+url = 'https://archive.org/advancedsearch.php?q=mediatype:audio+title:(' + urllib.parse.quote(q) + ')&fl[]=identifier,title&rows=5&output=json'\n\
+docs = json.loads(urllib.request.urlopen(url, timeout=15).read().decode())['response']['docs']\n\
+for d in docs:\n\
+    ident = d['identifier']\n\
+    meta = json.loads(urllib.request.urlopen(f'https://archive.org/metadata/{ident}', timeout=15).read().decode())\n\
+    files = [f for f in meta.get('files', []) if f['name'].lower().endswith(('.flac','.wav','.mp3','.m4a'))]\n\
+    if files:\n\
+        best = sorted(files, key=lambda f: int(f.get('size', 0)), reverse=True)[0]\n\
+        print('https://archive.org/download/' + ident + '/' + urllib.parse.quote(best['name']))\n\
+        print(d.get('title', ident))\n\
+        print(best['name'])\n\
+        break\n";
+    let out = Command::new("python3")
+        .args(["-c", py, query])
+        .output()
+        .map_err(|e| format!("archive.org query failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let dl_url = lines.next().ok_or("no matching Archive.org audio found")?;
+    let title = lines.next().unwrap_or(query).to_string();
+    let filename = lines.next().unwrap_or("track.mp3");
+    let safe_name: String = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let dest = cache_dir.join(safe_name);
+    let st = Command::new("curl")
+        .args(["-sL", "-o"])
+        .arg(&dest)
+        .arg(dl_url)
+        .status()
+        .map_err(|e| format!("curl download failed: {e}"))?;
+    if !st.success() || !dest.is_file() {
+        return Err("archive.org download failed".to_string());
+    }
+    Ok((dest, title))
+}
+
+fn parse_arg(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn print_usage() {
+    eprintln!(
+        "Veora CLI — End-to-End AI Vocal Cover & Music Video Workstation
+
+USAGE:
+  veora produce --song <path|url|query> --character <alias|hf://repo/dir|path.pth> [OPTIONS]
+  veora train --input <dir_or_file> --name <model_name> --output-dir <dir> [OPTIONS]
+  veora characters
+
+OPTIONS (produce):
+  --reference <clip.wav>   Zero-shot reference dry vocal (optional fallback or Seed-VC target)
+  --transpose <n|auto>     Semitone shift (integer -12..+12 or 'auto', default: 0)
+  --index-rate <0.0..1.0>  FAISS timbre retrieval ratio (default: 0.65)
+  --protect <0.0..0.5>     Voiceless consonant protection (default: 0.33)
+  --formant-shift <num>    Duration-preserving timbre brightness shift (0.75..1.35, default: 1.0)
+  --dereverb <0.0..0.9>    De-reverb strength (default: 0.55)
+  --target-lufs <num>      Master integrated loudness target (default: -11.0)
+  --title <text>           Song title displayed on rendered MP4
+  --cover <image_path>     Cover artwork image for MP4 background & portrait frame
+  --aspect <9:16|16:9>     Video aspect ratio (default: 9:16)
+  --output-dir <dir>       Output folder for WAV, FLAC, stems, and MP4 (default: ./outputs/cover)
+
+OPTIONS (train):
+  --input <path>           Audio file or folder (repeatable)
+  --name <model_name>      Output model stem name (e.g. Kokoro_Studio_TITAN_48k)
+  --output-dir <dir>       Where .pth checkpoints and FAISS .index are saved
+  --work-dir <dir>         Optional cache directory for stems/clips/features
+  --separate-vocals        Run 3-stage BS-RoFormer + Karaoke + UVR vocal extraction
+  --epochs <n>             Training epochs (default: 250)
+  --batch-size <n>         GPU batch size (default: 8)
+  --lr <float>             AdamW learning rate (default: 1e-4)
+  --save-epochs <csv>      Milestone epochs (default: 100,180,250)
+"
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_usage();
+        std::process::exit(1);
+    };
+
+    if cmd == "characters" {
+        println!("Built-in character aliases (Wanlau/RVC_BanGDream 48 kHz RVC v2):");
+        for line in [
+            "  kkr / kokoro / 弦卷心 / 闲卷心  -> Kokoro_v2_48k (弦卷心)",
+            "  kasumi                          -> Kasumi_v2_48k (户山香澄)",
+            "  ran                             -> Ran_v2_48k (美竹兰)",
+            "  aya                             -> MaruyamaAya_v2 (丸山彩)",
+            "  yukina                          -> Yukina_v2_48k (凑友希那)",
+            "  mashiro                         -> Mashiro_v2_48k (仓田真白)",
+            "  anon / soyo / rana              -> MyGO!!!!! models",
+            "  hf://<owner>/<repo>/<subdir>    -> Any HuggingFace RVC v2 model",
+            "  /path/to/model.pth              -> Any local RVC v2 .pth + optional .index",
+        ] {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if cmd == "train" {
+        let worker_dir = resolve_worker_dir();
+        let py = worker_dir.join(".venv/bin/python");
+        let py_bin = if py.is_file() {
+            py.to_string_lossy().into_owned()
+        } else {
+            "python3".to_string()
+        };
+        let status = Command::new(&py_bin)
+            .arg("-m")
+            .arg("veora_infer.trainer")
+            .args(&args[1..])
+            .current_dir(&worker_dir)
+            .status()
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to launch veora trainer ({py_bin}): {e}");
+                std::process::exit(1);
+            });
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    if cmd != "produce" {
+        print_usage();
+        std::process::exit(1);
+    }
+
+    let song_arg = parse_arg(&args, "--song").unwrap_or_else(|| {
+        print_usage();
+        std::process::exit(1);
+    });
+    let char_arg = parse_arg(&args, "--character");
+    let ref_arg = parse_arg(&args, "--reference");
+    if char_arg.is_none() && ref_arg.is_none() {
+        eprintln!("Error: provide --character or --reference.");
+        std::process::exit(1);
+    }
+
+    let output_dir = PathBuf::from(
+        parse_arg(&args, "--output-dir").unwrap_or_else(|| "./outputs/cover".to_string()),
+    );
+    std::fs::create_dir_all(&output_dir).expect("create output_dir");
+
+    let aspect = parse_arg(&args, "--aspect").unwrap_or_else(|| "9:16".to_string());
+    let cover_path = parse_arg(&args, "--cover");
+    let index_rate: f32 = parse_arg(&args, "--index-rate")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.65);
+    let protect: f32 = parse_arg(&args, "--protect")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.33);
+    let formant_shift: f32 = parse_arg(&args, "--formant-shift")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
+    let dereverb: f32 = parse_arg(&args, "--dereverb")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.55);
+    let target_lufs: f32 = parse_arg(&args, "--target-lufs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(-11.0);
+    let transpose_raw = parse_arg(&args, "--transpose").unwrap_or_else(|| "0".to_string());
+    let semitones: f32 = transpose_raw.parse().unwrap_or(0.0);
+
+    let data_dir = resolve_data_dir();
+    let worker_dir = resolve_worker_dir();
+    let orch = PipelineOrchestrator::open(&data_dir, &worker_dir)
+        .expect("open PipelineOrchestrator");
+
+    let (song_path, auto_title) = acquire_song(&song_arg, &data_dir.join("downloads"))
+        .unwrap_or_else(|e| {
+            eprintln!("Song acquisition failed: {e}");
+            std::process::exit(1);
+        });
+    let title = parse_arg(&args, "--title").unwrap_or(auto_title);
+
+    println!("[Veora] Data dir: {}", data_dir.display());
+    println!("[Veora] Source song: {}", song_path.display());
+
+    // Subscribe to live progress updates from the GPU worker & Rust DSP stages.
+    let mut rx = orch.subscribe_progress();
+    let prog_task = tokio::spawn(async move {
+        while let Ok(evt) = rx.recv().await {
+            if evt.fraction >= 1.0 || evt.cache_hit {
+                println!(
+                    "  [Stage {:<13}] {:?} ({}) {} ms — {}",
+                    evt.stage.as_str(),
+                    evt.status,
+                    evt.backend,
+                    evt.elapsed_ms,
+                    evt.message
+                );
+                for w in evt.warnings {
+                    println!("    ! warning: {w}");
+                }
+            }
+        }
+    });
+
+    // Stage 0: Ingest song hygiene + 128-tap Sinc 48 kHz.
+    let mut project = orch
+        .ingest_source_song(&song_path, None)
+        .expect("ingest source song");
+    if let Some(ref h) = project.artifacts.hygiene {
+        println!(
+            "[Veora] Ingest Hygiene: {} Hz -> {} Hz | {:.2}s | {:.1} LUFS | {:.2} dBTP | clipped={}",
+            h.original_sample_rate,
+            h.internal_sample_rate,
+            h.duration_seconds,
+            h.integrated_lufs,
+            h.true_peak_dbtp,
+            h.clipped_sample_count
+        );
+    }
+
+    // Optional reference dry vocal.
+    if let Some(ref rpath) = ref_arg {
+        project = orch
+            .load_reference_vocal(&project.project_id, Path::new(rpath))
+            .expect("load reference vocal");
+    }
+
+    // Resolve character model via worker catalog (auto-downloads RVC v2 .pth + .index + ContentVec + RMVPE).
+    let mut character_label = "Reference Voice".to_string();
+    let mut cfg: PipelineConfig = project.config.clone();
+    cfg.dereverb_strength = dereverb;
+    cfg.semitones = semitones;
+    cfg.index_rate = index_rate;
+    cfg.protect = protect;
+    cfg.formant_shift = formant_shift;
+    cfg.pitch_method = "rmvpe".to_string();
+    cfg.mix_params.master_target_lufs = target_lufs;
+    cfg.mix_params.true_peak_ceiling_dbtp = -1.0;
+
+    if let Some(ref cq) = char_arg {
+        println!("[Veora] Resolving character model: {cq}");
+        let model = orch
+            .resolve_and_import_character(cq)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Character resolution failed: {e}");
+                std::process::exit(1);
+            });
+        character_label = model.name.clone();
+        println!(
+            "[Veora] Mounted RVC v2 model: {} (sr={:?}, index={})",
+            model.weight_path,
+            model.sample_rate,
+            model.index_path.as_deref().unwrap_or("none")
+        );
+        cfg.voice_target = VoiceTargetConfig::RvcModel {
+            model_id: model.model_id,
+            index_rate,
+            protect,
+        };
+    }
+
+    // Execute full 6-stage GPU neural pipeline.
+    println!("[Veora] Executing 6-stage AI cover pipeline (ROCm GPU + Rust mastering)...");
+    let finished = orch
+        .run_pipeline(&project.project_id, Some(cfg), true)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Pipeline failed: {e}");
+            std::process::exit(1);
+        });
+
+    let master_wav = output_dir.join("master_24bit.wav");
+    let master_flac = output_dir.join("master_24bit.flac");
+    let mp4_out = output_dir.join("cover_video.mp4");
+
+    let wav_res = orch
+        .export_master(
+            &finished.project_id,
+            &ExportRequest {
+                output_path: master_wav.to_string_lossy().into_owned(),
+                format: ExportBitDepth::Wav24,
+                target_sample_rate: 48_000,
+                export_stems: true,
+            },
+        )
+        .expect("export master WAV + stems");
+    let flac_res = orch
+        .export_master(
+            &finished.project_id,
+            &ExportRequest {
+                output_path: master_flac.to_string_lossy().into_owned(),
+                format: ExportBitDepth::Flac24,
+                target_sample_rate: 48_000,
+                export_stems: false,
+            },
+        )
+        .expect("export master FLAC");
+
+    let backend_summary = finished
+        .checkpoints
+        .iter()
+        .find(|c| c.stage_id == "voice_convert")
+        .map(|c| c.backend_used.clone())
+        .unwrap_or_else(|| "RVC v2".to_string());
+
+    println!("[Veora] Rendering {aspect} H.264/AAC-320k music video...");
+    let video_res = render_music_video(&VideoExportRequest {
+        audio_path: master_wav.to_string_lossy().into_owned(),
+        output_mp4_path: mp4_out.to_string_lossy().into_owned(),
+        title: title.clone(),
+        character_name: character_label.clone(),
+        cover_image_path: cover_path,
+        aspect_ratio: aspect,
+        lufs_display: format!("{:.1} LUFS", wav_res.integrated_lufs),
+        true_peak_display: format!("{:.2} dBTP", wav_res.true_peak_dbtp),
+        backend_summary,
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("Video render failed: {e}");
+        std::process::exit(1);
+    });
+
+    println!("\n=== VEORA PRODUCTION SUMMARY ===");
+    println!("Title:        {title}");
+    println!("Character:    {character_label}");
+    println!("Master WAV:   {} ({:.2} MB)", wav_res.master_path, wav_res.file_size_bytes as f64 / 1_048_576.0);
+    println!("Master FLAC:  {} ({:.2} MB)", flac_res.master_path, flac_res.file_size_bytes as f64 / 1_048_576.0);
+    println!("Stems:        {}", wav_res.stem_paths.join(", "));
+    println!(
+        "Music Video:  {} ({}x{}, {:.2}s, {:.2} MB)",
+        video_res.mp4_path,
+        video_res.width,
+        video_res.height,
+        video_res.duration_seconds,
+        video_res.file_size_bytes as f64 / 1_048_576.0
+    );
+    println!(
+        "Loudness:     {:.2} LUFS | True Peak: {:.2} dBTP",
+        wav_res.integrated_lufs, wav_res.true_peak_dbtp
+    );
+
+    let summary_json = serde_json::json!({
+        "title": title,
+        "character": character_label,
+        "master_wav": wav_res.master_path,
+        "master_flac": flac_res.master_path,
+        "stems": wav_res.stem_paths,
+        "mp4": video_res.mp4_path,
+        "video_width": video_res.width,
+        "video_height": video_res.height,
+        "duration_seconds": video_res.duration_seconds,
+        "integrated_lufs": wav_res.integrated_lufs,
+        "true_peak_dbtp": wav_res.true_peak_dbtp,
+        "checkpoints": finished.checkpoints,
+    });
+    let _ = std::fs::write(
+        output_dir.join("production_manifest.json"),
+        serde_json::to_string_pretty(&summary_json).unwrap(),
+    );
+
+    orch.worker.shutdown().await;
+    prog_task.abort();
+}

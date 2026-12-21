@@ -1,0 +1,17 @@
+[package]
+name = "veora-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veora"
+path = "src/main.rs"
+
+[dependencies]
+veora-core.workspace = true
+veora-dsp.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

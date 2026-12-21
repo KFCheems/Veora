@@ -1,0 +1,96 @@
+//! Pure-Rust, deterministic, studio-grade audio DSP engine for Veora.
+//!
+//! All internal processing runs at 48,000 Hz planar `f32` with `f64` filter accumulators.
+//! Zero async, zero IPC, zero SQLite, and zero UI dependencies.
+
+pub mod alignment;
+pub mod buffer;
+pub mod codec;
+pub mod dynamics;
+pub mod eq;
+pub mod fft_meter;
+pub mod gate;
+pub mod limiter;
+pub mod loudness;
+pub mod mixer;
+pub mod morph;
+pub mod pitch;
+pub mod resampler;
+pub mod reverb;
+pub mod stem_dsp;
+
+pub use alignment::{align_sub_sample_gcc_phat, apply_fractional_shift, AlignmentResult, DelayLine};
+pub use buffer::{AudioBuffer, HygieneReport};
+pub use codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
+pub use dynamics::{
+    DeEsserParams, PocketDuckerParams, SidechainPocketDucker, SplitBandDeEsser, VocalCompressor,
+    VocalCompressorParams,
+};
+pub use eq::{EqBandParams, EqBandType, ParametricEq4Band};
+pub use fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter};
+pub use gate::{GateParams, VocalHysteresisGate};
+pub use limiter::{measure_true_peak_dbtp, TruePeakLimiter};
+pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
+pub use mixer::{
+    compute_auto_vocal_match_gain_db, render_master_offline, MasteringMixer, MixRackParams,
+    MonitorMode,
+};
+pub use morph::{morph_vocal_acoustic, MorphParams};
+pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
+pub use resampler::{resample_buffer, PolyphaseSincResampler};
+pub use reverb::{HadamardFdnReverb, ReverbParams};
+pub use stem_dsp::{dereverb_and_harmony_dsp, separate_stems_dsp, DeReverbResult, StemSeparationResult};
+
+/// Canonical workstation sample rate (Hz).
+pub const INTERNAL_SAMPLE_RATE: u32 = 48_000;
+
+/// Canonical F0 analysis hop size in samples at 48 kHz (10 ms / 100 Hz frame rate).
+pub const F0_HOP_SAMPLES: usize = 480;
+
+/// Small epsilon avoiding division by zero or `log10(0)`.
+pub const EPSILON_F32: f32 = 1.0e-12;
+pub const EPSILON_F64: f64 = 1.0e-20;
+
+#[inline]
+pub fn linear_to_db(lin: f32) -> f32 {
+    if lin <= 1.0e-6 {
+        -120.0
+    } else {
+        20.0 * lin.log10()
+    }
+}
+
+#[inline]
+pub fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+#[inline]
+pub fn linear_to_db_f64(lin: f64) -> f64 {
+    if lin <= 1.0e-12 {
+        -240.0
+    } else {
+        20.0 * lin.log10()
+    }
+}
+
+#[inline]
+pub fn db_to_linear_f64(db: f64) -> f64 {
+    10.0_f64.powf(db / 20.0)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DspError {
+    #[error("invalid audio dimensions: channels={channels}, frames={frames}")]
+    InvalidDimensions { channels: usize, frames: usize },
+    #[error("invalid sample rate: {0}")]
+    InvalidSampleRate(u32),
+    #[error("empty audio buffer")]
+    EmptyBuffer,
+    #[error("decode error: {0}")]
+    Decode(String),
+    #[error("encode error: {0}")]
+    Encode(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}

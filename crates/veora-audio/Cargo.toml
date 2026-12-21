@@ -1,0 +1,14 @@
+[package]
+name = "veora-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veora-dsp.workspace = true
+arc-swap.workspace = true
+rtrb.workspace = true
+libloading.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

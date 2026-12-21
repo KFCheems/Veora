@@ -1,0 +1,20 @@
+[package]
+name = "veora-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veora-dsp.workspace = true
+veora-ipc.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+memmap2.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
