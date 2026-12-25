@@ -37,10 +37,11 @@ pub use hunter::{
 };
 pub use models::ModelManager;
 pub use neural_bridge::{
-    probe_neural_node, request_neural_convert, request_neural_separate, FallbackPolicy,
-    NeuralCapabilities, NeuralConvertRequest, NeuralConvertResponse, NeuralEngineKind,
-    NeuralNodeConfig, NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest,
-    NeuralSeparateResponse,
+    poll_neural_train, probe_neural_node, register_trained_voice_to_vault, request_neural_convert,
+    request_neural_separate, submit_neural_train, FallbackPolicy, NeuralCapabilities,
+    NeuralConvertRequest, NeuralConvertResponse, NeuralEngineKind, NeuralNodeConfig,
+    NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest, NeuralSeparateResponse,
+    NeuralTrainJobStatus, NeuralTrainRequest, TrainJobState,
 };
 pub use patch::{surgical_patch_vocal_buffer, SurgicalPatchRequest, SurgicalPatchResult};
 pub use scene::*;

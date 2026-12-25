@@ -8,12 +8,14 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    curate_dataset_files, hunt_voice_waterfall, probe_neural_node, render_music_video,
+    curate_dataset_files, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
+    register_trained_voice_to_vault, render_music_video, submit_neural_train,
     surgical_patch_vocal_buffer, CacheStats, CharacterAssetCard, CharacterAssetVault,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, ModelRecord, NeuralNodeConfig, NeuralNodeStatus,
-    PipelineOrchestrator, RegisterAssetInput, SceneDirector, SurgicalPatchRequest,
-    SurgicalPatchResult, VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
+    NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator, RegisterAssetInput,
+    SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState, VideoExportRequest,
+    VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
@@ -840,6 +842,12 @@ pub async fn get_neural_bridge_status(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainPollOutcome {
+    pub status: NeuralTrainJobStatus,
+    pub registered_asset: Option<CharacterAssetCard>,
+}
+
 #[tauri::command]
 pub async fn configure_neural_bridge(
     state: State<'_, AppState>,
@@ -849,6 +857,48 @@ pub async fn configure_neural_bridge(
     tokio::task::spawn_blocking(move || {
         config.save(&data_dir).map_err(|e| e.to_string())?;
         Ok(probe_neural_node(&config))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn submit_neural_train_job(
+    state: State<'_, AppState>,
+    request: NeuralTrainRequest,
+) -> Result<NeuralTrainJobStatus, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = NeuralNodeConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        submit_neural_train(&cfg, &request).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn poll_neural_train_job(
+    state: State<'_, AppState>,
+    job_id: String,
+    aliases: Option<Vec<String>>,
+    auto_register_vault: bool,
+) -> Result<TrainPollOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = NeuralNodeConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        let status = poll_neural_train(&cfg, &job_id).map_err(|e| e.to_string())?;
+        let registered_asset = if auto_register_vault && status.state == TrainJobState::Completed {
+            Some(
+                register_trained_voice_to_vault(&data_dir, &status, aliases.unwrap_or_default())
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok(TrainPollOutcome {
+            status,
+            registered_asset,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -930,5 +980,22 @@ mod tests {
         assert_eq!(cfg.endpoint_url, "http://127.0.0.1:18480");
         assert_eq!(cfg.timeout_secs, 180);
         assert_eq!(cfg.fallback_policy, veora_core::FallbackPolicy::StrictStudio);
+
+        let train_json = r#"{
+            "voice_name": "弦卷心",
+            "aliases": ["Kokoro"],
+            "dataset_dir": "/tmp/curated/slices",
+            "manifest_path": "/tmp/curated/curation_manifest.json",
+            "sample_rate": 48000,
+            "f0_method": "rmvpe",
+            "total_epochs": 200,
+            "batch_size": 8,
+            "save_every_epoch": 50,
+            "build_faiss_index": true
+        }"#;
+        let train_req: NeuralTrainRequest = serde_json::from_str(train_json).unwrap();
+        assert_eq!(train_req.sample_rate, 48_000);
+        assert_eq!(train_req.total_epochs, 200);
+        assert!(train_req.build_faiss_index);
     }
 }

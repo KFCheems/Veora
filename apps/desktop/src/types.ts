@@ -691,6 +691,52 @@ export interface NeuralCapabilities {
   rvc_v2_48k: boolean;
   seed_vc: boolean;
   uvr_dereverb: boolean;
+  rvc_v2_train?: boolean;
+}
+
+export type TrainJobState =
+  | "queued"
+  | "preprocessing"
+  | "extracting_f0"
+  | "training"
+  | "indexing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface NeuralTrainRequest {
+  voice_name: string;
+  aliases: string[];
+  dataset_dir: string;
+  manifest_path: string | null;
+  sample_rate: number;
+  f0_method: string;
+  total_epochs: number;
+  batch_size: number;
+  save_every_epoch: number;
+  build_faiss_index: boolean;
+}
+
+export interface NeuralTrainJobStatus {
+  job_id: string;
+  voice_name: string;
+  state: TrainJobState;
+  current_epoch: number;
+  total_epochs: number;
+  progress: number;
+  loss_g: number | null;
+  loss_d: number | null;
+  eta_secs: number | null;
+  model_path: string | null;
+  index_path: string | null;
+  sample_preview_path: string | null;
+  message: string;
+  warnings: string[];
+}
+
+export interface TrainPollOutcome {
+  status: NeuralTrainJobStatus;
+  registered_asset: CharacterAssetCard | null;
 }
 
 export interface NeuralNodeHealth {

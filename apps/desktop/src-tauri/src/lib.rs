@@ -112,6 +112,8 @@ pub fn run() {
             commands::register_character_asset,
             commands::get_neural_bridge_status,
             commands::configure_neural_bridge,
+            commands::submit_neural_train_job,
+            commands::poll_neural_train_job,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Veora Pure-Native");

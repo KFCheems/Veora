@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use veora_core::{
     curate_dataset_files, default_data_dir, hunt_voice_waterfall, native_simd_profile,
-    probe_neural_node, surgical_patch_vocal_buffer, ExportRequest, FallbackPolicy,
-    NeuralNodeConfig, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
-    VoiceHuntRequest, VoiceTargetConfig,
+    poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
+    surgical_patch_vocal_buffer, ExportRequest, FallbackPolicy, NeuralNodeConfig,
+    NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
+    TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -47,6 +48,7 @@ USAGE:
   veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [OPTIONS]
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora node (status [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
+  veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
@@ -105,6 +107,7 @@ async fn main() {
         "curate" => run_curate(&args),
         "hunt" => run_hunt(&args),
         "node" => run_node(&args),
+        "train" => run_train(&args),
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
         "patch" => run_patch(&args),
@@ -779,4 +782,115 @@ fn run_node(args: &[String]) {
             }
         }
     }
+}
+
+fn run_train(args: &[String]) {
+    let data_dir = default_data_dir();
+    let cfg = NeuralNodeConfig::load(&data_dir).unwrap_or_default();
+    let as_json = args.iter().any(|a| a == "--json");
+    let aliases: Vec<String> = parse_arg(args, "--aliases")
+        .map(|s| {
+            s.split([',', '，'])
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if args.get(1).map(String::as_str) == Some("status") {
+        let job_id = parse_arg(args, "--job-id").unwrap_or_else(|| {
+            eprintln!("Usage: veora train status --job-id <id> [--auto-register] [--aliases a,b] [--json]");
+            std::process::exit(1);
+        });
+        let status = poll_neural_train(&cfg, &job_id).unwrap_or_else(|e| {
+            eprintln!("Failed to poll training job: {e}");
+            std::process::exit(1);
+        });
+        if args.iter().any(|a| a == "--auto-register") && status.state == TrainJobState::Completed {
+            if let Ok(card) = register_trained_voice_to_vault(&data_dir, &status, aliases) {
+                if !as_json {
+                    println!(
+                        "[Veora Vault] Auto-registered '{}' ({:?}) -> {}",
+                        card.character_name, card.model_tier, card.model_path
+                    );
+                }
+            }
+        }
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            return;
+        }
+        println!(
+            "[Veora Train] Job={} | Voice='{}' | State={:?} | Epoch={}/{} ({:.0}%) | {}",
+            status.job_id,
+            status.voice_name,
+            status.state,
+            status.current_epoch,
+            status.total_epochs,
+            status.progress * 100.0,
+            status.message
+        );
+        return;
+    }
+
+    let dataset_dir = parse_arg(args, "--dataset").unwrap_or_else(|| {
+        eprintln!("Usage: veora train --dataset <slices_dir> --name <VoiceName> [--epochs 200] [--batch-size 8] [--wait] [--json]");
+        std::process::exit(1);
+    });
+    let voice_name = parse_arg(args, "--name").unwrap_or_else(|| "TrainedVoice".to_string());
+    let total_epochs = parse_arg(args, "--epochs")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(200);
+    let batch_size = parse_arg(args, "--batch-size")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(8);
+
+    let req = NeuralTrainRequest {
+        voice_name,
+        aliases: aliases.clone(),
+        dataset_dir,
+        manifest_path: parse_arg(args, "--manifest"),
+        sample_rate: 48_000,
+        f0_method: "rmvpe".to_string(),
+        total_epochs,
+        batch_size,
+        save_every_epoch: (total_epochs / 4).max(25),
+        build_faiss_index: true,
+    };
+    let mut status = submit_neural_train(&cfg, &req).unwrap_or_else(|e| {
+        eprintln!("Failed to submit neural training job: {e}");
+        std::process::exit(1);
+    });
+
+    if args.iter().any(|a| a == "--wait") {
+        while !matches!(
+            status.state,
+            TrainJobState::Completed | TrainJobState::Failed | TrainJobState::Cancelled
+        ) {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            status = poll_neural_train(&cfg, &status.job_id).unwrap_or_else(|e| {
+                eprintln!("Failed while polling training job: {e}");
+                std::process::exit(1);
+            });
+        }
+        if status.state == TrainJobState::Completed {
+            if let Ok(card) = register_trained_voice_to_vault(&data_dir, &status, aliases) {
+                if !as_json {
+                    println!(
+                        "[Veora Vault] Auto-registered '{}' -> {}",
+                        card.character_name, card.model_path
+                    );
+                }
+            }
+        }
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+        return;
+    }
+    println!(
+        "[Veora Train] Submitted job={} | Voice='{}' | State={:?} | Epochs={} | {}",
+        status.job_id, status.voice_name, status.state, status.total_epochs, status.message
+    );
 }

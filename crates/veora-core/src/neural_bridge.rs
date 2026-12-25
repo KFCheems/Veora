@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hunter::{CharacterAssetCard, CharacterAssetVault, ModelTier, RegisterAssetInput};
 use crate::CoreError;
 
 const CONFIG_FILENAME: &str = "neural_bridge.json";
@@ -98,6 +99,8 @@ pub struct NeuralCapabilities {
     pub rvc_v2_48k: bool,
     pub seed_vc: bool,
     pub uvr_dereverb: bool,
+    #[serde(default)]
+    pub rvc_v2_train: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +165,56 @@ pub struct NeuralConvertResponse {
     pub engine_used: String,
     pub f0_method_used: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainJobState {
+    Queued,
+    Preprocessing,
+    ExtractingF0,
+    Training,
+    Indexing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralTrainRequest {
+    pub voice_name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Curated clean vocal slices directory (produced by `veora curate`).
+    pub dataset_dir: String,
+    pub manifest_path: Option<String>,
+    /// Studio training sample rate (default: 48000).
+    pub sample_rate: u32,
+    /// F0 extraction method (default: `"rmvpe"`).
+    pub f0_method: String,
+    pub total_epochs: u32,
+    pub batch_size: u32,
+    pub save_every_epoch: u32,
+    pub build_faiss_index: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralTrainJobStatus {
+    pub job_id: String,
+    pub voice_name: String,
+    pub state: TrainJobState,
+    pub current_epoch: u32,
+    pub total_epochs: u32,
+    pub progress: f32,
+    pub loss_g: Option<f32>,
+    pub loss_d: Option<f32>,
+    pub eta_secs: Option<u64>,
+    pub model_path: Option<String>,
+    pub index_path: Option<String>,
+    pub sample_preview_path: Option<String>,
+    pub message: String,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -477,6 +530,108 @@ pub fn request_neural_convert(
     Ok(serde_json::from_str(&body)?)
 }
 
+/// Submit an RVC v2 48k studio voice training job (`POST /v1/train`) to the configured GPU node.
+pub fn submit_neural_train(
+    cfg: &NeuralNodeConfig,
+    req: &NeuralTrainRequest,
+) -> Result<NeuralTrainJobStatus, CoreError> {
+    if req.voice_name.trim().is_empty() {
+        return Err(CoreError::Other("voice_name must not be empty".to_string()));
+    }
+    if req.dataset_dir.trim().is_empty() {
+        return Err(CoreError::Other("dataset_dir must not be empty".to_string()));
+    }
+    let payload = serde_json::to_string(req)?;
+    let (status, body) = http_json_request(
+        cfg,
+        "POST",
+        "/v1/train",
+        Some(&payload),
+        Duration::from_secs(3),
+        Duration::from_secs(cfg.timeout_secs.max(15)),
+    )?;
+    if !(200..=299).contains(&status) {
+        return Err(CoreError::Other(format!(
+            "neural train submission failed (HTTP {status}): {}",
+            body.trim()
+        )));
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// Poll live progress (`GET /v1/train/{job_id}`) for an active or completed GPU training job.
+pub fn poll_neural_train(
+    cfg: &NeuralNodeConfig,
+    job_id: &str,
+) -> Result<NeuralTrainJobStatus, CoreError> {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err(CoreError::Other(format!("invalid training job_id '{job_id}'")));
+    }
+    let path = format!("/v1/train/{trimmed}");
+    let (status, body) = http_json_request(
+        cfg,
+        "GET",
+        &path,
+        None,
+        Duration::from_secs(3),
+        Duration::from_secs(10),
+    )?;
+    if !(200..=299).contains(&status) {
+        return Err(CoreError::Other(format!(
+            "neural train poll failed (HTTP {status}): {}",
+            body.trim()
+        )));
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// Automatically register a completed RVC v2 48k training job's `.pth` / `.index` artifacts into
+/// the local `CharacterAssetVault` so future Mode 1 / Mode 3 L1 voice hunts hit immediately.
+pub fn register_trained_voice_to_vault(
+    data_dir: &Path,
+    status: &NeuralTrainJobStatus,
+    aliases: Vec<String>,
+) -> Result<CharacterAssetCard, CoreError> {
+    if status.state != TrainJobState::Completed {
+        return Err(CoreError::Other(format!(
+            "cannot register training job '{}' in state {:?}",
+            status.job_id, status.state
+        )));
+    }
+    let model_path = status
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Other(format!(
+                "completed training job '{}' did not return a model_path",
+                status.job_id
+            ))
+        })?
+        .to_string();
+
+    let mut vault = CharacterAssetVault::load(data_dir)?;
+    let card = vault.register_asset(RegisterAssetInput {
+        character_name: status.voice_name.clone(),
+        aliases,
+        model_tier: ModelTier::StudioRvcV2,
+        model_path,
+        index_path: status.index_path.clone(),
+        sample_preview_path: status.sample_preview_path.clone(),
+        source_origin: format!("neural-train:{}", status.job_id),
+    });
+    vault.save(data_dir)?;
+    Ok(card)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +691,7 @@ mod tests {
                             rvc_v2_48k: true,
                             seed_vc: true,
                             uvr_dereverb: true,
+                            rvc_v2_train: true,
                         },
                     })
                     .unwrap()
@@ -694,5 +850,150 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn neural_train_submit_poll_and_auto_register_to_vault() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(tot) = expected {
+                        if raw.len() >= tot {
+                            break;
+                        }
+                    }
+                }
+                let body = match step {
+                    0 => serde_json::to_string(&NeuralTrainJobStatus {
+                        job_id: "train-kokoro-01".into(),
+                        voice_name: "弦卷心".into(),
+                        state: TrainJobState::Queued,
+                        current_epoch: 0,
+                        total_epochs: 200,
+                        progress: 0.0,
+                        loss_g: None,
+                        loss_d: None,
+                        eta_secs: Some(900),
+                        model_path: None,
+                        index_path: None,
+                        sample_preview_path: None,
+                        message: "Queued on RTX 4090".into(),
+                        warnings: vec![],
+                    })
+                    .unwrap(),
+                    1 => serde_json::to_string(&NeuralTrainJobStatus {
+                        job_id: "train-kokoro-01".into(),
+                        voice_name: "弦卷心".into(),
+                        state: TrainJobState::Training,
+                        current_epoch: 100,
+                        total_epochs: 200,
+                        progress: 0.5,
+                        loss_g: Some(14.2),
+                        loss_d: Some(1.8),
+                        eta_secs: Some(420),
+                        model_path: None,
+                        index_path: None,
+                        sample_preview_path: None,
+                        message: "Epoch 100/200".into(),
+                        warnings: vec![],
+                    })
+                    .unwrap(),
+                    _ => serde_json::to_string(&NeuralTrainJobStatus {
+                        job_id: "train-kokoro-01".into(),
+                        voice_name: "弦卷心".into(),
+                        state: TrainJobState::Completed,
+                        current_epoch: 200,
+                        total_epochs: 200,
+                        progress: 1.0,
+                        loss_g: Some(8.4),
+                        loss_d: Some(1.4),
+                        eta_secs: Some(0),
+                        model_path: Some("/models/kokoro_48k.pth".into()),
+                        index_path: Some("/models/kokoro_48k.index".into()),
+                        sample_preview_path: Some("/models/kokoro_preview.wav".into()),
+                        message: "Training & FAISS index completed".into(),
+                        warnings: vec![],
+                    })
+                    .unwrap(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = NeuralNodeConfig {
+            endpoint_url: format!("http://{addr}"),
+            api_token: Some("train-key".into()),
+            timeout_secs: 30,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        let submitted = submit_neural_train(
+            &cfg,
+            &NeuralTrainRequest {
+                voice_name: "弦卷心".into(),
+                aliases: vec!["Kokoro".into()],
+                dataset_dir: "/tmp/curated/slices".into(),
+                manifest_path: Some("/tmp/curated/curation_manifest.json".into()),
+                sample_rate: 48_000,
+                f0_method: "rmvpe".into(),
+                total_epochs: 200,
+                batch_size: 8,
+                save_every_epoch: 50,
+                build_faiss_index: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(submitted.state, TrainJobState::Queued);
+
+        let mid = poll_neural_train(&cfg, &submitted.job_id).unwrap();
+        assert_eq!(mid.state, TrainJobState::Training);
+        assert_eq!(mid.current_epoch, 100);
+
+        let done = poll_neural_train(&cfg, &submitted.job_id).unwrap();
+        assert_eq!(done.state, TrainJobState::Completed);
+
+        let tmp = std::env::temp_dir().join(format!("veora_train_vault_{}", uuid::Uuid::new_v4()));
+        let card = register_trained_voice_to_vault(&tmp, &done, vec!["Kokoro".into()]).unwrap();
+        assert_eq!(card.character_name, "弦卷心");
+        assert_eq!(card.model_tier, ModelTier::StudioRvcV2);
+        assert_eq!(card.model_path, "/models/kokoro_48k.pth");
+        assert_eq!(card.index_path.as_deref(), Some("/models/kokoro_48k.index"));
+
+        let vault = CharacterAssetVault::load(&tmp).unwrap();
+        assert_eq!(vault.assets.len(), 1);
+        assert!(poll_neural_train(&cfg, "../bad").is_err());
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

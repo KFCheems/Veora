@@ -24,8 +24,10 @@ import type {
   ModelTier,
   NeuralNodeConfig,
   NeuralNodeStatus,
+  NeuralTrainJobStatus,
   SurgicalPatchRequest,
   SurgicalPatchResult,
+  TrainPollOutcome,
   VocalDefect,
   VocalQualityReport,
   VoiceHuntPlan,
@@ -108,6 +110,9 @@ export function ThreeModeStudioDrawer({
   });
   const [curateBusy, setCurateBusy] = useState(false);
   const [curateOutcome, setCurateOutcome] = useState<DatasetCurationOutcome | null>(null);
+  const [trainEpochs, setTrainEpochs] = useState(200);
+  const [trainBusy, setTrainBusy] = useState(false);
+  const [trainJob, setTrainJob] = useState<NeuralTrainJobStatus | null>(null);
 
   // Mode 3: Voice Hunter & Vault
   const [huntPrompt, setHuntPrompt] = useState("让弦卷心唱《Idol》");
@@ -288,6 +293,60 @@ export function ThreeModeStudioDrawer({
       onToast(`提纯失败: ${e}`, true);
     } finally {
       setCurateBusy(false);
+    }
+  };
+
+  const submitRemoteTrain = async () => {
+    if (!curateOutcome) return;
+    setTrainBusy(true);
+    try {
+      const status = await invoke<NeuralTrainJobStatus>("submit_neural_train_job", {
+        request: {
+          voice_name: curateOutcome.voice_name,
+          aliases: [],
+          dataset_dir: curateOutcome.slices_dir,
+          manifest_path: curateOutcome.manifest_path,
+          sample_rate: 48000,
+          f0_method: "rmvpe",
+          total_epochs: trainEpochs,
+          batch_size: 8,
+          save_every_epoch: Math.max(25, Math.floor(trainEpochs / 4)),
+          build_faiss_index: true,
+        },
+      });
+      setTrainJob(status);
+      onToast(`已提交远程 GPU 自训任务：${status.job_id} (${status.total_epochs} epochs)`);
+    } catch (e) {
+      onToast(`提交远程训练失败: ${e}`, true);
+    } finally {
+      setTrainBusy(false);
+    }
+  };
+
+  const pollRemoteTrain = async () => {
+    if (!trainJob) return;
+    setTrainBusy(true);
+    try {
+      const out = await invoke<TrainPollOutcome>("poll_neural_train_job", {
+        jobId: trainJob.job_id,
+        aliases: [],
+        autoRegisterVault: true,
+      });
+      setTrainJob(out.status);
+      if (out.registered_asset) {
+        refreshVault();
+        onToast(
+          `训练完成并已自动入库 CharacterAssetVault：${out.registered_asset.character_name}`
+        );
+      } else {
+        onToast(
+          `训练进度：${out.status.state} · Epoch ${out.status.current_epoch}/${out.status.total_epochs}`
+        );
+      }
+    } catch (e) {
+      onToast(`查询训练进度失败: ${e}`, true);
+    } finally {
+      setTrainBusy(false);
     }
   };
 
@@ -814,6 +873,57 @@ export function ThreeModeStudioDrawer({
                     将刚蒸馏的 .vvoice 胶囊直接点亮到当前声场
                   </button>
                 )}
+
+                <div
+                  style={{
+                    marginTop: 8,
+                    paddingTop: 8,
+                    borderTop: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div className="tm-row">
+                    <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      RVC v2 48k Epochs
+                      <input
+                        type="number"
+                        min={50}
+                        max={1000}
+                        step={50}
+                        value={trainEpochs}
+                        onChange={(e) => setTrainEpochs(Math.max(50, Number(e.target.value)))}
+                        style={{ width: 72, padding: "3px 6px" }}
+                      />
+                    </label>
+                    <button
+                      className="cta-cyan"
+                      onClick={submitRemoteTrain}
+                      disabled={trainBusy}
+                      style={{ flex: 1 }}
+                    >
+                      {trainBusy ? "通信中..." : "一键提交远程 GPU 自训并自动入库"}
+                    </button>
+                  </div>
+                  {trainJob && (
+                    <div style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span className="mono">
+                          {trainJob.job_id} · {trainJob.state} · {trainJob.current_epoch}/{trainJob.total_epochs} ({(trainJob.progress * 100).toFixed(0)}%)
+                        </span>
+                        <button onClick={pollRemoteTrain} disabled={trainBusy} style={{ fontSize: 10.5, padding: "2px 8px" }}>
+                          刷新进度
+                        </button>
+                      </div>
+                      <div style={{ color: "var(--ink-secondary)" }}>
+                        {trainJob.message}
+                        {trainJob.loss_g !== null ? ` · loss_g=${trainJob.loss_g.toFixed(2)}` : ""}
+                        {trainJob.model_path ? ` · ${trainJob.model_path}` : ""}
+                      </div>
+                    </div>
+                  )}
+                </div>
                 {curateOutcome.curation.warnings.length > 0 && (
                   <div className="tm-warning-box">
                     {curateOutcome.curation.warnings.map((w, i) => (
