@@ -8,15 +8,15 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    render_music_video, surgical_patch_vocal_buffer, CacheStats, DirectionOutcome, ExportRequest,
-    ExportResult, GestureKeyframe, HardwareStatus, LivingScene, ModelRecord, PipelineOrchestrator,
-    SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, VideoExportRequest,
-    VideoExportResult,
+    curate_dataset_files, render_music_video, surgical_patch_vocal_buffer, CacheStats,
+    DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
+    HardwareStatus, LivingScene, ModelRecord, PipelineOrchestrator, SceneDirector,
+    SurgicalPatchRequest, SurgicalPatchResult, VideoExportRequest, VideoExportResult,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
-    ExpressionParams, HarmonyRole, SceneMonitorMode, StagePosition, VocalQualityReport,
-    WavBitDepth,
+    CurationConfig, ExpressionParams, HarmonyRole, SceneMonitorMode, StagePosition,
+    VocalQualityReport, WavBitDepth,
 };
 use veora_nn::DistillationReport;
 
@@ -759,6 +759,30 @@ pub async fn patch_vocal_window(
         )
         .map_err(|e| e.to_string())?;
         Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn curate_voice_dataset(
+    input_paths: Vec<String>,
+    output_dir: String,
+    voice_name: String,
+    config: Option<CurationConfig>,
+    forge_vvoice: bool,
+) -> Result<DatasetCurationOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths: Vec<PathBuf> = input_paths.into_iter().map(PathBuf::from).collect();
+        let cfg = config.unwrap_or_default();
+        curate_dataset_files(
+            &paths,
+            std::path::Path::new(&output_dir),
+            &voice_name,
+            &cfg,
+            forge_vvoice,
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

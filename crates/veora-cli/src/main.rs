@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    default_data_dir, native_simd_profile, surgical_patch_vocal_buffer, ExportRequest,
-    PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest, VoiceTargetConfig,
+    curate_dataset_files, default_data_dir, native_simd_profile, surgical_patch_vocal_buffer,
+    ExportRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
+    VoiceTargetConfig,
 };
 use veora_dsp::{
-    decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ExportBitDepth,
-    VenuePreset, WavBitDepth,
+    decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
+    ExportBitDepth, VenuePreset, WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -42,6 +43,7 @@ fn print_usage() {
 USAGE:
   veora direct (--song <audio> | --demo | --void) [OPTIONS]
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
+  veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [OPTIONS]
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
@@ -97,6 +99,7 @@ async fn main() {
             println!("veora {} (pure-native {})", env!("CARGO_PKG_VERSION"), native_simd_profile());
         }
         "forge" => run_forge(&args),
+        "curate" => run_curate(&args),
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
         "patch" => run_patch(&args),
@@ -554,6 +557,71 @@ fn run_patch(args: &[String]) {
         result.after.defect_counts.total()
     );
     for w in &result.warnings {
+        println!("  [WARN] {w}");
+    }
+}
+
+fn run_curate(args: &[String]) {
+    let inputs: Vec<PathBuf> = parse_all_args(args, "--input")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    if inputs.is_empty() {
+        eprintln!("Missing --input <file_or_dir>");
+        print_usage();
+        std::process::exit(1);
+    }
+    let name = parse_arg(args, "--name").unwrap_or_else(|| "CustomVoice".to_string());
+    let output_dir = PathBuf::from(
+        parse_arg(args, "--output-dir").unwrap_or_else(|| format!("./outputs/curated_{name}")),
+    );
+    let forge_vvoice = args.iter().any(|a| a == "--forge-vvoice");
+
+    let mut cfg = CurationConfig {
+        separate_vocals: args.iter().any(|a| a == "--separate"),
+        dereverb_lead: args.iter().any(|a| a == "--dereverb"),
+        ..Default::default()
+    };
+    if let Some(v) = parse_arg(args, "--min-sim").and_then(|s| s.parse().ok()) {
+        cfg.min_speaker_similarity = v;
+    }
+    if let Some(v) = parse_arg(args, "--min-snr").and_then(|s| s.parse().ok()) {
+        cfg.min_snr_db = v;
+    }
+
+    println!(
+        "[Veora Curate] Purifying {} input path(s) for '{}' -> {} ...",
+        inputs.len(),
+        name,
+        output_dir.display()
+    );
+    let outcome = curate_dataset_files(&inputs, &output_dir, &name, &cfg, forge_vvoice)
+        .unwrap_or_else(|e| {
+            eprintln!("Dataset curation failed: {e}");
+            std::process::exit(1);
+        });
+    let r = &outcome.curation;
+    println!(
+        "[Veora Curate] Done: {} files ({:.1}s) -> {} accepted slices ({:.1}s, mean SNR {:.1} dB, mean speaker sim {:.2}) | {} rejected (short={}, snr={}, voiced={}, clip={}, off_speaker={})",
+        r.total_input_files,
+        r.total_input_sec,
+        r.accepted_slices,
+        r.accepted_duration_sec,
+        r.mean_snr_db,
+        r.mean_speaker_similarity,
+        r.rejected_slices,
+        r.rejection_breakdown.too_short,
+        r.rejection_breakdown.low_snr,
+        r.rejection_breakdown.low_voicing,
+        r.rejection_breakdown.hard_clipped,
+        r.rejection_breakdown.off_speaker_outlier
+    );
+    println!("  Slices dir: {}", outcome.slices_dir);
+    println!("  Manifest:   {}", outcome.manifest_path);
+    if let Some(cap) = &outcome.vvoice_capsule_path {
+        println!("  Preview:    {cap}");
+    }
+    for w in &r.warnings {
         println!("  [WARN] {w}");
     }
 }

@@ -106,6 +106,7 @@ pub fn run() {
             commands::export_living_scene_video,
             commands::inspect_vocal_qc,
             commands::patch_vocal_window,
+            commands::curate_voice_dataset,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Veora Pure-Native");
