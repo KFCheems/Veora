@@ -1047,4 +1047,61 @@ mod tests {
         };
         assert!(register_trained_voice_to_vault(&tmp, &empty_voice_status, vec![]).is_err());
     }
+
+    #[test]
+    fn neural_bridge_cross_process_contract_with_reference_server() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let server_py = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../services/neural-node/server.py");
+        if !server_py.is_file() {
+            return;
+        }
+        let Ok(mut child) = Command::new("python3")
+            .arg(&server_py)
+            .args(["--host", "127.0.0.1", "--port", "0", "--token", "contract-tok"])
+            .env("VEORA_NODE_QUIET", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut ready_line = String::new();
+        let _ = reader.read_line(&mut ready_line);
+        let endpoint_url = ready_line
+            .trim()
+            .strip_prefix("VEORA_NEURAL_NODE_READY ")
+            .expect("reference neural node should emit READY line")
+            .to_string();
+
+        // 1. Wrong token must fail auth (unreachable / HTTP 401)
+        let bad_cfg = NeuralNodeConfig {
+            endpoint_url: endpoint_url.clone(),
+            api_token: Some("wrong-tok".to_string()),
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        let bad_status = probe_neural_node(&bad_cfg);
+        assert!(!bad_status.reachable);
+
+        // 2. Matching Bearer token must succeed & decode NeuralNodeHealth cleanly
+        let ok_cfg = NeuralNodeConfig {
+            endpoint_url,
+            api_token: Some("contract-tok".to_string()),
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        let ok_status = probe_neural_node(&ok_cfg);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(ok_status.reachable, "expected reachable, err={:?}", ok_status.error);
+        let health = ok_status.health.expect("health payload");
+        assert_eq!(health.status, "ok");
+        assert!(!health.version.is_empty());
+    }
 }

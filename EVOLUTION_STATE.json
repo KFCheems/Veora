@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 12,
-  "last_mode": "red_team_prune",
+  "round_count": 13,
+  "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T13:52:00Z",
+  "last_updated_utc": "2026-12-25T15:32:00Z",
   "baseline": {
-    "workspace_tests_passed": 56,
+    "workspace_tests_passed": 57,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 705,
+    "desktop_vite_build_ms": 709,
     "curate_114s_audio_ms": 411,
     "inspect_qc_214s_audio_ms": 440,
     "inspect_qc_214s_max_rss_kb": 110488,
@@ -27,6 +27,7 @@
     "R9: Mode 2/3 Remote GPU Training Bridge (/v1/train submit/poll protocol, automatic CharacterAssetVault studio RVC v2 registration, CLI veora train, Tauri IPC & Mode 2 UI one-click train/progress panel)",
     "R10: Mode 1 Surgical Neural Patch (surgical_patch_vocal_buffer_with_node dispatches ±1.5s crack context window to /v1/convert with GCC-PHAT sub-sample alignment, Hann crossfade, bit-exact outside-window preservation, StrictStudio fail-closed, CLI --model/--index/--ref & Desktop Mode 1 model picker)",
     "R11: Mode 3 Autonomous Runner (execute_autonomous_cover end-to-end L1 RVC v2 / L2 Seed-VC zero-shot / L3 curate->/v1/train->vault->cover + automatic post-QC handoff to Mode 1 across Core, CLI veora hunt --song-audio, Tauri IPC & Desktop UI)",
-    "R12: Red-Team & Prune (eliminated NaN/Inf clamp panic in surgical patch, verified +37-sample GCC-PHAT realignment <2 samples, strict ASCII allowlist for /v1/train job_id against HTTP smuggling, bounded 3-retry transient 503 recovery & zero-copy stereo mixdown in Mode 3 autonomous runner)"
+    "R12: Red-Team & Prune (eliminated NaN/Inf clamp panic in surgical patch, verified +37-sample GCC-PHAT realignment <2 samples, strict ASCII allowlist for /v1/train job_id against HTTP smuggling, bounded 3-retry transient 503 recovery & zero-copy stereo mixdown in Mode 3 autonomous runner)",
+    "R13: Reference Studio GPU Neural Node (zero-dep services/neural-node/server.py implementing GET /health, POST /v1/separate, POST /v1/convert, POST/GET /v1/train with Bearer auth, shell-free argv templating, honest HTTP 503 fail-closed, stdlib unittest & Rust cross-process contract test)"
   ]
 }
