@@ -27,6 +27,10 @@ use crate::blob_store::BlobStore;
 use crate::db::StateDb;
 use crate::models::ModelManager;
 use crate::native_simd_profile;
+use crate::neural_bridge::{
+    probe_neural_node, request_neural_convert, request_neural_separate, FallbackPolicy,
+    NeuralConvertRequest, NeuralEngineKind, NeuralNodeConfig, NeuralSeparateRequest,
+};
 use crate::types::{
     CacheStats, CrashRecoveryInfo, ExportRequest, ExportResult, HardwareStatus, PipelineConfig,
     PitchContourData, PitchEditPoint, ProjectSummary, ReferenceVocalInfo, StageId,
@@ -471,7 +475,7 @@ impl PipelineOrchestrator {
         self.db
             .record_job_state(job_id, &pid, "running", StageId::Separate.as_str())?;
         let sep_fp = Self::sha256_str(&["separate", &ingest_hash, "native-dualres-hpss-wiener"]);
-        let (raw_vocal, backing, raw_vocal_hash, backing_hash, sep_hit) =
+        let (raw_vocal, backing, raw_vocal_hash, backing_hash, sep_hit, sep_backend) =
             if let Some(cp) = self.db.get_checkpoint(&pid, StageId::Separate.as_str())? {
                 if cp.input_fingerprint == sep_fp {
                     if let Ok(m) = serde_json::from_str::<SeparateManifest>(&cp.output_manifest_json) {
@@ -480,25 +484,25 @@ impl PipelineOrchestrator {
                             self.blobs.get_buffer(&m.backing_blob),
                         ) {
                             emit_done(StageId::Separate, true, 0, &cp.backend_used, "命中分离缓存");
-                            (vb, bb, m.raw_vocal_blob, m.backing_blob, true)
+                            (vb, bb, m.raw_vocal_blob, m.backing_blob, true, cp.backend_used)
                         } else {
-                            let (v, b, vh, bh) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
-                            (v, b, vh, bh, false)
+                            let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                            (v, b, vh, bh, false, be)
                         }
                     } else {
-                        let (v, b, vh, bh) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
-                        (v, b, vh, bh, false)
+                        let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                        (v, b, vh, bh, false, be)
                     }
                 } else {
-                    let (v, b, vh, bh) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
-                    (v, b, vh, bh, false)
+                    let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                    (v, b, vh, bh, false, be)
                 }
             } else {
-                let (v, b, vh, bh) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
-                (v, b, vh, bh, false)
+                let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                (v, b, vh, bh, false, be)
             };
         if !sep_hit {
-            emit_done(StageId::Separate, false, 1, "native-dualres-hpss-wiener", "双分辨率分离完成");
+            emit_done(StageId::Separate, false, 1, &sep_backend, "人声/伴奏分离完成");
         }
         project.artifacts.raw_vocal_blob = Some(raw_vocal_hash.clone());
         project.artifacts.backing_blob = Some(backing_hash);
@@ -614,24 +618,24 @@ impl PipelineOrchestrator {
                             emit_done(StageId::VoiceConvert, true, 0, &cp.backend_used, "命中神经合成缓存");
                             (cb, m.converted_vocal_blob, m.alignment, m.auto_vocal_match_gain_db)
                         } else {
-                            let res = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
-                            emit_done(StageId::VoiceConvert, false, 1, "veora-nn-hnm", "纯原生神经 HNM 合成完成");
-                            res
+                            let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                            emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
+                            (cb, ch, al, am)
                         }
                     } else {
-                        let res = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
-                        emit_done(StageId::VoiceConvert, false, 1, "veora-nn-hnm", "纯原生神经 HNM 合成完成");
-                        res
+                        let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                        emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
+                        (cb, ch, al, am)
                     }
                 } else {
-                    let res = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
-                    emit_done(StageId::VoiceConvert, false, 1, "veora-nn-hnm", "纯原生神经 HNM 合成完成");
-                    res
+                    let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                    emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
+                    (cb, ch, al, am)
                 }
             } else {
-                let res = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
-                emit_done(StageId::VoiceConvert, false, 1, "veora-nn-hnm", "纯原生神经 HNM 合成完成");
-                res
+                let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
+                (cb, ch, al, am)
             };
 
         project.artifacts.converted_vocal_blob = Some(conv_hash);
@@ -683,11 +687,63 @@ impl PipelineOrchestrator {
         pid: &str,
         ingest: &AudioBuffer,
         fp: &str,
-    ) -> Result<(AudioBuffer, AudioBuffer, String, String), CoreError> {
+    ) -> Result<(AudioBuffer, AudioBuffer, String, String, String), CoreError> {
         let t0 = Instant::now();
-        let sep = separate_stems_dsp(ingest)?;
-        let vm = self.blobs.put_buffer(&sep.vocal)?;
-        let bm = self.blobs.put_buffer(&sep.backing)?;
+        let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
+        let node_status = probe_neural_node(&node_cfg);
+        let has_roformer = node_status
+            .health
+            .as_ref()
+            .is_some_and(|h| h.capabilities.bs_roformer);
+
+        let (vocal, backing, backend_used) = if node_status.reachable && has_roformer {
+            let tmp_dir = self.data_dir.join("tmp_neural").join(Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&tmp_dir)?;
+            let in_wav = tmp_dir.join("ingest.wav");
+            export_wav(ingest, &in_wav, WavBitDepth::Float32, ingest.sample_rate)?;
+            let res = request_neural_separate(
+                &node_cfg,
+                &NeuralSeparateRequest {
+                    input_wav_path: in_wav.to_string_lossy().into_owned(),
+                    output_dir: tmp_dir.to_string_lossy().into_owned(),
+                    model: "bs-roformer".to_string(),
+                },
+            );
+            match res {
+                Ok(resp) => {
+                    let mut v = decode_audio_file(Path::new(&resp.vocal_path))?.to_stereo();
+                    v.sanitize_and_remove_dc();
+                    let v = resample_buffer(&v, INTERNAL_SAMPLE_RATE)?;
+                    let mut b = decode_audio_file(Path::new(&resp.backing_path))?.to_stereo();
+                    b.sanitize_and_remove_dc();
+                    let b = resample_buffer(&b, INTERNAL_SAMPLE_RATE)?;
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    (v, b, resp.model_used)
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                        return Err(CoreError::Other(format!(
+                            "StrictStudio blocked preview fallback after BS-RoFormer dispatch failed: {e}"
+                        )));
+                    }
+                    let sep = separate_stems_dsp(ingest)?;
+                    (sep.vocal, sep.backing, sep.backend)
+                }
+            }
+        } else {
+            if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                return Err(CoreError::Other(format!(
+                    "StrictStudio blocked preview DSP separation: studio neural node {} is unavailable or lacks BS-RoFormer.",
+                    node_cfg.endpoint_url
+                )));
+            }
+            let sep = separate_stems_dsp(ingest)?;
+            (sep.vocal, sep.backing, sep.backend)
+        };
+
+        let vm = self.blobs.put_buffer(&vocal)?;
+        let bm = self.blobs.put_buffer(&backing)?;
         let manifest = serde_json::to_string(&SeparateManifest {
             raw_vocal_blob: vm.hash.clone(),
             backing_blob: bm.hash.clone(),
@@ -698,9 +754,9 @@ impl PipelineOrchestrator {
             fp,
             &manifest,
             t0.elapsed().as_millis() as u64,
-            &sep.backend,
+            &backend_used,
         )?;
-        Ok((sep.vocal, sep.backing, vm.hash, bm.hash))
+        Ok((vocal, backing, vm.hash, bm.hash, backend_used))
     }
 
     fn compute_dereverb(
@@ -776,44 +832,133 @@ impl PipelineOrchestrator {
         edited_f0: &[f32],
         cfg: &PipelineConfig,
         fp: &str,
-    ) -> Result<(AudioBuffer, String, veora_dsp::AlignmentResult, f32), CoreError> {
+    ) -> Result<(AudioBuffer, String, veora_dsp::AlignmentResult, f32, String), CoreError> {
         let t0 = Instant::now();
-        let capsule: VoiceDnaCapsule = match &cfg.voice_target {
-            VoiceTargetConfig::NativeCapsule { capsule_path } => {
-                VoiceDnaCapsule::load_from_file(Path::new(capsule_path))?
+        let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
+        let node_status = probe_neural_node(&node_cfg);
+        let engine_opt = node_status.health.as_ref().and_then(|h| {
+            if h.capabilities.rvc_v2_48k {
+                Some(NeuralEngineKind::RvcV2)
+            } else if h.capabilities.seed_vc {
+                Some(NeuralEngineKind::SeedVc)
+            } else {
+                None
             }
-            VoiceTargetConfig::AcousticMorph {
-                reference_blob: Some(ref_hash),
-                ..
-            } => {
-                let ref_buf = self.blobs.get_buffer(ref_hash)?;
-                let (cap, _) = distill_voice_capsule(&ref_buf, "ReferenceDNA", false)?;
-                cap
+        });
+
+        let neural_attempt: Option<(AudioBuffer, String)> = if node_status.reachable {
+            if let Some(engine) = engine_opt {
+                let tmp_dir = self.data_dir.join("tmp_neural").join(Uuid::new_v4().to_string());
+                std::fs::create_dir_all(&tmp_dir)?;
+                let in_wav = tmp_dir.join("lead_dry.wav");
+                let out_wav = tmp_dir.join("converted.wav");
+                export_wav(lead_dry, &in_wav, WavBitDepth::Float32, lead_dry.sample_rate)?;
+                let (model_path, reference_clip_path) = match &cfg.voice_target {
+                    VoiceTargetConfig::NativeCapsule { capsule_path } => {
+                        (Some(capsule_path.clone()), None)
+                    }
+                    VoiceTargetConfig::AcousticMorph {
+                        reference_blob: Some(ref_hash),
+                        ..
+                    } => {
+                        let ref_buf = self.blobs.get_buffer(ref_hash)?;
+                        let ref_wav = tmp_dir.join("ref.wav");
+                        export_wav(&ref_buf, &ref_wav, WavBitDepth::Float32, ref_buf.sample_rate)?;
+                        (None, Some(ref_wav.to_string_lossy().into_owned()))
+                    }
+                    VoiceTargetConfig::AcousticMorph {
+                        reference_blob: None,
+                        ..
+                    } => (None, None),
+                };
+                let res = request_neural_convert(
+                    &node_cfg,
+                    &NeuralConvertRequest {
+                        vocal_wav_path: in_wav.to_string_lossy().into_owned(),
+                        output_wav_path: out_wav.to_string_lossy().into_owned(),
+                        engine,
+                        model_path,
+                        index_path: None,
+                        reference_clip_path,
+                        f0_method: "rmvpe".to_string(),
+                        transpose: cfg.semitones.round() as i32,
+                        index_rate: 0.75,
+                        protect: cfg.protect,
+                        formant_shift: cfg.formant_shift,
+                    },
+                );
+                match res {
+                    Ok(resp) => {
+                        let mut conv =
+                            decode_audio_file(Path::new(&resp.output_wav_path))?.to_stereo();
+                        conv.sanitize_and_remove_dc();
+                        let conv = resample_buffer(&conv, INTERNAL_SAMPLE_RATE)?;
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        Some((conv, resp.engine_used))
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                            return Err(CoreError::Other(format!(
+                                "StrictStudio blocked HNM fallback after neural convert failed: {e}"
+                            )));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
             }
-            VoiceTargetConfig::AcousticMorph {
-                reference_blob: None,
-                ..
-            } => builtin_neural_archetypes()
-                .into_iter()
-                .next()
-                .expect("builtin archetype"),
+        } else {
+            None
         };
 
-        let mut converted = synthesize_hnm_phrase(
-            lead_dry,
-            &[(&capsule, 1.0)],
-            orig_f0,
-            edited_f0,
-            None,
-            None,
-            &HnmSynthParams {
-                protect: cfg.protect,
-                formant_shift: cfg.formant_shift,
-                vibrato_depth: 0.16,
-                expression: ExpressionParams::default(),
-                f0_hop_samples: F0_HOP_SAMPLES,
-            },
-        )?;
+        let (mut converted, backend_used) = if let Some((buf, be)) = neural_attempt {
+            (buf, be)
+        } else {
+            if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                return Err(CoreError::Other(format!(
+                    "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} is unavailable or lacks RVC v2 48k / Seed-VC.",
+                    node_cfg.endpoint_url
+                )));
+            }
+            let capsule: VoiceDnaCapsule = match &cfg.voice_target {
+                VoiceTargetConfig::NativeCapsule { capsule_path } => {
+                    VoiceDnaCapsule::load_from_file(Path::new(capsule_path))?
+                }
+                VoiceTargetConfig::AcousticMorph {
+                    reference_blob: Some(ref_hash),
+                    ..
+                } => {
+                    let ref_buf = self.blobs.get_buffer(ref_hash)?;
+                    let (cap, _) = distill_voice_capsule(&ref_buf, "ReferenceDNA", false)?;
+                    cap
+                }
+                VoiceTargetConfig::AcousticMorph {
+                    reference_blob: None,
+                    ..
+                } => builtin_neural_archetypes()
+                    .into_iter()
+                    .next()
+                    .expect("builtin archetype"),
+            };
+            let buf = synthesize_hnm_phrase(
+                lead_dry,
+                &[(&capsule, 1.0)],
+                orig_f0,
+                edited_f0,
+                None,
+                None,
+                &HnmSynthParams {
+                    protect: cfg.protect,
+                    formant_shift: cfg.formant_shift,
+                    vibrato_depth: 0.16,
+                    expression: ExpressionParams::default(),
+                    f0_hop_samples: F0_HOP_SAMPLES,
+                },
+            )?;
+            (buf, "veora-nn-hnm".to_string())
+        };
         converted.resize_frames(lead_dry.num_frames());
 
         let alignment = align_sub_sample_gcc_phat(lead_dry, &converted, 2400);
@@ -837,9 +982,9 @@ impl PipelineOrchestrator {
             fp,
             &manifest,
             t0.elapsed().as_millis() as u64,
-            "veora-nn-hnm",
+            &backend_used,
         )?;
-        Ok((converted, cm.hash, alignment, auto_match))
+        Ok((converted, cm.hash, alignment, auto_match, backend_used))
     }
 
     pub fn export_master(
@@ -935,5 +1080,135 @@ mod tests {
         assert!(!stage_degradation_warnings(StageId::VoiceConvert, "veora-nn-hnm").is_empty());
         assert!(stage_degradation_warnings(StageId::VoiceConvert, "rvc-v2-titan-48k").is_empty());
         assert!(stage_degradation_warnings(StageId::MixMaster, "native-r128-master").is_empty());
+    }
+
+    #[test]
+    fn strict_studio_blocks_separate_and_vc_when_neural_node_offline() {
+        let dir = std::env::temp_dir().join(format!("veora_dag_strict_{}", Uuid::new_v4()));
+        let orch = PipelineOrchestrator::open(&dir).unwrap();
+        let cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".to_string(),
+            api_token: None,
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&dir).unwrap();
+
+        let dummy = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, 4800).unwrap();
+        let sep_err = orch.compute_separate("p1", &dummy, "fp_sep").unwrap_err();
+        assert!(sep_err.to_string().contains("StrictStudio"));
+
+        let vc_err = orch
+            .compute_vc("p1", &dummy, &[], &[], &PipelineConfig::default(), "fp_vc")
+            .unwrap_err();
+        assert!(vc_err.to_string().contains("StrictStudio"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_separate_dispatches_to_online_neural_node_with_zero_warnings() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!("veora_dag_node_{}", Uuid::new_v4()));
+        let orch = PipelineOrchestrator::open(&dir).unwrap();
+        let stem_dir = dir.join("node_out");
+        std::fs::create_dir_all(&stem_dir).unwrap();
+        let vocal_wav = stem_dir.join("vocal.wav");
+        let backing_wav = stem_dir.join("backing.wav");
+        let sample_buf = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, 4800).unwrap();
+        export_wav(&sample_buf, &vocal_wav, WavBitDepth::Float32, INTERNAL_SAMPLE_RATE).unwrap();
+        export_wav(&sample_buf, &backing_wav, WavBitDepth::Float32, INTERNAL_SAMPLE_RATE).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let v_str = vocal_wav.to_string_lossy().into_owned();
+        let b_str = backing_wav.to_string_lossy().into_owned();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(tot) = expected {
+                        if raw.len() >= tot {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let body = if req.starts_with("GET /health ") {
+                    serde_json::json!({
+                        "status": "ok",
+                        "device": "Test GPU",
+                        "vram_gb": 16.0,
+                        "version": "test-0.1",
+                        "capabilities": {
+                            "bs_roformer": true,
+                            "rmvpe": true,
+                            "rvc_v2_48k": true,
+                            "seed_vc": false,
+                            "uvr_dereverb": false
+                        }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "vocal_path": v_str,
+                        "backing_path": b_str,
+                        "model_used": "bs-roformer-viperx-1297",
+                        "elapsed_ms": 120,
+                        "warnings": []
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        NeuralNodeConfig {
+            endpoint_url: format!("http://{}", addr),
+            api_token: None,
+            timeout_secs: 15,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        }
+        .save(&dir)
+        .unwrap();
+
+        orch.ingest_source_song(&vocal_wav, Some("p1")).unwrap();
+        let (_, _, _, _, backend) = orch.compute_separate("p1", &sample_buf, "fp_live").unwrap();
+        assert_eq!(backend, "bs-roformer-viperx-1297");
+        assert!(stage_degradation_warnings(StageId::Separate, &backend).is_empty());
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

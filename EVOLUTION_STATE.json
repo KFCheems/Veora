@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 6,
+  "round_count": 7,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T07:20:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-25T08:25:00Z",
   "baseline": {
-    "workspace_tests_passed": 43,
+    "workspace_tests_passed": 45,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 801,
+    "desktop_vite_build_ms": 827,
     "curate_114s_audio_ms": 411,
     "inspect_qc_214s_audio_ms": 501,
     "surgical_patch_214s_audio_ms": 1118
@@ -20,6 +20,7 @@
     "R3: veora-core::hunter (3-tier Voice Hunter Waterfall L1/L2/L3 + CharacterAssetVault)",
     "R4: Red-Team & Prune (zero unused deps, in-place zero-copy splice/patch & curation paths, NaN/Inf hardening, explicit DAG preview degradation warnings)",
     "R5: Desktop Three-Mode Studio Workbench UI (QC defect timeline + surgical patcher, batch voice curator, AI Voice Hunter & CharacterAssetVault)",
-    "R6: Pluggable Studio Neural Bridge Protocol (BS-RoFormer + RMVPE + RVC v2 48k / Seed-VC zero-dep HTTP/1.1 client, StrictStudio/AllowPreviewWithWarning policies, CLI veora node & Tauri IPC)"
+    "R6: Pluggable Studio Neural Bridge Protocol (BS-RoFormer + RMVPE + RVC v2 48k / Seed-VC zero-dep HTTP/1.1 client, StrictStudio/AllowPreviewWithWarning policies, CLI veora node & Tauri IPC)",
+    "R7: DAG Neural Dispatch & Desktop Node Panel (PipelineOrchestrator Separate/VoiceConvert live dispatch to BS-RoFormer/RVCv2/Seed-VC, StrictStudio fail-closed enforcement, ThreeModeStudioDrawer inline node status & config bar)"
   ]
 }

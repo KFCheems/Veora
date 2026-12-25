@@ -19,8 +19,11 @@ import type {
   CurationConfig,
   DatasetCurationOutcome,
   DefectKind,
+  FallbackPolicy,
   HuntTier,
   ModelTier,
+  NeuralNodeConfig,
+  NeuralNodeStatus,
   SurgicalPatchRequest,
   SurgicalPatchResult,
   VocalDefect,
@@ -118,6 +121,48 @@ export function ThreeModeStudioDrawer({
   const [regModelPath, setRegModelPath] = useState("");
   const [regTier, setRegTier] = useState<ModelTier>("studio_rvc_v2");
 
+  // Studio Neural Node Bridge status & config
+  const [nodeStatus, setNodeStatus] = useState<NeuralNodeStatus | null>(null);
+  const [nodeExpanded, setNodeExpanded] = useState(false);
+  const [nodeBusy, setNodeBusy] = useState(false);
+  const [nodeCfg, setNodeCfg] = useState<NeuralNodeConfig>({
+    endpoint_url: "http://127.0.0.1:18480",
+    api_token: null,
+    timeout_secs: 300,
+    fallback_policy: "allow_preview_with_warning",
+  });
+
+  const refreshNodeStatus = useCallback(() => {
+    invoke<NeuralNodeStatus>("get_neural_bridge_status", { urlOverride: null })
+      .then((s) => {
+        setNodeStatus(s);
+        setNodeCfg((prev) => ({
+          ...prev,
+          endpoint_url: s.configured_url,
+          fallback_policy: s.fallback_policy,
+        }));
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const saveAndProbeNode = async () => {
+    setNodeBusy(true);
+    try {
+      const s = await invoke<NeuralNodeStatus>("configure_neural_bridge", { config: nodeCfg });
+      setNodeStatus(s);
+      onToast(
+        s.reachable
+          ? `神经节点已连接：${s.health?.device ?? s.configured_url}`
+          : `节点离线（${s.fallback_policy === "strict_studio" ? "StrictStudio 硬阻断" : "允许预览降级并告警"}）`,
+        !s.reachable && s.fallback_policy === "strict_studio"
+      );
+    } catch (e) {
+      onToast(`保存节点配置失败: ${e}`, true);
+    } finally {
+      setNodeBusy(false);
+    }
+  };
+
   const refreshVault = useCallback(() => {
     invoke<CharacterAssetCard[]>("list_character_assets")
       .then(setVaultAssets)
@@ -126,7 +171,8 @@ export function ThreeModeStudioDrawer({
 
   useEffect(() => {
     refreshVault();
-  }, [refreshVault]);
+    refreshNodeStatus();
+  }, [refreshVault, refreshNodeStatus]);
 
   const selectDefect = (d: VocalDefect) => {
     setSelectedDefectId(d.id);
@@ -321,6 +367,76 @@ export function ThreeModeStudioDrawer({
         <button className={tab === "hunter" ? "active" : ""} onClick={() => setTab("hunter")}>
           <Search size={12} /> 3. AI 一句话寻声
         </button>
+      </div>
+
+      <div
+        style={{
+          padding: "7px 14px",
+          borderBottom: "1px solid var(--border-subtle)",
+          background: nodeStatus?.reachable ? "rgba(125,255,176,0.06)" : "rgba(245,158,11,0.06)",
+          fontSize: 11,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                flexShrink: 0,
+                background: nodeStatus?.reachable ? "#7dffb0" : "#f59e0b",
+              }}
+            />
+            <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {nodeStatus?.reachable
+                ? `神经节点在线 · ${nodeStatus.health?.device ?? "GPU"} (${nodeStatus.health?.vram_gb.toFixed(0) ?? "?"} GB)`
+                : `神经节点离线 · ${
+                    nodeStatus?.fallback_policy === "strict_studio"
+                      ? "StrictStudio 硬阻断"
+                      : "显式预览降级"
+                  }`}
+            </span>
+          </div>
+          <button
+            onClick={() => setNodeExpanded((v) => !v)}
+            style={{ fontSize: 10.5, padding: "2px 8px", flexShrink: 0 }}
+          >
+            {nodeExpanded ? "收起配置" : "节点配置"}
+          </button>
+        </div>
+
+        {nodeExpanded && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+            <div className="tm-row">
+              <input
+                type="text"
+                placeholder="http://127.0.0.1:18480"
+                value={nodeCfg.endpoint_url}
+                onChange={(e) => setNodeCfg({ ...nodeCfg, endpoint_url: e.target.value })}
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <select
+                value={nodeCfg.fallback_policy}
+                onChange={(e) =>
+                  setNodeCfg({ ...nodeCfg, fallback_policy: e.target.value as FallbackPolicy })
+                }
+                style={{ padding: "4px 6px" }}
+              >
+                <option value="allow_preview_with_warning">允许预览降级并告警</option>
+                <option value="strict_studio">StrictStudio 硬阻断</option>
+              </select>
+              <button className="cta-cyan" onClick={saveAndProbeNode} disabled={nodeBusy}>
+                {nodeBusy ? "探测中..." : "保存并探测"}
+              </button>
+            </div>
+            {nodeStatus?.warnings && nodeStatus.warnings.length > 0 && (
+              <div style={{ color: "#fbbf24", fontSize: 10.5 }}>
+                {nodeStatus.warnings[0]}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="tm-body">

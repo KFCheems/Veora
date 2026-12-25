@@ -675,3 +675,37 @@ export interface VoiceHuntPlan {
   execution_steps: string[];
   warnings: string[];
 }
+
+export type FallbackPolicy = "strict_studio" | "allow_preview_with_warning";
+
+export interface NeuralNodeConfig {
+  endpoint_url: string;
+  api_token: string | null;
+  timeout_secs: number;
+  fallback_policy: FallbackPolicy;
+}
+
+export interface NeuralCapabilities {
+  bs_roformer: boolean;
+  rmvpe: boolean;
+  rvc_v2_48k: boolean;
+  seed_vc: boolean;
+  uvr_dereverb: boolean;
+}
+
+export interface NeuralNodeHealth {
+  status: string;
+  device: string;
+  vram_gb: number;
+  version: string;
+  capabilities: NeuralCapabilities;
+}
+
+export interface NeuralNodeStatus {
+  configured_url: string;
+  fallback_policy: FallbackPolicy;
+  reachable: boolean;
+  health: NeuralNodeHealth | null;
+  error: string | null;
+  warnings: string[];
+}

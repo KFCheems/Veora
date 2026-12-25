@@ -8,6 +8,6 @@
 - [x] **[Red-Team / Prune] Round 4 红队压测与瘦身剪枝轮**：清理 `veora-core` 未使用依赖 `tracing` 警告、音频管线 RTF/内存拷贝热路径审计、核查全链路静默降级告警与跨平台边界单测加固。 — Round 4
 - [x] **[Desktop UI] 三态工作站统一入口与波形破音标红面板**：在 `apps/desktop` 接入已有音模（破音标红+局部重绘）、人工批量喂料提纯、AI 一句话寻声三态视图。 — Round 5
 - [x] **[Neural Bridge] 原生高保真神经翻唱后端桥接（BS-RoFormer + RMVPE + RVC v2 / Seed-VC）**：在不破坏纯 Rust 客户端轻量化前提下，提供统一可插拔的录音棚级神经推理节点接入协议（`veora-core::neural_bridge` + CLI `veora node` + Tauri `get_neural_bridge_status`/`configure_neural_bridge`）。 — Round 6
-- [ ] **[DAG Neural Dispatch] 管线直连神经节点调度与桌面端节点状态面板**：将 `PipelineOrchestrator`（分离/翻唱阶段）与 `ThreeModeStudioDrawer` 接入 `NeuralBridge`，支持 `StrictStudio` 硬阻断与 `AllowPreviewWithWarning` 显式降级切换。
+- [x] **[DAG Neural Dispatch] 管线直连神经节点调度与桌面端节点状态面板**：将 `PipelineOrchestrator`（分离/翻唱阶段）与 `ThreeModeStudioDrawer` 接入 `NeuralBridge`，支持 `StrictStudio` 硬阻断与 `AllowPreviewWithWarning` 显式降级切换。 — Round 7
 - [ ] **[Red-Team / Prune] Round 8 红队压测与瘦身剪枝轮**：神经桥接超时/大包/chunked 边界压测、全链路 RTF 与内存占用复测、死代码与静默降级零容忍巡检。
 - [ ] **[Mode 2/3 Training Bridge] 远程 GPU 节点一键自训协议（`/v1/train`）与训练进度流式回报**：打通 `curate` 提纯数据集与远端 RVC v2 48k 训练任务提交、轮询及成品 `.pth`/`.index` 自动入库 `CharacterAssetVault`。
