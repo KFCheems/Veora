@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 16,
-  "last_mode": "red_team_prune",
+  "round_count": 17,
+  "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T17:58:26Z",
+  "last_updated_utc": "2026-12-25T18:38:00Z",
   "baseline": {
-    "workspace_tests_passed": 63,
+    "workspace_tests_passed": 65,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 735,
+    "desktop_vite_build_ms": 706,
     "curate_114s_audio_ms": 411,
     "inspect_qc_214s_audio_ms": 440,
     "inspect_qc_214s_max_rss_kb": 110488,
@@ -31,6 +31,7 @@
     "R13: Reference Studio GPU Neural Node (zero-dep services/neural-node/server.py implementing GET /health, POST /v1/separate, POST /v1/convert, POST/GET /v1/train with Bearer auth, shell-free argv templating, honest HTTP 503 fail-closed, stdlib unittest & Rust cross-process contract test)",
     "R14: Mode 1 Interactive Defect Waveform & Seamless A/B Blind Audition (veora-core::waveform::encode_wav_window_pcm16_b64 + Tauri get_audio_waveform_peaks/read_audio_window_wav_b64 + high-DPI Canvas waveform with red defect bands, click-to-seek repair window, and Web Audio API instant A/B & blind X/Y audition with reveal)",
     "R15: Mode 3 L3 Public Sourcing Downloader (veora-core::hunter::download_public_sourcing_audio with shell-free yt-dlp argv isolation, leading-dash sanitization, per-query timeout, duration/file-count/disk budgets, CLI --public-sourcing/--sourcing-max-min/--ytdlp-bin, Desktop Mode 3 toggle, closing the full zero-asset autonomous cover loop)",
-    "R16: Red-Team & Prune + Windows CI Fix (fixed Windows CI mock_ytdlp.cmd metacharacter failure on 842c897, pruned O(N) full-file fs::read in probe_audio_duration_secs to 4 KiB stack header read, added 2 cross-platform red-team tests for flag/control-char sanitization & missing yt-dlp fail-closed, verified 0 TODO/FIXME and 214s QC/patch RTF < 0.0055x)"
+    "R16: Red-Team & Prune + Windows CI Fix (fixed Windows CI mock_ytdlp.cmd metacharacter failure on 842c897, pruned O(N) full-file fs::read in probe_audio_duration_secs to 4 KiB stack header read, added 2 cross-platform red-team tests for flag/control-char sanitization & missing yt-dlp fail-closed, verified 0 TODO/FIXME and 214s QC/patch RTF < 0.0055x)",
+    "R17: Mode 1 Batch Auto-Patch & Undo/Redo Stack (veora-core::patch::batch_auto_patch_vocal_buffer_with_node with severity-ranked non-overlapping defect queue & bit-exact outside-window preservation, CLI veora patch --auto-all, Tauri batch_auto_patch_vocal, and Desktop Mode 1 one-click batch repair + snapshot undo/redo stack)"
   ]
 }

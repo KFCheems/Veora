@@ -26,6 +26,7 @@ import type {
   NeuralNodeStatus,
   NeuralTrainJobStatus,
   SurgicalPatchRequest,
+  BatchAutoPatchResult,
   SurgicalPatchResult,
   TrainPollOutcome,
   VocalDefect,
@@ -82,7 +83,12 @@ export function ThreeModeStudioDrawer({
   const [selectedDefectId, setSelectedDefectId] = useState<number | null>(null);
   const [patchBusy, setPatchBusy] = useState(false);
   const [patchResult, setPatchResult] = useState<SurgicalPatchResult | null>(null);
+  const [batchPatchResult, setBatchPatchResult] = useState<BatchAutoPatchResult | null>(null);
   const [patchedOutPath, setPatchedOutPath] = useState<string>("");
+  const [patchHistory, setPatchHistory] = useState<
+    { path: string; label: string; report: VocalQualityReport }[]
+  >([]);
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [vocalPeaks, setVocalPeaks] = useState<WaveformPeaks | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -389,6 +395,9 @@ export function ThreeModeStudioDrawer({
       ]);
       setQcReport(report);
       setVocalPeaks(peaks);
+      setBatchPatchResult(null);
+      setPatchHistory([{ path: p, label: "原始干声", report }]);
+      setHistoryIdx(0);
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
       if (report.defects.length > 0) {
@@ -437,8 +446,21 @@ export function ThreeModeStudioDrawer({
         voiceCapsulePath: capsulePath.trim() ? capsulePath.trim() : null,
       });
       setPatchResult(res);
+      setBatchPatchResult(null);
       setPatchedOutPath(outPath);
       setQcReport(res.after);
+      setPatchHistory((prev) => {
+        const base = historyIdx >= 0 ? prev.slice(0, historyIdx + 1) : prev;
+        return [
+          ...base,
+          {
+            path: outPath,
+            label: `单段 ${res.patched_start_sec.toFixed(1)}-${res.patched_end_sec.toFixed(1)}s`,
+            report: res.after,
+          },
+        ];
+      });
+      setHistoryIdx((idx) => (idx >= 0 ? idx + 1 : 0));
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
       setAbRevealed(false);
@@ -447,6 +469,84 @@ export function ThreeModeStudioDrawer({
       );
     } catch (e) {
       onToast(`局部精修失败: ${e}`, true);
+    } finally {
+      setPatchBusy(false);
+    }
+  };
+
+  const applyHistorySnapshot = (nextIdx: number) => {
+    const snap = patchHistory[nextIdx];
+    if (!snap) return;
+    setHistoryIdx(nextIdx);
+    setQcReport(snap.report);
+    setPatchedOutPath(nextIdx > 0 ? snap.path : "");
+    stopAbPlayback();
+    abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+    setAbRevealed(false);
+    invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: snap.path, numBins: 480 })
+      .then((pk) => setVocalPeaks(pk))
+      .catch(() => {});
+    onToast(`已切换快照：${snap.label}（健康度 ${snap.report.health_score.toFixed(1)}）`);
+  };
+
+  const runBatchAutoPatch = async () => {
+    const activeSource =
+      historyIdx >= 0 && patchHistory[historyIdx] ? patchHistory[historyIdx].path : vocalPath;
+    if (!activeSource.trim()) {
+      onToast("请先选择干声文件并完成巡检", true);
+      return;
+    }
+    const outPath = await save({
+      defaultPath: activeSource.replace(/\.[^.]+$/, "") + "_batch_patched.wav",
+      filters: [{ name: "WAV 24-bit", extensions: ["wav"] }],
+    });
+    if (!outPath) return;
+
+    setPatchBusy(true);
+    try {
+      const res = await invoke<BatchAutoPatchResult>("batch_auto_patch_vocal", {
+        audioPath: activeSource,
+        outputPath: outPath,
+        request: {
+          min_severity: 0.35,
+          max_defects: 8,
+          crossfade_ms: patchReq.crossfade_ms,
+          resynth_with_voice: patchReq.resynth_with_voice,
+          protect: patchReq.protect,
+          formant_shift: patchReq.formant_shift,
+          neural_model_path: patchReq.neural_model_path ?? null,
+          neural_index_path: patchReq.neural_index_path ?? null,
+          neural_reference_clip_path: patchReq.neural_reference_clip_path ?? null,
+        },
+        voiceCapsulePath: capsulePath.trim() ? capsulePath.trim() : null,
+      });
+      setBatchPatchResult(res);
+      setPatchResult(null);
+      setPatchedOutPath(outPath);
+      setQcReport(res.after);
+      setPatchHistory((prev) => {
+        const base = historyIdx >= 0 ? prev.slice(0, historyIdx + 1) : prev;
+        return [
+          ...base,
+          {
+            path: outPath,
+            label: `批量修补 ${res.defects_patched} 处`,
+            report: res.after,
+          },
+        ];
+      });
+      setHistoryIdx((idx) => (idx >= 0 ? idx + 1 : 0));
+      stopAbPlayback();
+      abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbRevealed(false);
+      invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 })
+        .then((pk) => setVocalPeaks(pk))
+        .catch(() => {});
+      onToast(
+        `批量精修完成（${res.defects_patched}/${res.defects_targeted} 处）：健康度 ${res.before.health_score.toFixed(1)} → ${res.after.health_score.toFixed(1)}`
+      );
+    } catch (e) {
+      onToast(`批量精修失败: ${e}`, true);
     } finally {
       setPatchBusy(false);
     }
@@ -966,18 +1066,57 @@ export function ThreeModeStudioDrawer({
                 </button>
               </div>
 
-              <button className="cta-amber" onClick={runSurgicalPatch} disabled={patchBusy || !vocalPath}>
-                <Wrench size={12} /> {patchBusy ? "正在手术级局部精修..." : "执行局部精修并导出 24-bit WAV"}
-              </button>
+              <div className="tm-row">
+                <button className="cta-amber" onClick={runSurgicalPatch} disabled={patchBusy || !vocalPath} style={{ flex: 1 }}>
+                  <Wrench size={12} /> {patchBusy ? "正在手术级局部精修..." : "执行单段局部精修"}
+                </button>
+                <button
+                  onClick={runBatchAutoPatch}
+                  disabled={patchBusy || !qcReport || qcReport.defects.length === 0}
+                >
+                  <Sparkles size={12} /> 一键批量精修全部破音
+                </button>
+              </div>
 
-              {patchResult && (
+              {patchHistory.length > 1 && (
+                <div className="tm-row" style={{ fontSize: 11, justifyContent: "space-between" }}>
+                  <span className="mono" style={{ color: "var(--ink-secondary)" }}>
+                    快照栈 {historyIdx + 1}/{patchHistory.length}：{patchHistory[historyIdx]?.label}
+                  </span>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button
+                      onClick={() => applyHistorySnapshot(historyIdx - 1)}
+                      disabled={historyIdx <= 0 || patchBusy}
+                    >
+                      撤销
+                    </button>
+                    <button
+                      onClick={() => applyHistorySnapshot(historyIdx + 1)}
+                      disabled={historyIdx >= patchHistory.length - 1 || patchBusy}
+                    >
+                      重做
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {batchPatchResult && (
+                <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                  批量自动精修：<span className="mono">{batchPatchResult.defects_patched}/{batchPatchResult.defects_targeted}</span> 处 · 健康度{" "}
+                  <span className="mono">
+                    {batchPatchResult.before.health_score.toFixed(1)} → {batchPatchResult.after.health_score.toFixed(1)}
+                  </span>
+                </div>
+              )}
+
+              {(patchResult || batchPatchResult) && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                  {patchResult && (<div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
                     局部重绘引擎：<span className="mono">{patchResult.backend_used}</span> · 健康度{" "}
                     <span className="mono">
                       {patchResult.before.health_score.toFixed(1)} → {patchResult.after.health_score.toFixed(1)}
                     </span>
-                  </div>
+                  </div>)}
                   {patchedOutPath && (
                     <div className="tm-row" style={{ fontSize: 11 }}>
                       <button

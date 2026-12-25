@@ -7,7 +7,8 @@ use veora_core::{
     curate_dataset_files, default_data_dir, execute_autonomous_cover, hunt_voice_waterfall,
     native_simd_profile,
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
-    surgical_patch_vocal_buffer_with_node, ExportRequest, FallbackPolicy, NeuralNodeConfig,
+    batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
+    BatchAutoPatchRequest, ExportRequest, FallbackPolicy, NeuralNodeConfig,
     NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
     AutonomousCoverRequest, PublicSourcingConfig, TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
 };
@@ -548,6 +549,58 @@ fn run_patch(args: &[String]) {
     };
 
     let data_dir = default_data_dir();
+    if args.iter().any(|a| a == "--auto-all") {
+        let batch_req = BatchAutoPatchRequest {
+            min_severity: parse_arg(args, "--min-severity")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.35),
+            max_defects: parse_arg(args, "--max-defects")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8),
+            crossfade_ms: req.crossfade_ms,
+            resynth_with_voice: req.resynth_with_voice,
+            protect: req.protect,
+            formant_shift: req.formant_shift,
+            neural_model_path: req.neural_model_path.clone(),
+            neural_index_path: req.neural_index_path.clone(),
+            neural_reference_clip_path: req.neural_reference_clip_path.clone(),
+        };
+        let (patched, bres) = batch_auto_patch_vocal_buffer_with_node(
+            &audio,
+            &batch_req,
+            capsule.as_ref(),
+            Some(&data_dir),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Batch auto-patch failed: {e}");
+            std::process::exit(1);
+        });
+        export_wav(
+            &patched,
+            Path::new(&output_path),
+            WavBitDepth::Int24,
+            patched.sample_rate,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to write {}: {e}", output_path);
+            std::process::exit(1);
+        });
+        println!(
+            "[Veora Batch Patch] Patched {}/{} defects -> {} | Health: {:.1} -> {:.1} | Defects: {} -> {}",
+            bres.defects_patched,
+            bres.defects_targeted,
+            output_path,
+            bres.before.health_score,
+            bres.after.health_score,
+            bres.before.defect_counts.total(),
+            bres.after.defect_counts.total(),
+        );
+        for w in &bres.warnings {
+            println!("  [WARN] {w}");
+        }
+        return;
+    }
+
     let (patched, result) =
         surgical_patch_vocal_buffer_with_node(&audio, &req, capsule.as_ref(), Some(&data_dir))
             .unwrap_or_else(|e| {

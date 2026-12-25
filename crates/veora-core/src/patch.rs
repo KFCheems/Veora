@@ -12,7 +12,7 @@ use uuid::Uuid;
 use veora_dsp::{
     align_sub_sample_gcc_phat, apply_fractional_shift, apply_local_dsp_patch_in_place,
     decode_audio_file, export_wav, extract_f0_yin_fft, inspect_vocal_quality, resample_buffer,
-    splice_patched_window_in_place, AudioBuffer, ExpressionParams, SurgicalPatchParams,
+    splice_patched_window_in_place, AudioBuffer, DefectKind, ExpressionParams, SurgicalPatchParams,
     VocalQualityReport, WavBitDepth, F0_HOP_SAMPLES,
 };
 use veora_nn::{synthesize_hnm_phrase, HnmSynthParams, VoiceDnaCapsule};
@@ -329,6 +329,203 @@ pub fn surgical_patch_vocal_buffer_with_node(
             patched_end_sec: end_sec,
             used_voice_resynth,
             backend_used,
+            before,
+            after,
+            warnings,
+        },
+    ))
+}
+
+
+fn default_min_severity() -> f32 {
+    0.35
+}
+
+fn default_max_defects() -> usize {
+    8
+}
+
+fn default_batch_crossfade_ms() -> f32 {
+    60.0
+}
+
+fn default_batch_protect() -> f32 {
+    0.42
+}
+
+fn default_batch_formant() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchAutoPatchRequest {
+    /// Minimum defect severity (`0.0..=1.0`, default `0.35`) to include in the auto-repair queue.
+    #[serde(default = "default_min_severity")]
+    pub min_severity: f32,
+    /// Hard cap on defects repaired in one pass (clamped `1..=24`, default `8`).
+    #[serde(default = "default_max_defects")]
+    pub max_defects: usize,
+    /// Hann crossfade length in milliseconds (`10..=300`, default `60.0`).
+    #[serde(default = "default_batch_crossfade_ms")]
+    pub crossfade_ms: f32,
+    /// Dispatch each targeted crack window to the studio neural node (`RVC v2 48k` / `Seed-VC`).
+    #[serde(default)]
+    pub resynth_with_voice: bool,
+    #[serde(default = "default_batch_protect")]
+    pub protect: f32,
+    #[serde(default = "default_batch_formant")]
+    pub formant_shift: f32,
+    #[serde(default)]
+    pub neural_model_path: Option<String>,
+    #[serde(default)]
+    pub neural_index_path: Option<String>,
+    #[serde(default)]
+    pub neural_reference_clip_path: Option<String>,
+}
+
+impl Default for BatchAutoPatchRequest {
+    fn default() -> Self {
+        Self {
+            min_severity: default_min_severity(),
+            max_defects: default_max_defects(),
+            crossfade_ms: default_batch_crossfade_ms(),
+            resynth_with_voice: false,
+            protect: default_batch_protect(),
+            formant_shift: default_batch_formant(),
+            neural_model_path: None,
+            neural_index_path: None,
+            neural_reference_clip_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchPatchItemSummary {
+    pub defect_id: usize,
+    pub kind: String,
+    pub severity: f32,
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub backend_used: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchAutoPatchResult {
+    pub defects_targeted: usize,
+    pub defects_patched: usize,
+    pub items: Vec<BatchPatchItemSummary>,
+    pub before: VocalQualityReport,
+    pub after: VocalQualityReport,
+    pub warnings: Vec<String>,
+}
+
+/// Inspect a vocal stem and sequentially apply surgical localized repairs to the top qualifying
+/// defects (sorted by severity descending, skipping overlapping spans so repairs never fight each
+/// other). Every untouched sample outside the targeted windows stays bit-exact.
+pub fn batch_auto_patch_vocal_buffer_with_node(
+    vocal: &AudioBuffer,
+    req: &BatchAutoPatchRequest,
+    capsule: Option<&VoiceDnaCapsule>,
+    data_dir: Option<&Path>,
+) -> Result<(AudioBuffer, BatchAutoPatchResult), CoreError> {
+    let before = inspect_vocal_quality(vocal);
+    let min_sev = if req.min_severity.is_finite() {
+        req.min_severity.clamp(0.0, 1.0)
+    } else {
+        default_min_severity()
+    };
+    let max_defects = req.max_defects.clamp(1, 24);
+    let xf_ms = if req.crossfade_ms.is_finite() {
+        req.crossfade_ms.clamp(10.0, 300.0)
+    } else {
+        default_batch_crossfade_ms()
+    };
+    let guard_pad_sec = (xf_ms * 0.001).max(0.05);
+
+    let mut candidates = before
+        .defects
+        .iter()
+        .filter(|d| d.severity >= min_sev && d.end_sec > d.start_sec)
+        .cloned()
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        b.severity
+            .total_cmp(&a.severity)
+            .then_with(|| a.start_sec.total_cmp(&b.start_sec))
+    });
+
+    // Greedily select non-overlapping windows up to `max_defects` so patches never overwrite each other.
+    let mut selected = Vec::new();
+    for d in candidates {
+        if selected.len() >= max_defects {
+            break;
+        }
+        let overlaps = selected.iter().any(|prev: &veora_dsp::VocalDefect| {
+            d.start_sec < prev.end_sec + guard_pad_sec && d.end_sec + guard_pad_sec > prev.start_sec
+        });
+        if !overlaps {
+            selected.push(d);
+        }
+    }
+
+    let defects_targeted = selected.len();
+    let mut working = vocal.clone();
+    let mut items = Vec::with_capacity(defects_targeted);
+    let mut warnings: Vec<String> = Vec::new();
+
+    for defect in selected {
+        let (declip_strength, deess_amount, gain_db, resynth) = match defect.kind {
+            DefectKind::HardClip => (1.0, 0.0, -3.5, req.resynth_with_voice),
+            DefectKind::SibilanceSpike => (0.0, 0.78, -0.5, false),
+            DefectKind::OctaveJump | DefectKind::VoicingDropout => {
+                (0.35, 0.15, 0.0, req.resynth_with_voice)
+            }
+        };
+        let single_req = SurgicalPatchRequest {
+            start_sec: defect.start_sec,
+            end_sec: defect.end_sec,
+            crossfade_ms: xf_ms,
+            pitch_shift_semitones: 0.0,
+            deess_amount,
+            declip_strength,
+            gain_db,
+            resynth_with_voice: resynth,
+            protect: req.protect,
+            formant_shift: req.formant_shift,
+            neural_model_path: req.neural_model_path.clone(),
+            neural_index_path: req.neural_index_path.clone(),
+            neural_reference_clip_path: req.neural_reference_clip_path.clone(),
+        };
+        let (next_buf, res) =
+            surgical_patch_vocal_buffer_with_node(&working, &single_req, capsule, data_dir)?;
+        working = next_buf;
+        for w in res.warnings {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        items.push(BatchPatchItemSummary {
+            defect_id: defect.id,
+            kind: format!("{:?}", defect.kind),
+            severity: defect.severity,
+            start_sec: res.patched_start_sec,
+            end_sec: res.patched_end_sec,
+            backend_used: res.backend_used,
+        });
+    }
+
+    let after = if items.is_empty() {
+        before.clone()
+    } else {
+        inspect_vocal_quality(&working)
+    };
+
+    Ok((
+        working,
+        BatchAutoPatchResult {
+            defects_targeted,
+            defects_patched: items.len(),
+            items,
             before,
             after,
             warnings,
@@ -672,5 +869,98 @@ mod tests {
             residual.lag_samples
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_auto_patch_repairs_multiple_defects_and_preserves_untouched_regions_bit_exact() {
+        let sr = 48_000u32;
+        let n = (3.2 * sr as f32) as usize;
+        let mut samples: Vec<f32> = (0..n)
+            .map(|i| 0.30 * (2.0 * PI * 293.66 * i as f32 / sr as f32).sin())
+            .collect();
+        // Inject two separated hard-clip bursts at [0.55s..0.72s] and [2.25s..2.42s]
+        for x in &mut samples[26_400..34_560] {
+            *x = (*x * 6.5).clamp(-1.0, 1.0);
+        }
+        for x in &mut samples[108_000..116_160] {
+            *x = (*x * 6.5).clamp(-1.0, 1.0);
+        }
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+
+        let (patched, res) = batch_auto_patch_vocal_buffer_with_node(
+            &buf,
+            &BatchAutoPatchRequest {
+                min_severity: 0.25,
+                max_defects: 6,
+                crossfade_ms: 40.0,
+                resynth_with_voice: false,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(res.before.defect_counts.hard_clips >= 2);
+        assert!(res.defects_patched >= 2);
+        assert_eq!(res.after.defect_counts.hard_clips, 0);
+        assert!(res.after.health_score > res.before.health_score);
+
+        // Verify clean middle segment [1.20s..1.80s] is 100% bit-exact untouched
+        let mid_start = (1.20 * sr as f32) as usize;
+        let mid_end = (1.80 * sr as f32) as usize;
+        for ch in 0..2 {
+            for i in mid_start..mid_end {
+                assert_eq!(
+                    patched.channels[ch][i].to_bits(),
+                    buf.channels[ch][i].to_bits(),
+                    "untouched middle sample {i} must stay bit-exact"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_auto_patch_respects_max_defects_and_min_severity_filter() {
+        let sr = 48_000u32;
+        let n = (3.0 * sr as f32) as usize;
+        let mut samples: Vec<f32> = (0..n)
+            .map(|i| 0.30 * (2.0 * PI * 261.63 * i as f32 / sr as f32).sin())
+            .collect();
+        for x in &mut samples[24_000..31_000] {
+            *x = (*x * 6.0).clamp(-1.0, 1.0);
+        }
+        for x in &mut samples[96_000..103_000] {
+            *x = (*x * 6.0).clamp(-1.0, 1.0);
+        }
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+
+        let (_patched1, res1) = batch_auto_patch_vocal_buffer_with_node(
+            &buf,
+            &BatchAutoPatchRequest {
+                min_severity: 0.1,
+                max_defects: 1,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res1.defects_targeted, 1);
+        assert_eq!(res1.defects_patched, 1);
+
+        let (patched_none, res_none) = batch_auto_patch_vocal_buffer_with_node(
+            &buf,
+            &BatchAutoPatchRequest {
+                min_severity: 1.0,
+                max_defects: 8,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_none.defects_patched, 0);
+        assert_eq!(patched_none.channels[0][0].to_bits(), buf.channels[0][0].to_bits());
     }
 }

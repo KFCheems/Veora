@@ -12,7 +12,8 @@ use veora_core::{
     execute_autonomous_cover, AutonomousCoverOutcome, AutonomousCoverRequest, hunt_voice_waterfall, poll_neural_train,
     probe_neural_node,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
-    surgical_patch_vocal_buffer_with_node, CacheStats, CharacterAssetCard, CharacterAssetVault,
+    batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
+    BatchAutoPatchRequest, BatchAutoPatchResult, CacheStats, CharacterAssetCard, CharacterAssetVault,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, ModelRecord, NeuralNodeConfig, NeuralNodeStatus,
     NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator, RegisterAssetInput,
@@ -813,6 +814,45 @@ pub async fn patch_vocal_window(
 }
 
 #[tauri::command]
+pub async fn batch_auto_patch_vocal(
+    state: State<'_, AppState>,
+    audio_path: String,
+    output_path: String,
+    request: BatchAutoPatchRequest,
+    voice_capsule_path: Option<String>,
+) -> Result<BatchAutoPatchResult, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        let capsule = match voice_capsule_path {
+            Some(ref p) if !p.trim().is_empty() => Some(
+                veora_nn::VoiceDnaCapsule::load_from_file(std::path::Path::new(p))
+                    .map_err(|e| e.to_string())?,
+            ),
+            _ => None,
+        };
+        let (patched, result) = batch_auto_patch_vocal_buffer_with_node(
+            &audio,
+            &request,
+            capsule.as_ref(),
+            Some(&data_dir),
+        )
+        .map_err(|e| e.to_string())?;
+        export_wav(
+            &patched,
+            std::path::Path::new(&output_path),
+            WavBitDepth::Int24,
+            patched.sample_rate,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn curate_voice_dataset(
     input_paths: Vec<String>,
     output_dir: String,
@@ -1074,5 +1114,20 @@ mod tests {
         assert!(auto_req.allow_public_sourcing);
         assert!(auto_req.allow_auto_train);
         assert!(auto_req.run_post_qc);
+
+        let batch_json = r#"{
+            "min_severity": 0.35,
+            "max_defects": 8,
+            "crossfade_ms": 60.0,
+            "resynth_with_voice": true,
+            "protect": 0.42,
+            "formant_shift": 1.0,
+            "neural_model_path": "/tmp/voice.pth",
+            "neural_index_path": null,
+            "neural_reference_clip_path": null
+        }"#;
+        let batch_req: BatchAutoPatchRequest = serde_json::from_str(batch_json).unwrap();
+        assert_eq!(batch_req.max_defects, 8);
+        assert!(batch_req.resynth_with_voice);
     }
 }

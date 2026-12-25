@@ -46,8 +46,9 @@ pub use neural_bridge::{
     NeuralTrainJobStatus, NeuralTrainRequest, TrainJobState,
 };
 pub use patch::{
-    surgical_patch_vocal_buffer, surgical_patch_vocal_buffer_with_node, SurgicalPatchRequest,
-    SurgicalPatchResult,
+    batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer,
+    surgical_patch_vocal_buffer_with_node, BatchAutoPatchRequest, BatchAutoPatchResult,
+    BatchPatchItemSummary, SurgicalPatchRequest, SurgicalPatchResult,
 };
 pub use scene::*;
 pub use types::*;

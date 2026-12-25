@@ -528,6 +528,24 @@ export interface SurgicalPatchRequest {
   neural_reference_clip_path?: string | null;
 }
 
+export interface BatchPatchItemSummary {
+  defect_id: number;
+  kind: string;
+  severity: number;
+  start_sec: number;
+  end_sec: number;
+  backend_used: string;
+}
+
+export interface BatchAutoPatchResult {
+  defects_targeted: number;
+  defects_patched: number;
+  items: BatchPatchItemSummary[];
+  before: VocalQualityReport;
+  after: VocalQualityReport;
+  warnings: string[];
+}
+
 export interface SurgicalPatchResult {
   patched_start_sec: number;
   patched_end_sec: number;
