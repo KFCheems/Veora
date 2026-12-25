@@ -566,11 +566,11 @@ pub fn poll_neural_train(
 ) -> Result<NeuralTrainJobStatus, CoreError> {
     let trimmed = job_id.trim();
     if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
+        || trimmed.len() > 128
         || trimmed.contains("..")
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(CoreError::Other(format!("invalid training job_id '{job_id}'")));
     }
@@ -599,6 +599,11 @@ pub fn register_trained_voice_to_vault(
     status: &NeuralTrainJobStatus,
     aliases: Vec<String>,
 ) -> Result<CharacterAssetCard, CoreError> {
+    if status.voice_name.trim().is_empty() {
+        return Err(CoreError::Other(
+            "cannot register training job with empty voice_name".to_string(),
+        ));
+    }
     if status.state != TrainJobState::Completed {
         return Err(CoreError::Other(format!(
             "cannot register training job '{}' in state {:?}",
@@ -995,5 +1000,51 @@ mod tests {
 
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_train_job_id_smuggling_and_empty_voice_rejected() {
+        let cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".to_string(),
+            api_token: None,
+            timeout_secs: 2,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        for bad_id in [
+            "",
+            "   ",
+            "../etc/passwd",
+            "job1/../../x",
+            "job1 HTTP/1.1",
+            "job1?admin=1",
+            "job1#frag",
+            "job1%2e%2e",
+            "job1\r\nX-Injected: 1",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                poll_neural_train(&cfg, bad_id).is_err(),
+                "expected invalid job_id '{bad_id}' to be rejected"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("veora_nb_rt_{}", uuid::Uuid::new_v4()));
+        let empty_voice_status = NeuralTrainJobStatus {
+            job_id: "job_ok_1".to_string(),
+            voice_name: "   ".to_string(),
+            state: TrainJobState::Completed,
+            current_epoch: 200,
+            total_epochs: 200,
+            progress: 1.0,
+            loss_g: None,
+            loss_d: None,
+            eta_secs: Some(0),
+            model_path: Some("/models/a.pth".to_string()),
+            index_path: None,
+            sample_preview_path: None,
+            message: "done".to_string(),
+            warnings: vec![],
+        };
+        assert!(register_trained_voice_to_vault(&tmp, &empty_voice_status, vec![]).is_err());
     }
 }

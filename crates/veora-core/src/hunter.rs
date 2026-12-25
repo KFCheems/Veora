@@ -854,20 +854,22 @@ fn decode_48k_stereo(path: &Path) -> Result<AudioBuffer, CoreError> {
     } else {
         buf
     };
-    Ok(normalized.to_stereo())
+    if normalized.num_channels() == 2 {
+        Ok(normalized)
+    } else {
+        Ok(normalized.to_stereo())
+    }
 }
 
-fn pad_or_trim_stereo(buf: &AudioBuffer, target_frames: usize) -> Result<AudioBuffer, CoreError> {
-    let st = buf.to_stereo();
-    if st.num_frames() == target_frames {
-        return Ok(st);
+fn pad_or_trim_stereo(mut buf: AudioBuffer, target_frames: usize) -> Result<AudioBuffer, CoreError> {
+    if buf.num_channels() != 2 {
+        buf = buf.to_stereo();
     }
-    let mut left = vec![0.0_f32; target_frames];
-    let mut right = vec![0.0_f32; target_frames];
-    let copy_len = st.num_frames().min(target_frames);
-    left[..copy_len].copy_from_slice(&st.channels[0][..copy_len]);
-    right[..copy_len].copy_from_slice(&st.channels[1][..copy_len]);
-    Ok(AudioBuffer::from_planar(st.sample_rate, vec![left, right])?)
+    if buf.num_frames() == target_frames {
+        return Ok(buf);
+    }
+    buf.resize_frames(target_frames);
+    Ok(buf)
 }
 
 /// Execute the Mode 3 autonomous cover orchestrator end-to-end:
@@ -1051,6 +1053,8 @@ pub fn execute_autonomous_cover(
             let mut job = submit_neural_train(&node_cfg, &train_req)?;
             let poll_interval = Duration::from_millis(req.train_poll_interval_ms.unwrap_or(1500).max(5));
             let max_wait = Duration::from_secs(req.train_max_wait_secs.unwrap_or(3600).max(1));
+            let mut consecutive_poll_errors: u32 = 0;
+            const MAX_TRANSIENT_POLL_ERRORS: u32 = 3;
             while !matches!(
                 job.state,
                 TrainJobState::Completed | TrainJobState::Failed | TrainJobState::Cancelled
@@ -1064,7 +1068,22 @@ pub fn execute_autonomous_cover(
                     )));
                 }
                 thread::sleep(poll_interval);
-                job = poll_neural_train(&node_cfg, &job.job_id)?;
+                match poll_neural_train(&node_cfg, &job.job_id) {
+                    Ok(updated) => {
+                        consecutive_poll_errors = 0;
+                        job = updated;
+                    }
+                    Err(e) => {
+                        consecutive_poll_errors += 1;
+                        warnings.push(format!(
+                            "Transient poll error ({consecutive_poll_errors}/{MAX_TRANSIENT_POLL_ERRORS}) for job '{}': {e}",
+                            job.job_id
+                        ));
+                        if consecutive_poll_errors >= MAX_TRANSIENT_POLL_ERRORS {
+                            return Err(e);
+                        }
+                    }
+                }
             }
             if job.state != TrainJobState::Completed {
                 let err_msg = format!(
@@ -1293,34 +1312,6 @@ pub fn execute_autonomous_cover(
     let backing_buf = decode_48k_stereo(Path::new(&backing_stem_path))?;
     let converted_buf = decode_48k_stereo(Path::new(&converted_vocal_path))?;
     let frames = backing_buf.num_frames().max(converted_buf.num_frames());
-    let orig_aligned = pad_or_trim_stereo(&original_buf, frames)?;
-    let dry_aligned = pad_or_trim_stereo(&dry_vocal_buf, frames)?;
-    let back_aligned = pad_or_trim_stereo(&backing_buf, frames)?;
-    let conv_aligned = pad_or_trim_stereo(&converted_buf, frames)?;
-    let silence_harmony = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, frames)?;
-
-    let (master_buf, lufs) = render_master_offline(
-        &orig_aligned,
-        &conv_aligned,
-        &dry_aligned,
-        &back_aligned,
-        &silence_harmony,
-        &MixRackParams::default(),
-    )?;
-    let master_path = out_dir.join("master_cover.wav");
-    export_wav(&master_buf, &master_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
-    steps.push(AutonomousStepReport {
-        stage: "master_mixdown".to_string(),
-        status: AutonomousStageStatus::Completed,
-        detail: format!(
-            "exported 24-bit/48kHz master ({:.1} LUFS) -> {}",
-            lufs,
-            master_path.display()
-        ),
-        elapsed_ms: t_mix.elapsed().as_millis() as u64,
-    });
-
-    // Stage 7: Post-QC Vocal Crack Inspection (feeds directly into Mode 1 surgical neural patch)
     let qc_report = if req.run_post_qc {
         let t_qc = Instant::now();
         let report = inspect_vocal_quality(&converted_buf);
@@ -1344,6 +1335,34 @@ pub fn execute_autonomous_cover(
         });
         None
     };
+    let orig_aligned = pad_or_trim_stereo(original_buf, frames)?;
+    let dry_aligned = pad_or_trim_stereo(dry_vocal_buf, frames)?;
+    let back_aligned = pad_or_trim_stereo(backing_buf, frames)?;
+    let conv_aligned = pad_or_trim_stereo(converted_buf, frames)?;
+    let silence_harmony = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, frames)?;
+
+    let (master_buf, lufs) = render_master_offline(
+        &orig_aligned,
+        &conv_aligned,
+        &dry_aligned,
+        &back_aligned,
+        &silence_harmony,
+        &MixRackParams::default(),
+    )?;
+    let master_path = out_dir.join("master_cover.wav");
+    export_wav(&master_buf, &master_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+    steps.push(AutonomousStepReport {
+        stage: "master_mixdown".to_string(),
+        status: AutonomousStageStatus::Completed,
+        detail: format!(
+            "exported 24-bit/48kHz master ({:.1} LUFS) -> {}",
+            lufs,
+            master_path.display()
+        ),
+        elapsed_ms: t_mix.elapsed().as_millis() as u64,
+    });
+
+
 
     Ok(AutonomousCoverOutcome {
         plan,
@@ -1835,6 +1854,139 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("StrictStudio"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_l3_train_polling_recovers_from_transient_503_and_stops_on_failed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("veora_auto_rt_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let song_wav = tmp.join("song.wav");
+        let raw_vocal = tmp.join("raw.wav");
+        write_test_sine_wav(&song_wav, 261.63, 0.8);
+        write_test_sine_wav(&raw_vocal, 293.66, 4.5);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let poll_ticks = Arc::new(AtomicUsize::new(0));
+        let poll_clone = Arc::clone(&poll_ticks);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = vec![0u8; 32768];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = raw.lines().next().unwrap_or("");
+                let (status_line, json) = if first.starts_with("GET /health") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        serde_json::json!({
+                            "status": "ok", "device": "Mock-GPU", "vram_gb": 24.0, "version": "1.0",
+                            "capabilities": {
+                                "bs_roformer": true, "rmvpe": true, "rvc_v2_48k": true,
+                                "seed_vc": true, "uvr_dereverb": true, "rvc_v2_train": true
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first.starts_with("POST /v1/train") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        serde_json::json!({
+                            "job_id": "job_rt_fail",
+                            "voice_name": "TransientTest",
+                            "state": "queued",
+                            "current_epoch": 0,
+                            "total_epochs": 100,
+                            "progress": 0.0,
+                            "loss_g": null, "loss_d": null, "eta_secs": 2,
+                            "model_path": null, "index_path": null, "sample_preview_path": null,
+                            "message": "queued", "warnings": []
+                        })
+                        .to_string(),
+                    )
+                } else if first.starts_with("GET /v1/train/job_rt_fail") {
+                    let tick = poll_clone.fetch_add(1, Ordering::SeqCst);
+                    if tick == 0 {
+                        // Simulate transient 503 blip -> state machine must retry instead of aborting!
+                        ("HTTP/1.1 503 Service Unavailable", r#"{"error":"gpu busy"}"#.to_string())
+                    } else {
+                        // Next tick returns terminal Failed -> must abort cleanly without polluting vault
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "job_id": "job_rt_fail",
+                                "voice_name": "TransientTest",
+                                "state": "failed",
+                                "current_epoch": 12,
+                                "total_epochs": 100,
+                                "progress": 0.12,
+                                "loss_g": null, "loss_d": null, "eta_secs": null,
+                                "model_path": null, "index_path": null, "sample_preview_path": null,
+                                "message": "CUDA OOM", "warnings": []
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ("HTTP/1.1 200 OK", "{}".to_string())
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(), json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        NeuralNodeConfig {
+            endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+            api_token: None,
+            timeout_secs: 10,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        }
+        .save(&tmp)
+        .unwrap();
+
+        let err = execute_autonomous_cover(
+            &AutonomousCoverRequest {
+                prompt: "让 TransientTest 唱《测试》".into(),
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                output_dir: tmp.join("out").to_string_lossy().into_owned(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                raw_source_paths: vec![raw_vocal.to_string_lossy().into_owned()],
+                allow_online_lookup: false,
+                allow_auto_train: true,
+                train_epochs: Some(100),
+                train_poll_interval_ms: Some(10),
+                train_max_wait_secs: Some(10),
+                run_post_qc: false,
+            },
+            &tmp,
+        )
+        .unwrap_err();
+
+        assert!(
+            poll_ticks.load(Ordering::SeqCst) >= 2,
+            "expected state machine to survive transient 503 and poll again"
+        );
+        assert!(err.to_string().contains("CUDA OOM"));
+        // Vault must NOT be polluted by a failed training job
+        assert!(CharacterAssetVault::load(&tmp).unwrap().assets.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

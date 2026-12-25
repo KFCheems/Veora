@@ -111,14 +111,20 @@ pub fn surgical_patch_vocal_buffer_with_node(
     let total = vocal.num_frames();
     let sr = vocal.sample_rate.max(1);
     let duration = total as f32 / sr as f32;
-    let start_sec = req.start_sec.clamp(0.0, duration);
-    let end_sec = req.end_sec.clamp(start_sec, duration);
+    let safe_start = if req.start_sec.is_finite() { req.start_sec } else { 0.0 };
+    let safe_end = if req.end_sec.is_finite() { req.end_sec } else { safe_start };
+    let start_sec = safe_start.clamp(0.0, duration);
+    let end_sec = safe_end.clamp(start_sec, duration);
+    let safe_crossfade_ms = if req.crossfade_ms.is_finite() { req.crossfade_ms } else { 40.0 };
+    let safe_pitch = if req.pitch_shift_semitones.is_finite() { req.pitch_shift_semitones } else { 0.0 };
+    let safe_protect = if req.protect.is_finite() { req.protect } else { 0.35 };
+    let safe_formant = if req.formant_shift.is_finite() { req.formant_shift } else { 1.0 };
 
     let mut working = vocal.clone();
     let mut used_voice_resynth = false;
     let mut backend_used = "pure-dsp".to_string();
     let mut warnings = Vec::new();
-    let mut remaining_pitch = req.pitch_shift_semitones;
+    let mut remaining_pitch = safe_pitch;
 
     if req.resynth_with_voice {
         let ctx_pad = 1.5_f32;
@@ -135,7 +141,7 @@ pub fn surgical_patch_vocal_buffer_with_node(
                 .collect();
             let ctx_buf = AudioBuffer::from_planar(sr, slice_channels)?;
             let xf_frames =
-                ((req.crossfade_ms.clamp(10.0, 300.0) * 0.001) * sr as f32).round() as usize;
+                ((safe_crossfade_ms.clamp(10.0, 300.0) * 0.001) * sr as f32).round() as usize;
             let patch_start = ((start_sec * sr as f32).floor() as usize)
                 .saturating_sub(xf_frames)
                 .max(ctx_start);
@@ -188,10 +194,10 @@ pub fn surgical_patch_vocal_buffer_with_node(
                                     index_path: req.neural_index_path.clone(),
                                     reference_clip_path: req.neural_reference_clip_path.clone(),
                                     f0_method: "rmvpe".to_string(),
-                                    transpose: req.pitch_shift_semitones.round() as i32,
+                                    transpose: safe_pitch.round() as i32,
                                     index_rate: 0.75,
-                                    protect: req.protect.clamp(0.0, 0.5),
-                                    formant_shift: req.formant_shift.clamp(0.75, 1.35),
+                                    protect: safe_protect.clamp(0.0, 0.5),
+                                    formant_shift: safe_formant.clamp(0.75, 1.35),
                                 },
                             ) {
                                 Ok(resp) => {
@@ -252,7 +258,7 @@ pub fn surgical_patch_vocal_buffer_with_node(
                     let hop = ((sr as usize * F0_HOP_SAMPLES) / 48_000).max(120);
                     let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
                     let pitch_scale =
-                        2.0_f32.powf(req.pitch_shift_semitones.clamp(-12.0, 12.0) / 12.0);
+                        2.0_f32.powf(safe_pitch.clamp(-12.0, 12.0) / 12.0);
                     let target_f0: Vec<f32> = track
                         .f0_hz
                         .iter()
@@ -260,8 +266,8 @@ pub fn surgical_patch_vocal_buffer_with_node(
                         .collect();
 
                     let hnm_params = HnmSynthParams {
-                        protect: req.protect.clamp(0.0, 0.5),
-                        formant_shift: req.formant_shift.clamp(0.75, 1.35),
+                        protect: safe_protect.clamp(0.0, 0.5),
+                        formant_shift: safe_formant.clamp(0.75, 1.35),
                         vibrato_depth: 0.12,
                         expression: ExpressionParams::default(),
                         f0_hop_samples: hop,
@@ -307,7 +313,7 @@ pub fn surgical_patch_vocal_buffer_with_node(
     let dsp_params = SurgicalPatchParams {
         start_sec,
         end_sec,
-        crossfade_ms: req.crossfade_ms,
+        crossfade_ms: safe_crossfade_ms,
         pitch_shift_semitones: remaining_pitch,
         deess_amount: req.deess_amount,
         declip_strength: req.declip_strength,
@@ -528,5 +534,143 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("StrictStudio"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_team_nan_inf_bounds_and_gcc_phat_latency_alignment() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let sr = 48_000_u32;
+        let frames = sr as usize * 4;
+        // Multi-harmonic vocal signal so GCC-PHAT has a sharp unambiguous peak
+        let mut ch = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let fm = 220.0 + 35.0 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
+            let s = 0.25 * (2.0 * std::f32::consts::PI * fm * t).sin()
+                + 0.12 * (2.0 * std::f32::consts::PI * (fm * 2.0) * t).sin()
+                + 0.06 * (2.0 * std::f32::consts::PI * (fm * 3.0) * t).sin();
+            ch.push(s);
+        }
+        let vocal = AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap();
+
+        // 1. NaN/Inf bounds must never panic
+        let nan_req = SurgicalPatchRequest {
+            start_sec: f32::NAN,
+            end_sec: f32::INFINITY,
+            crossfade_ms: f32::NAN,
+            pitch_shift_semitones: f32::NAN,
+            deess_amount: 0.0,
+            declip_strength: 0.0,
+            gain_db: 0.0,
+            resynth_with_voice: false,
+            protect: f32::NAN,
+            formant_shift: f32::INFINITY,
+            neural_model_path: None,
+            neural_index_path: None,
+            neural_reference_clip_path: None,
+        };
+        let (safe_out, _) = surgical_patch_vocal_buffer_with_node(&vocal, &nan_req, None, None).unwrap();
+        assert_eq!(safe_out.num_frames(), vocal.num_frames());
+
+        // 2. Mock neural node introduces +37 samples latency; GCC-PHAT must realign < 2 samples
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = vec![0u8; 32768];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = raw.lines().next().unwrap_or("");
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                let json = if first.starts_with("GET /health") {
+                    serde_json::json!({
+                        "status": "ok",
+                        "device": "Mock-GPU",
+                        "vram_gb": 16.0,
+                        "version": "1.0",
+                        "capabilities": {
+                            "bs_roformer": true, "rmvpe": true, "rvc_v2_48k": true,
+                            "seed_vc": true, "uvr_dereverb": true, "rvc_v2_train": false
+                        }
+                    }).to_string()
+                } else {
+                    let req: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let in_wav = Path::new(req["vocal_wav_path"].as_str().unwrap());
+                    let out_wav = Path::new(req["output_wav_path"].as_str().unwrap());
+                    let src = decode_audio_file(in_wav).unwrap();
+                    // Introduce +37 samples latency shift
+                    let shifted = apply_fractional_shift(&src, 37.0);
+                    export_wav(&shifted, out_wav, WavBitDepth::Float32, src.sample_rate).unwrap();
+                    serde_json::json!({
+                        "output_wav_path": out_wav.to_string_lossy(),
+                        "engine_used": "rvc-v2-48k-mock-delayed",
+                        "f0_method_used": "rmvpe",
+                        "elapsed_ms": 5,
+                        "warnings": []
+                    }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(), json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("veora_patch_rt_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        NeuralNodeConfig {
+            endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+            api_token: None,
+            timeout_secs: 10,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        }
+        .save(&tmp)
+        .unwrap();
+
+        let patch_req = SurgicalPatchRequest {
+            start_sec: 1.5,
+            end_sec: 2.5,
+            crossfade_ms: 40.0,
+            pitch_shift_semitones: 0.0,
+            deess_amount: 0.0,
+            declip_strength: 0.0,
+            gain_db: 0.0,
+            resynth_with_voice: true,
+            protect: 0.35,
+            formant_shift: 1.0,
+            neural_model_path: Some("/models/studio.pth".to_string()),
+            neural_index_path: None,
+            neural_reference_clip_path: None,
+        };
+        let (patched, res) =
+            surgical_patch_vocal_buffer_with_node(&vocal, &patch_req, None, Some(&tmp)).unwrap();
+        assert_eq!(res.backend_used, "rvc-v2-48k-mock-delayed");
+        // Outside window must remain bit-exact
+        assert_eq!(patched.channels[0][..24_000], vocal.channels[0][..24_000]);
+        // Inside window, residual lag after GCC-PHAT alignment must be < 2 samples
+        let orig_win = AudioBuffer::from_planar(
+            sr,
+            vec![vocal.channels[0][76_000..116_000].to_vec()],
+        )
+        .unwrap();
+        let patched_win = AudioBuffer::from_planar(
+            sr,
+            vec![patched.channels[0][76_000..116_000].to_vec()],
+        )
+        .unwrap();
+        let residual = align_sub_sample_gcc_phat(&orig_win, &patched_win, 128);
+        assert!(
+            residual.lag_samples.abs() < 2.0,
+            "expected GCC-PHAT residual lag < 2 samples, got {}",
+            residual.lag_samples
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
