@@ -170,6 +170,131 @@ pub fn curate_dataset_files(
     Ok(outcome)
 }
 
+/// Manually prune user-rejected slices out of a curated dataset's `slices/` directory before
+/// submitting to remote GPU `/v1/train`.
+///
+/// Security: every path in `excluded_slice_paths` must be an existing file strictly inside the
+/// manifest's canonical `slices_dir` and registered in `exported_slice_paths` (blocks path
+/// traversal). Excluded files are safely moved into `{output_dir}/slices_excluded/` rather than
+/// permanently deleted, and `curation_manifest.json` is atomically rewritten with updated metrics.
+pub fn prune_curated_dataset_slices(
+    manifest_path: &Path,
+    excluded_slice_paths: &[String],
+) -> Result<DatasetCurationOutcome, CoreError> {
+    let raw = fs::read_to_string(manifest_path)?;
+    let mut outcome: DatasetCurationOutcome = serde_json::from_str(&raw)?;
+    if excluded_slice_paths.is_empty() {
+        return Ok(outcome);
+    }
+
+    let slices_dir = PathBuf::from(&outcome.slices_dir);
+    let canon_slices_dir = fs::canonicalize(&slices_dir).map_err(|e| {
+        CoreError::Other(format!(
+            "curated slices directory '{}' not accessible: {e}",
+            slices_dir.display()
+        ))
+    })?;
+    let excluded_dir = PathBuf::from(&outcome.output_dir).join("slices_excluded");
+
+    let mut targets_to_remove: Vec<(usize, PathBuf)> = Vec::new();
+    for raw_target in excluded_slice_paths {
+        let p = PathBuf::from(raw_target.trim());
+        let canon = fs::canonicalize(&p).map_err(|e| {
+            CoreError::Other(format!("invalid excluded slice path '{}': {e}", raw_target))
+        })?;
+        if !canon.starts_with(&canon_slices_dir) || canon == canon_slices_dir {
+            return Err(CoreError::Other(format!(
+                "refusing to prune path outside curated slices_dir: '{}'",
+                raw_target
+            )));
+        }
+        let Some(pos) = outcome.exported_slice_paths.iter().position(|ep| {
+            fs::canonicalize(ep).map(|c| c == canon).unwrap_or(false)
+        }) else {
+            return Err(CoreError::Other(format!(
+                "path '{}' is not registered in curated exported_slice_paths",
+                raw_target
+            )));
+        };
+        if !targets_to_remove.iter().any(|(idx, _)| *idx == pos) {
+            targets_to_remove.push((pos, canon));
+        }
+    }
+
+    if targets_to_remove.is_empty() {
+        return Ok(outcome);
+    }
+    if targets_to_remove.len() >= outcome.exported_slice_paths.len() {
+        return Err(CoreError::Other(
+            "cannot exclude all curated slices; at least 1 clean slice must remain for training"
+                .to_string(),
+        ));
+    }
+
+    fs::create_dir_all(&excluded_dir)?;
+    let mut excluded_indices = std::collections::HashSet::with_capacity(targets_to_remove.len());
+    for (idx, canon_src) in targets_to_remove {
+        let fname = canon_src
+            .file_name()
+            .ok_or_else(|| CoreError::Other("slice path missing file name".to_string()))?;
+        let dest = excluded_dir.join(fname);
+        if fs::rename(&canon_src, &dest).is_err() {
+            fs::copy(&canon_src, &dest)?;
+            fs::remove_file(&canon_src)?;
+        }
+        excluded_indices.insert(idx);
+    }
+
+    // Update exported_slice_paths and corresponding accepted flags in curation.slices
+    let mut new_exported = Vec::with_capacity(outcome.exported_slice_paths.len());
+    for (i, path_str) in outcome.exported_slice_paths.iter().enumerate() {
+        if !excluded_indices.contains(&i) {
+            new_exported.push(path_str.clone());
+        }
+    }
+    outcome.exported_slice_paths = new_exported;
+
+    let mut accepted_cursor = 0usize;
+    let mut kept_dur = 0.0_f32;
+    let mut snr_sum = 0.0_f32;
+    let mut sim_sum = 0.0_f32;
+    let mut kept_count = 0usize;
+    for slice in &mut outcome.curation.slices {
+        if slice.accepted {
+            if excluded_indices.contains(&accepted_cursor) {
+                slice.accepted = false;
+            } else {
+                kept_dur += slice.duration_sec;
+                snr_sum += slice.snr_db;
+                sim_sum += slice.speaker_similarity;
+                kept_count += 1;
+            }
+            accepted_cursor += 1;
+        }
+    }
+    outcome.curation.accepted_slices = kept_count;
+    outcome.curation.rejected_slices = outcome
+        .curation
+        .candidate_slices
+        .saturating_sub(kept_count);
+    outcome.curation.accepted_duration_sec = kept_dur;
+    outcome.curation.mean_snr_db = if kept_count > 0 {
+        snr_sum / kept_count as f32
+    } else {
+        0.0
+    };
+    outcome.curation.mean_speaker_similarity = if kept_count > 0 {
+        sim_sum / kept_count as f32
+    } else {
+        0.0
+    };
+
+    let tmp_manifest = manifest_path.with_extension("json.tmp");
+    fs::write(&tmp_manifest, serde_json::to_string_pretty(&outcome)?)?;
+    fs::rename(&tmp_manifest, manifest_path)?;
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +345,46 @@ mod tests {
         let cap_path = outcome.vvoice_capsule_path.as_deref().unwrap();
         assert!(Path::new(cap_path).is_file());
         veora_nn::VoiceDnaCapsule::load_from_file(Path::new(cap_path)).unwrap();
+
+        // Test manual slice pruning (moves slice to slices_excluded/ & atomically updates manifest)
+        let to_prune = outcome.exported_slice_paths[0].clone();
+        let pruned = prune_curated_dataset_slices(
+            Path::new(&outcome.manifest_path),
+            std::slice::from_ref(&to_prune),
+        )
+        .unwrap();
+        assert_eq!(pruned.exported_slice_paths.len(), 2);
+        assert_eq!(pruned.curation.accepted_slices, 2);
+        assert!(!Path::new(&to_prune).exists(), "pruned slice must be moved out of slices/");
+        let moved = out_dir
+            .join("slices_excluded")
+            .join(Path::new(&to_prune).file_name().unwrap());
+        assert!(moved.is_file(), "pruned slice should be preserved in slices_excluded/");
+
+        // Persisted manifest on disk must match
+        let reloaded: DatasetCurationOutcome =
+            serde_json::from_str(&fs::read_to_string(&outcome.manifest_path).unwrap()).unwrap();
+        assert_eq!(reloaded.curation.accepted_slices, 2);
+        assert_eq!(reloaded.exported_slice_paths.len(), 2);
+
+        // Red-team: path traversal outside slices_dir must be rejected and leave external file intact
+        let outside_file = tmp.join("secret_outside.wav");
+        fs::write(&outside_file, b"do-not-touch").unwrap();
+        let err = prune_curated_dataset_slices(
+            Path::new(&outcome.manifest_path),
+            &[outside_file.to_string_lossy().into_owned()],
+        )
+        .expect_err("path outside slices_dir must be rejected");
+        assert!(err.to_string().contains("outside curated slices_dir"));
+        assert!(outside_file.is_file());
+
+        // Red-team: refusing to prune all remaining slices
+        let err_all = prune_curated_dataset_slices(
+            Path::new(&outcome.manifest_path),
+            &pruned.exported_slice_paths,
+        )
+        .expect_err("pruning all slices must be rejected");
+        assert!(err_all.to_string().contains("at least 1 clean slice"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

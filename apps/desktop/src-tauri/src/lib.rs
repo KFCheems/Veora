@@ -111,6 +111,7 @@ pub fn run() {
             commands::patch_vocal_window,
             commands::batch_auto_patch_vocal,
             commands::curate_voice_dataset,
+            commands::prune_curated_slices,
             commands::hunt_voice_for_prompt,
             commands::execute_autonomous_cover_cmd,
             commands::download_community_model,

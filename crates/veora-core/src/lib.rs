@@ -26,7 +26,7 @@ use std::path::PathBuf;
 pub use blob_store::{BlobMeta, BlobStore};
 pub use conductor::{apply_direction, sample_gesture_automation};
 pub use dag::PipelineOrchestrator;
-pub use dataset::{curate_dataset_files, DatasetCurationOutcome};
+pub use dataset::{curate_dataset_files, prune_curated_dataset_slices, DatasetCurationOutcome};
 pub use db::StateDb;
 pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};

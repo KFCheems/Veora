@@ -140,6 +140,11 @@ export function ThreeModeStudioDrawer({
   });
   const [curateBusy, setCurateBusy] = useState(false);
   const [curateOutcome, setCurateOutcome] = useState<DatasetCurationOutcome | null>(null);
+  const [playingSlicePath, setPlayingSlicePath] = useState<string | null>(null);
+  const [loadingSlicePath, setLoadingSlicePath] = useState<string | null>(null);
+  const [markedExcludePaths, setMarkedExcludePaths] = useState<string[]>([]);
+  const [pruneBusy, setPruneBusy] = useState(false);
+  const sliceSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const [trainEpochs, setTrainEpochs] = useState(200);
   const [trainBusy, setTrainBusy] = useState(false);
   const [trainJob, setTrainJob] = useState<NeuralTrainJobStatus | null>(null);
@@ -308,13 +313,24 @@ export function ThreeModeStudioDrawer({
     setStemPlaying(false);
   }, []);
 
+  const stopSlicePlayback = useCallback(() => {
+    try {
+      sliceSourceRef.current?.stop();
+    } catch {
+      // already stopped
+    }
+    sliceSourceRef.current = null;
+    setPlayingSlicePath(null);
+  }, []);
+
   useEffect(() => {
     return () => {
       stopAbPlayback();
       stopStemPlayback();
+      stopSlicePlayback();
       audioCtxRef.current?.close().catch(() => undefined);
     };
-  }, [stopAbPlayback, stopStemPlayback]);
+  }, [stopAbPlayback, stopStemPlayback, stopSlicePlayback]);
 
   // Mini waveform seek canvas for Mode 3 synchronized multi-stem audition player
   useEffect(() => {
@@ -792,6 +808,8 @@ export function ThreeModeStudioDrawer({
       onToast("请先添加原始音源并选择输出目录", true);
       return;
     }
+    stopSlicePlayback();
+    setMarkedExcludePaths([]);
     setCurateBusy(true);
     try {
       const res = await invoke<DatasetCurationOutcome>("curate_voice_dataset", {
@@ -809,6 +827,80 @@ export function ThreeModeStudioDrawer({
       onToast(`提纯失败: ${e}`, true);
     } finally {
       setCurateBusy(false);
+    }
+  };
+
+  const toggleSliceAudition = async (slicePath: string) => {
+    if (playingSlicePath === slicePath) {
+      stopSlicePlayback();
+      return;
+    }
+    stopSlicePlayback();
+    stopAbPlayback();
+    stopStemPlayback();
+    setLoadingSlicePath(slicePath);
+    try {
+      const b64 = await invoke<string>("read_audio_window_wav_b64", {
+        audioPath: slicePath,
+        startSec: 0,
+        endSec: 20,
+        padSec: 0,
+      });
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContext();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+      const buf = await decodeB64Wav(ctx, b64);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.onended = () => {
+        if (sliceSourceRef.current === src) {
+          sliceSourceRef.current = null;
+          setPlayingSlicePath(null);
+        }
+      };
+      sliceSourceRef.current = src;
+      src.start();
+      setPlayingSlicePath(slicePath);
+    } catch (e) {
+      onToast(`试听切片失败: ${e}`, true);
+    } finally {
+      setLoadingSlicePath(null);
+    }
+  };
+
+  const toggleMarkExclude = (slicePath: string) => {
+    setMarkedExcludePaths((prev) =>
+      prev.includes(slicePath) ? prev.filter((p) => p !== slicePath) : [...prev, slicePath]
+    );
+  };
+
+  const applySlicePruning = async () => {
+    if (!curateOutcome || markedExcludePaths.length === 0) return;
+    if (markedExcludePaths.length >= curateOutcome.exported_slice_paths.length) {
+      onToast("至少需保留 1 条干声切片用于训练，无法全部剔除", true);
+      return;
+    }
+    stopSlicePlayback();
+    setPruneBusy(true);
+    try {
+      const updated = await invoke<DatasetCurationOutcome>("prune_curated_slices", {
+        manifestPath: curateOutcome.manifest_path,
+        excludedSlicePaths: markedExcludePaths,
+      });
+      setCurateOutcome(updated);
+      setMarkedExcludePaths([]);
+      onToast(
+        `人工剔除完成：当前保留 ${updated.curation.accepted_slices} 段 (${updated.curation.accepted_duration_sec.toFixed(1)}s)，训练集清单已更新`
+      );
+    } catch (e) {
+      onToast(`剔除切片失败: ${e}`, true);
+    } finally {
+      setPruneBusy(false);
     }
   };
 
@@ -1675,6 +1767,125 @@ export function ThreeModeStudioDrawer({
                   {curateOutcome.curation.rejection_breakdown.hard_clipped} · 杂音/旁白说话人{" "}
                   {curateOutcome.curation.rejection_breakdown.off_speaker_outlier}
                 </div>
+
+                {curateOutcome.exported_slice_paths.length > 0 && (() => {
+                  const acceptedMetas = curateOutcome.curation.slices.filter((s) => s.accepted);
+                  return (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        paddingTop: 8,
+                        borderTop: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div className="lab-section-title" style={{ marginBottom: 0 }}>
+                        <span>保留切片试听与人工复核 ({curateOutcome.exported_slice_paths.length} 段)</span>
+                        {markedExcludePaths.length > 0 && (
+                          <span className="tm-badge" style={{ color: "#fbbf24" }}>
+                            待剔除 {markedExcludePaths.length} 段
+                          </span>
+                        )}
+                      </div>
+                      <div className="tm-list" style={{ maxHeight: 168 }}>
+                        {curateOutcome.exported_slice_paths.map((slicePath, idx) => {
+                          const meta = acceptedMetas[idx];
+                          const fname = slicePath.split(/[/\\]/).pop() ?? slicePath;
+                          const isPlaying = playingSlicePath === slicePath;
+                          const isLoading = loadingSlicePath === slicePath;
+                          const isMarked = markedExcludePaths.includes(slicePath);
+                          return (
+                            <div
+                              key={slicePath}
+                              className="tm-list-item"
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 6,
+                                opacity: isMarked ? 0.55 : 1,
+                                textDecoration: isMarked ? "line-through" : "none",
+                              }}
+                            >
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10.5,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={slicePath}
+                                >
+                                  {fname}
+                                </div>
+                                {meta && (
+                                  <div
+                                    className="mono"
+                                    style={{ fontSize: 10, color: "var(--ink-secondary)" }}
+                                  >
+                                    {meta.duration_sec.toFixed(1)}s · SNR {meta.snr_db.toFixed(1)} dB · 相似度{" "}
+                                    {(meta.speaker_similarity * 100).toFixed(0)}%
+                                  </div>
+                                )}
+                              </div>
+                              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                                <button
+                                  onClick={() => toggleSliceAudition(slicePath)}
+                                  disabled={isLoading || pruneBusy}
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: "2px 7px",
+                                    color: isPlaying ? "#7dffb0" : undefined,
+                                  }}
+                                >
+                                  {isLoading ? "载入..." : isPlaying ? "停止" : "试听"}
+                                </button>
+                                <button
+                                  onClick={() => toggleMarkExclude(slicePath)}
+                                  disabled={pruneBusy}
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: "2px 7px",
+                                    color: isMarked ? "#fbbf24" : "#f87171",
+                                  }}
+                                >
+                                  {isMarked ? "取消" : "剔除"}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {markedExcludePaths.length > 0 && (
+                        <div className="tm-row">
+                          <button
+                            className="cta-amber"
+                            onClick={applySlicePruning}
+                            disabled={
+                              pruneBusy ||
+                              markedExcludePaths.length >= curateOutcome.exported_slice_paths.length
+                            }
+                            style={{ flex: 1 }}
+                          >
+                            {pruneBusy
+                              ? "正在移出并重算训练集..."
+                              : `确认剔除 ${markedExcludePaths.length} 条并更新训练集`}
+                          </button>
+                          <button
+                            onClick={() => setMarkedExcludePaths([])}
+                            disabled={pruneBusy}
+                          >
+                            清空标记
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {curateOutcome.vvoice_capsule_path && hasActiveScene && onImportVvoice && (
                   <button
                     className="cta-amber"

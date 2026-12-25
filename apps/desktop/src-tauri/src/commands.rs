@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
     build_stem_audition_window, build_waveform_peaks, curate_dataset_files, diagnose_neural_node,
-    encode_wav_window_pcm16_b64, StemAuditionWindow,
+    encode_wav_window_pcm16_b64, prune_curated_dataset_slices, StemAuditionWindow,
     download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, CommunityDownloadOutcome,
     CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
@@ -959,6 +959,19 @@ pub async fn curate_voice_dataset(
             }
         }
         res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn prune_curated_slices(
+    manifest_path: String,
+    excluded_slice_paths: Vec<String>,
+) -> Result<DatasetCurationOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        prune_curated_dataset_slices(std::path::Path::new(&manifest_path), &excluded_slice_paths)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
