@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    curate_dataset_files, default_data_dir, native_simd_profile, surgical_patch_vocal_buffer,
-    ExportRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
-    VoiceTargetConfig,
+    curate_dataset_files, default_data_dir, hunt_voice_waterfall, native_simd_profile,
+    surgical_patch_vocal_buffer, ExportRequest, PipelineConfig, PipelineOrchestrator,
+    SceneDirector, SurgicalPatchRequest, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -44,6 +44,7 @@ USAGE:
   veora direct (--song <audio> | --demo | --void) [OPTIONS]
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
   veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [OPTIONS]
+  veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
@@ -100,6 +101,7 @@ async fn main() {
         }
         "forge" => run_forge(&args),
         "curate" => run_curate(&args),
+        "hunt" => run_hunt(&args),
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
         "patch" => run_patch(&args),
@@ -622,6 +624,73 @@ fn run_curate(args: &[String]) {
         println!("  Preview:    {cap}");
     }
     for w in &r.warnings {
+        println!("  [WARN] {w}");
+    }
+}
+
+fn run_hunt(args: &[String]) {
+    let prompt = parse_arg(args, "--prompt")
+        .or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned())
+        .unwrap_or_else(|| {
+            eprintln!("Missing --prompt \"<character + song>\"");
+            print_usage();
+            std::process::exit(1);
+        });
+    let req = VoiceHuntRequest {
+        prompt,
+        character_override: parse_arg(args, "--character"),
+        song_override: parse_arg(args, "--song"),
+        reference_clip_path: parse_arg(args, "--ref"),
+        allow_online_lookup: args.iter().any(|a| a == "--online"),
+    };
+    let as_json = args.iter().any(|a| a == "--json");
+    let data_dir = default_data_dir();
+    let plan = hunt_voice_waterfall(&req, &data_dir).unwrap_or_else(|e| {
+        eprintln!("Voice hunt failed: {e}");
+        std::process::exit(1);
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).expect("serialize hunt plan")
+        );
+        return;
+    }
+
+    println!(
+        "[Veora Hunt] Character='{}' | Song='{}' | Tier={:?}{}",
+        plan.intent.character_query,
+        plan.intent.song_query,
+        plan.selected_tier,
+        plan.intent
+            .transpose_hint
+            .map(|t| format!(" | Transpose={:+}st", t))
+            .unwrap_or_default()
+    );
+    if !plan.local_candidates.is_empty() {
+        println!("  Local Candidates ({}):", plan.local_candidates.len());
+        for c in plan.local_candidates.iter().take(5) {
+            println!(
+                "    - [{:?}] {} (score={:.2}{}) -> {}",
+                c.model_tier,
+                c.character_name,
+                c.match_score,
+                if c.from_vault { ", vault" } else { "" },
+                c.model_path
+            );
+        }
+    }
+    if !plan.community_candidates.is_empty() {
+        println!("  Community Candidates ({}):", plan.community_candidates.len());
+        for c in &plan.community_candidates {
+            println!("    - [{}] {} (dl={})", c.source, c.url, c.downloads);
+        }
+    }
+    println!("  Plan:");
+    for (idx, step) in plan.execution_steps.iter().enumerate() {
+        println!("    {}. {}", idx + 1, step);
+    }
+    for w in &plan.warnings {
         println!("  [WARN] {w}");
     }
 }

@@ -8,10 +8,11 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    curate_dataset_files, render_music_video, surgical_patch_vocal_buffer, CacheStats,
-    DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
-    HardwareStatus, LivingScene, ModelRecord, PipelineOrchestrator, SceneDirector,
-    SurgicalPatchRequest, SurgicalPatchResult, VideoExportRequest, VideoExportResult,
+    curate_dataset_files, hunt_voice_waterfall, render_music_video, surgical_patch_vocal_buffer,
+    CacheStats, CharacterAssetCard, CharacterAssetVault, DatasetCurationOutcome, DirectionOutcome,
+    ExportRequest, ExportResult, GestureKeyframe, HardwareStatus, LivingScene, ModelRecord,
+    PipelineOrchestrator, RegisterAssetInput, SceneDirector, SurgicalPatchRequest,
+    SurgicalPatchResult, VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
@@ -786,4 +787,35 @@ pub async fn curate_voice_dataset(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn hunt_voice_for_prompt(
+    state: State<'_, AppState>,
+    request: VoiceHuntRequest,
+) -> Result<VoiceHuntPlan, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        hunt_voice_waterfall(&request, &data_dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn list_character_assets(state: State<'_, AppState>) -> Result<Vec<CharacterAssetCard>, String> {
+    CharacterAssetVault::load(&state.orch.data_dir)
+        .map(|v| v.assets)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn register_character_asset(
+    state: State<'_, AppState>,
+    input: RegisterAssetInput,
+) -> Result<CharacterAssetCard, String> {
+    let mut vault = CharacterAssetVault::load(&state.orch.data_dir).map_err(|e| e.to_string())?;
+    let card = vault.register_asset(input);
+    vault.save(&state.orch.data_dir).map_err(|e| e.to_string())?;
+    Ok(card)
 }

@@ -12,6 +12,7 @@ pub mod dataset;
 pub mod db;
 pub mod director;
 pub mod fixtures;
+pub mod hunter;
 pub mod models;
 pub mod patch;
 pub mod scene;
@@ -28,6 +29,11 @@ pub use dataset::{curate_dataset_files, DatasetCurationOutcome};
 pub use db::StateDb;
 pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
+pub use hunter::{
+    hunt_voice_waterfall, parse_cover_intent, CharacterAssetCard, CharacterAssetVault,
+    CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate, ModelTier,
+    RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
+};
 pub use models::ModelManager;
 pub use patch::{surgical_patch_vocal_buffer, SurgicalPatchRequest, SurgicalPatchResult};
 pub use scene::*;
