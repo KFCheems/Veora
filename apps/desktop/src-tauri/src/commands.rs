@@ -9,7 +9,9 @@ use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
     build_waveform_peaks, curate_dataset_files, encode_wav_window_pcm16_b64,
-    execute_autonomous_cover, AutonomousCoverOutcome, AutonomousCoverRequest, hunt_voice_waterfall, poll_neural_train,
+    download_community_rvc_model, execute_autonomous_cover, AutonomousCoverOutcome,
+    AutonomousCoverRequest, CommunityDownloadOutcome, CommunityDownloadRequest,
+    hunt_voice_waterfall, poll_neural_train,
     probe_neural_node,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
     batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
@@ -890,6 +892,19 @@ pub async fn hunt_voice_for_prompt(
 }
 
 #[tauri::command]
+pub async fn download_community_model(
+    state: State<'_, AppState>,
+    request: CommunityDownloadRequest,
+) -> Result<CommunityDownloadOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        download_community_rvc_model(&request, &data_dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn execute_autonomous_cover_cmd(
     state: State<'_, AppState>,
     request: AutonomousCoverRequest,
@@ -1129,5 +1144,14 @@ mod tests {
         let batch_req: BatchAutoPatchRequest = serde_json::from_str(batch_json).unwrap();
         assert_eq!(batch_req.max_defects, 8);
         assert!(batch_req.resynth_with_voice);
+
+        let dl_json = r#"{
+            "repo_id": "owner/kokoro-rvc",
+            "character_name": "弦卷心",
+            "aliases": ["Kokoro"]
+        }"#;
+        let dl_req: CommunityDownloadRequest = serde_json::from_str(dl_json).unwrap();
+        assert_eq!(dl_req.repo_id, "owner/kokoro-rvc");
+        assert_eq!(dl_req.max_file_size_mb, 256);
     }
 }

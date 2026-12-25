@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
@@ -778,6 +779,347 @@ fn default_true() -> bool {
     true
 }
 
+fn default_max_model_mb() -> u64 {
+    256
+}
+
+fn default_download_timeout_secs() -> u64 {
+    180
+}
+
+/// Request to securely stream-download a community RVC v2 `.pth` (+ optional `.index`) model
+/// from HuggingFace into `{data_dir}/models/community/` and auto-register it to `CharacterAssetVault`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityDownloadRequest {
+    pub repo_id: String,
+    pub character_name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Optional base URL override (defaults to `"https://huggingface.co"`).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Hard per-file download cap in MiB (clamped `1..=1024`, default `256` MiB).
+    #[serde(default = "default_max_model_mb")]
+    pub max_file_size_mb: u64,
+    /// Per-request timeout in seconds (clamped `5..=600`, default `180` s).
+    #[serde(default = "default_download_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityDownloadOutcome {
+    pub repo_id: String,
+    pub model_path: String,
+    pub model_sha256: String,
+    pub model_bytes: u64,
+    pub index_path: Option<String>,
+    pub index_sha256: Option<String>,
+    pub index_bytes: u64,
+    pub registered_asset: CharacterAssetCard,
+    pub warnings: Vec<String>,
+}
+
+/// Strictly validate a HuggingFace `owner/repo` identifier against path traversal & injection.
+pub fn validate_hf_repo_id(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CoreError::Other(
+            "Invalid HuggingFace repo_id: must be 1..=128 ASCII characters in 'owner/repo' format"
+                .to_string(),
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2 {
+        return Err(CoreError::Other(format!(
+            "Invalid HuggingFace repo_id '{trimmed}': expected exact 'owner/repo' format"
+        )));
+    }
+    for seg in &parts {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.contains("..")
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(CoreError::Other(format!(
+                "Invalid HuggingFace repo_id segment '{seg}' in '{trimmed}'"
+            )));
+        }
+    }
+    Ok(format!("{}/{}", parts[0], parts[1]))
+}
+
+fn validate_hf_sibling_path(rfilename: &str) -> Option<String> {
+    let s = rfilename.trim();
+    if s.is_empty()
+        || s.len() > 240
+        || s.starts_with('/')
+        || s.starts_with('\\')
+        || s.contains('\\')
+        || s.contains("..")
+        || s.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    Some(s.to_string())
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn stream_download_with_sha256(
+    url: &str,
+    dest_path: &Path,
+    max_bytes: u64,
+    timeout_secs: u64,
+) -> Result<(u64, String), CoreError> {
+    use std::io::{Read, Write};
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part_path = dest_path.with_extension(format!(
+        "{}.part.{}",
+        dest_path.extension().and_then(|e| e.to_str()).unwrap_or("bin"),
+        Uuid::new_v4()
+    ));
+
+    let mut child = Command::new("curl")
+        .arg("--fail")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--location")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("--max-filesize")
+        .arg(max_bytes.to_string())
+        .arg("--output")
+        .arg("-")
+        .arg("--")
+        .arg(url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| CoreError::Other(format!("Failed to launch curl for '{url}': {e}")))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Other("curl stdout pipe unavailable".to_string()))?;
+    let mut out_file = fs::File::create(&part_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total: u64 = 0;
+
+    loop {
+        let n = stdout.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(out_file);
+            let _ = fs::remove_file(&part_path);
+            return Err(CoreError::Other(format!(
+                "Community model download exceeded hard size limit of {} bytes for '{url}'",
+                max_bytes
+            )));
+        }
+        out_file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+    out_file.flush()?;
+    drop(out_file);
+
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&part_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CoreError::Other(format!(
+            "curl download failed for '{url}' ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    if total == 0 {
+        let _ = fs::remove_file(&part_path);
+        return Err(CoreError::Other(format!(
+            "Downloaded file from '{url}' is empty (0 bytes)"
+        )));
+    }
+
+    let digest = hex_encode_lower(&hasher.finalize());
+    fs::rename(&part_path, dest_path)?;
+    Ok((total, digest))
+}
+
+/// Download a community RVC v2 checkpoint (`.pth` + optional `.index`) from HuggingFace with
+/// strict `owner/repo` validation, sibling path traversal rejection, streaming SHA-256 verification,
+/// hard size cap, and automatic `CharacterAssetVault` L1 promotion.
+pub fn download_community_rvc_model(
+    req: &CommunityDownloadRequest,
+    data_dir: &Path,
+) -> Result<CommunityDownloadOutcome, CoreError> {
+    let repo_id = validate_hf_repo_id(&req.repo_id)?;
+    let base_url = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://huggingface.co")
+        .trim_end_matches('/');
+    if !(base_url.starts_with("https://") || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")) {
+        return Err(CoreError::Other(format!(
+            "Refusing insecure community download base_url '{base_url}' (must be https:// or loopback)"
+        )));
+    }
+
+    let max_mb = req.max_file_size_mb.clamp(1, 1024);
+    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+    let timeout_secs = req.timeout_secs.clamp(5, 600);
+
+    // 1. Fetch model repo manifest JSON (bounded 1 MiB)
+    let api_url = format!("{base_url}/api/models/{repo_id}");
+    let meta_out = Command::new("curl")
+        .arg("--fail")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--location")
+        .arg("--max-time")
+        .arg(timeout_secs.min(30).to_string())
+        .arg("--max-filesize")
+        .arg("1048576")
+        .arg("--")
+        .arg(&api_url)
+        .output()
+        .map_err(|e| CoreError::Other(format!("Failed to query HuggingFace API '{api_url}': {e}")))?;
+    if !meta_out.status.success() {
+        return Err(CoreError::Other(format!(
+            "HuggingFace metadata lookup failed for '{repo_id}': {}",
+            String::from_utf8_lossy(&meta_out.stderr).trim()
+        )));
+    }
+    let meta_json: serde_json::Value = serde_json::from_slice(&meta_out.stdout)
+        .map_err(|e| CoreError::Other(format!("Invalid HuggingFace metadata JSON for '{repo_id}': {e}")))?;
+
+    let mut pth_candidates: Vec<String> = Vec::new();
+    let mut index_candidates: Vec<String> = Vec::new();
+    if let Some(siblings) = meta_json.get("siblings").and_then(|v| v.as_array()) {
+        for item in siblings {
+            if let Some(raw_name) = item.get("rfilename").and_then(|v| v.as_str()) {
+                if let Some(safe) = validate_hf_sibling_path(raw_name) {
+                    let lower = safe.to_ascii_lowercase();
+                    if lower.ends_with(".pth") {
+                        pth_candidates.push(safe);
+                    } else if lower.ends_with(".index") {
+                        index_candidates.push(safe);
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer inference checkpoint `.pth` over raw discriminator/generator training snapshots (`D_*.pth` / `G_*.pth`).
+    pth_candidates.sort_by_key(|p| {
+        let base = Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_train_snap = base.starts_with("g_") || base.starts_with("d_");
+        (is_train_snap, p.len())
+    });
+    let chosen_pth = pth_candidates.first().cloned().ok_or_else(|| {
+        CoreError::Other(format!(
+            "Community repo '{repo_id}' contains no safe .pth RVC v2 checkpoint"
+        ))
+    })?;
+    let chosen_index = index_candidates.first().cloned();
+
+    let repo_slug = repo_id.replace('/', "__");
+    let dest_dir = data_dir.join("models").join("community").join(&repo_slug);
+    fs::create_dir_all(&dest_dir)?;
+
+    let pth_filename = Path::new(&chosen_pth)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.pth");
+    let pth_dest = dest_dir.join(pth_filename);
+    let pth_url = format!("{base_url}/{repo_id}/resolve/main/{chosen_pth}");
+    let (model_bytes, model_sha256) =
+        stream_download_with_sha256(&pth_url, &pth_dest, max_bytes, timeout_secs)?;
+
+    let mut warnings = Vec::new();
+    let (index_path, index_sha256, index_bytes) = if let Some(idx_rel) = chosen_index {
+        let idx_filename = Path::new(&idx_rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("added.index");
+        let idx_dest = dest_dir.join(idx_filename);
+        let idx_url = format!("{base_url}/{repo_id}/resolve/main/{idx_rel}");
+        match stream_download_with_sha256(&idx_url, &idx_dest, max_bytes, timeout_secs) {
+            Ok((b, sha)) => (Some(idx_dest.to_string_lossy().into_owned()), Some(sha), b),
+            Err(e) => {
+                warnings.push(format!(
+                    "Optional FAISS .index download failed ({e}); proceeding with .pth checkpoint only."
+                ));
+                (None, None, 0)
+            }
+        }
+    } else {
+        (None, None, 0)
+    };
+
+    let char_name = if req.character_name.trim().is_empty() {
+        repo_id.split('/').nth(1).unwrap_or("CommunityVoice").to_string()
+    } else {
+        req.character_name.trim().to_string()
+    };
+    let mut aliases = req.aliases.clone();
+    if aliases.is_empty() {
+        aliases = expand_character_aliases(&char_name);
+    }
+    let short_sha = &model_sha256[..12.min(model_sha256.len())];
+    let mut vault = CharacterAssetVault::load(data_dir)?;
+    let card = vault.register_asset(RegisterAssetInput {
+        character_name: char_name,
+        aliases,
+        model_tier: ModelTier::StudioRvcV2,
+        model_path: pth_dest.to_string_lossy().into_owned(),
+        index_path: index_path.clone(),
+        sample_preview_path: None,
+        source_origin: format!("huggingface:{repo_id} (sha256:{short_sha})"),
+    });
+    vault.save(data_dir)?;
+
+    Ok(CommunityDownloadOutcome {
+        repo_id,
+        model_path: pth_dest.to_string_lossy().into_owned(),
+        model_sha256,
+        model_bytes,
+        index_path,
+        index_sha256,
+        index_bytes,
+        registered_asset: card,
+        warnings,
+    })
+}
+
 fn default_max_items_per_query() -> u32 {
     2
 }
@@ -1341,6 +1683,53 @@ pub fn execute_autonomous_cover(
             detail: format!("L1 Studio RVC v2 hit: {}", studio.model_path),
             elapsed_ms: 0,
         });
+    } else if let Some(top_comm) = plan.community_candidates.first().filter(|_| req.allow_online_lookup) {
+        let t_dl = Instant::now();
+        let voice_name = if plan.intent.character_query.trim().is_empty() {
+            top_comm.repo_id.clone()
+        } else {
+            plan.intent.character_query.clone()
+        };
+        let dl_req = CommunityDownloadRequest {
+            repo_id: top_comm.repo_id.clone(),
+            character_name: voice_name.clone(),
+            aliases: expand_character_aliases(&voice_name),
+            base_url: None,
+            max_file_size_mb: default_max_model_mb(),
+            timeout_secs: default_download_timeout_secs(),
+        };
+        match download_community_rvc_model(&dl_req, data_dir) {
+            Ok(dl) => {
+                warnings.extend(dl.warnings.clone());
+                executed_tier = HuntTier::L1CommunityModelHit;
+                target_engine = Some(NeuralEngineKind::RvcV2);
+                model_path = Some(dl.model_path.clone());
+                index_path = dl.index_path.clone();
+                steps.push(AutonomousStepReport {
+                    stage: "l1_community_download".to_string(),
+                    status: AutonomousStageStatus::Completed,
+                    detail: format!(
+                        "downloaded {} ({} B, sha256:{}) and promoted '{}' to L1 Vault",
+                        dl.repo_id,
+                        dl.model_bytes,
+                        &dl.model_sha256[..12.min(dl.model_sha256.len())],
+                        dl.registered_asset.character_name
+                    ),
+                    elapsed_ms: t_dl.elapsed().as_millis() as u64,
+                });
+                registered_asset = Some(dl.registered_asset);
+            }
+            Err(e) => {
+                let msg = format!("L1 community model download failed for '{}': {e}", top_comm.repo_id);
+                warnings.push(msg.clone());
+                steps.push(AutonomousStepReport {
+                    stage: "l1_community_download".to_string(),
+                    status: AutonomousStageStatus::Blocked,
+                    detail: msg,
+                    elapsed_ms: t_dl.elapsed().as_millis() as u64,
+                });
+            }
+        }
     } else if (!req.raw_source_paths.is_empty() || req.allow_public_sourcing) && req.allow_auto_train {
         executed_tier = HuntTier::L3AutonomousSourcingAndTrain;
         let voice_name = if plan.intent.character_query.trim().is_empty() {
@@ -2637,6 +3026,114 @@ exit /b 0\r\n",
             .iter()
             .any(|s| s.stage == "l3_public_sourcing" && s.status == AutonomousStageStatus::Completed));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn l1_community_download_streams_pth_index_verifies_sha256_and_promotes_to_vault() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let pth_payload = b"VEORA_RVC_V2_48K_CHECKPOINT_MOCK_BYTES_0123456789".to_vec();
+        let idx_payload = b"VEORA_FAISS_INDEX_MOCK_BYTES_ABCDEF".to_vec();
+        let expected_pth_sha = hex_encode_lower(&Sha256::digest(&pth_payload));
+        let expected_idx_sha = hex_encode_lower(&Sha256::digest(&idx_payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pth_clone = pth_payload.clone();
+        let idx_clone = idx_payload.clone();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let (ct, body): (&str, Vec<u8>) = if first_line.contains("/api/models/testowner/kokoro-rvc") {
+                    (
+                        "application/json",
+                        br#"{"siblings":[{"rfilename":"../evil.pth"},{"rfilename":"G_1000.pth"},{"rfilename":"weights/kokoro_v2.pth"},{"rfilename":"added_kokoro.index"}]}"#.to_vec(),
+                    )
+                } else if first_line.contains("/resolve/main/weights/kokoro_v2.pth") {
+                    ("application/octet-stream", pth_clone.clone())
+                } else if first_line.contains("/resolve/main/added_kokoro.index") {
+                    ("application/octet-stream", idx_clone.clone())
+                } else {
+                    ("text/plain", b"not found".to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("veora_comm_dl_{}", Uuid::new_v4()));
+        let outcome = download_community_rvc_model(
+            &CommunityDownloadRequest {
+                repo_id: "testowner/kokoro-rvc".to_string(),
+                character_name: "弦卷心".to_string(),
+                aliases: vec!["Kokoro".to_string()],
+                base_url: Some(format!("http://{addr}")),
+                max_file_size_mb: 16,
+                timeout_secs: 15,
+            },
+            &tmp,
+        )
+        .unwrap();
+
+        let _ = srv.join();
+        assert_eq!(outcome.model_bytes, pth_payload.len() as u64);
+        assert_eq!(outcome.model_sha256, expected_pth_sha);
+        assert!(outcome.model_path.ends_with("kokoro_v2.pth"), "must prefer inference .pth over G_1000.pth & skip ../evil.pth");
+        assert_eq!(outcome.index_sha256.as_deref(), Some(expected_idx_sha.as_str()));
+        assert_eq!(outcome.registered_asset.model_tier, ModelTier::StudioRvcV2);
+
+        // Verify immediate L1 Local Vault hit on subsequent hunt
+        let plan = hunt_voice_waterfall(
+            &VoiceHuntRequest {
+                prompt: "让Kokoro唱《Idol》".to_string(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                allow_online_lookup: false,
+            },
+            &tmp,
+        )
+        .unwrap();
+        assert_eq!(plan.selected_tier, HuntTier::L1LocalVaultHit);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_community_download_blocks_path_traversal_and_insecure_urls() {
+        let tmp = std::env::temp_dir().join(format!("veora_comm_rt_{}", Uuid::new_v4()));
+        assert!(validate_hf_repo_id("../etc/passwd").is_err());
+        assert!(validate_hf_repo_id("owner/repo/extra").is_err());
+        assert!(validate_hf_repo_id("owner/..").is_err());
+        assert!(validate_hf_repo_id("owner/repo;rm -rf /").is_err());
+        assert!(validate_hf_sibling_path("../../evil.pth").is_none());
+        assert!(validate_hf_sibling_path("/abs/evil.pth").is_none());
+        assert!(validate_hf_sibling_path("ok/model.pth").is_some());
+
+        let err = download_community_rvc_model(
+            &CommunityDownloadRequest {
+                repo_id: "valid/repo".to_string(),
+                character_name: "Test".to_string(),
+                aliases: vec![],
+                base_url: Some("http://evil.example.com".to_string()),
+                max_file_size_mb: 16,
+                timeout_secs: 10,
+            },
+            &tmp,
+        )
+        .expect_err("non-HTTPS non-loopback base_url must be rejected");
+        assert!(err.to_string().contains("insecure"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

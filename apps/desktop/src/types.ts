@@ -806,6 +806,18 @@ export interface AutonomousCoverRequest {
   run_post_qc: boolean;
 }
 
+export interface CommunityDownloadOutcome {
+  repo_id: string;
+  model_path: string;
+  model_sha256: string;
+  model_bytes: number;
+  index_path: string | null;
+  index_sha256: string | null;
+  index_bytes: number;
+  registered_asset: CharacterAssetCard;
+  warnings: string[];
+}
+
 export interface PublicSourcingOutcome {
   output_dir: string;
   ytdlp_binary: string;

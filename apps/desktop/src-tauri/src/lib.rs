@@ -112,6 +112,7 @@ pub fn run() {
             commands::curate_voice_dataset,
             commands::hunt_voice_for_prompt,
             commands::execute_autonomous_cover_cmd,
+            commands::download_community_model,
             commands::list_character_assets,
             commands::register_character_asset,
             commands::get_neural_bridge_status,

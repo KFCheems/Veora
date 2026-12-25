@@ -16,6 +16,7 @@ import {
 
 import type {
   CharacterAssetCard,
+  CommunityDownloadOutcome,
   CurationConfig,
   DatasetCurationOutcome,
   DefectKind,
@@ -150,6 +151,7 @@ export function ThreeModeStudioDrawer({
   const [allowPublicSourcing, setAllowPublicSourcing] = useState(false);
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
   const [autoOutcome, setAutoOutcome] = useState<AutonomousCoverOutcome | null>(null);
   const [vaultAssets, setVaultAssets] = useState<CharacterAssetCard[]>([]);
   const [regName, setRegName] = useState("");
@@ -704,6 +706,30 @@ export function ThreeModeStudioDrawer({
       onToast(`全自动翻唱失败: ${e}`, true);
     } finally {
       setAutoBusy(false);
+    }
+  };
+
+  const downloadCommunityCandidate = async (repoId: string) => {
+    const charName = huntPlan?.intent.character_query?.trim() || repoId.split("/")[1] || "CommunityVoice";
+    setDownloadingRepo(repoId);
+    try {
+      const out = await invoke<CommunityDownloadOutcome>("download_community_model", {
+        request: {
+          repo_id: repoId,
+          character_name: charName,
+          aliases: [],
+          max_file_size_mb: 256,
+          timeout_secs: 180,
+        },
+      });
+      refreshVault();
+      onToast(
+        `已下载并入库 L1：${out.registered_asset.character_name} (${(out.model_bytes / 1048576).toFixed(1)} MB · sha256:${out.model_sha256.slice(0, 10)})`
+      );
+    } catch (e) {
+      onToast(`社区音模下载失败: ${e}`, true);
+    } finally {
+      setDownloadingRepo(null);
     }
   };
 
@@ -1617,6 +1643,30 @@ export function ThreeModeStudioDrawer({
                           </div>
                         </div>
                         <span className="mono">{(c.match_score * 100).toFixed(0)}%</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {huntPlan.community_candidates.length > 0 && (
+                  <div className="tm-list">
+                    {huntPlan.community_candidates.map((c, idx) => (
+                      <div key={idx} className="tm-list-item">
+                        <div>
+                          <strong>{c.repo_id}</strong>{" "}
+                          <span className="tm-badge">{c.source}</span>
+                          <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                            ↓ {c.downloads} · ♥ {c.likes}
+                          </div>
+                        </div>
+                        <button
+                          className="cta-cyan"
+                          onClick={() => downloadCommunityCandidate(c.repo_id)}
+                          disabled={downloadingRepo !== null}
+                          style={{ fontSize: 10.5, padding: "3px 8px" }}
+                        >
+                          {downloadingRepo === c.repo_id ? "下载校验中..." : "下载并入库 L1"}
+                        </button>
                       </div>
                     ))}
                   </div>

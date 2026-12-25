@@ -4,13 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    curate_dataset_files, default_data_dir, execute_autonomous_cover, hunt_voice_waterfall,
+    curate_dataset_files, default_data_dir, download_community_rvc_model,
+    execute_autonomous_cover, hunt_voice_waterfall,
     native_simd_profile,
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
     batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
     BatchAutoPatchRequest, ExportRequest, FallbackPolicy, NeuralNodeConfig,
     NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
-    AutonomousCoverRequest, PublicSourcingConfig, TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
+    AutonomousCoverRequest, CommunityDownloadRequest, PublicSourcingConfig, TrainJobState,
+    VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -108,6 +110,7 @@ async fn main() {
         "forge" => run_forge(&args),
         "curate" => run_curate(&args),
         "hunt" => run_hunt(&args),
+        "download-model" => run_download_model(&args),
         "node" => run_node(&args),
         "train" => run_train(&args),
         "inspect" => run_inspect(&args),
@@ -1055,4 +1058,45 @@ fn run_train(args: &[String]) {
         "[Veora Train] Submitted job={} | Voice='{}' | State={:?} | Epochs={} | {}",
         status.job_id, status.voice_name, status.state, status.total_epochs, status.message
     );
+}
+
+fn run_download_model(args: &[String]) {
+    let repo_id = parse_arg(args, "--repo")
+        .or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned())
+        .unwrap_or_else(|| {
+            eprintln!("Missing --repo <owner/repo>");
+            std::process::exit(1);
+        });
+    let character_name = parse_arg(args, "--name")
+        .unwrap_or_else(|| repo_id.split('/').nth(1).unwrap_or("CommunityVoice").to_string());
+    let max_file_size_mb = parse_arg(args, "--max-mb")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(256);
+    let data_dir = default_data_dir();
+    let req = CommunityDownloadRequest {
+        repo_id,
+        character_name,
+        aliases: Vec::new(),
+        base_url: None,
+        max_file_size_mb,
+        timeout_secs: 180,
+    };
+    let out = download_community_rvc_model(&req, &data_dir).unwrap_or_else(|e| {
+        eprintln!("Community model download failed: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "[Veora L1 Community Download] {} -> {} ({} B, sha256:{})",
+        out.repo_id, out.model_path, out.model_bytes, out.model_sha256
+    );
+    if let Some(idx) = &out.index_path {
+        println!("  Index: {idx} ({} B)", out.index_bytes);
+    }
+    println!(
+        "  Promoted to L1 CharacterAssetVault as '{}' ({})",
+        out.registered_asset.character_name, out.registered_asset.asset_id
+    );
+    for w in &out.warnings {
+        println!("  [WARN] {w}");
+    }
 }

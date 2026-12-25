@@ -31,11 +31,13 @@ pub use db::StateDb;
 pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
 pub use hunter::{
-    download_public_sourcing_audio, execute_autonomous_cover, hunt_voice_waterfall,
-    parse_cover_intent, AutonomousCoverOutcome, AutonomousCoverRequest, AutonomousStageStatus,
-    AutonomousStepReport, CharacterAssetCard, CharacterAssetVault, CommunityModelCandidate,
-    CoverIntent, HuntTier, LocalModelCandidate, ModelTier, PublicSourcingConfig,
-    PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
+    download_community_rvc_model, download_public_sourcing_audio, execute_autonomous_cover,
+    hunt_voice_waterfall, parse_cover_intent, validate_hf_repo_id, AutonomousCoverOutcome,
+    AutonomousCoverRequest, AutonomousStageStatus, AutonomousStepReport, CharacterAssetCard,
+    CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
+    CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate, ModelTier,
+    PublicSourcingConfig, PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec,
+    VoiceHuntPlan, VoiceHuntRequest,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{
