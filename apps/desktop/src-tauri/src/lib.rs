@@ -110,6 +110,8 @@ pub fn run() {
             commands::hunt_voice_for_prompt,
             commands::list_character_assets,
             commands::register_character_asset,
+            commands::get_neural_bridge_status,
+            commands::configure_neural_bridge,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Veora Pure-Native");

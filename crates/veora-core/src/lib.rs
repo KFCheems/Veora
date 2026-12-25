@@ -14,6 +14,7 @@ pub mod director;
 pub mod fixtures;
 pub mod hunter;
 pub mod models;
+pub mod neural_bridge;
 pub mod patch;
 pub mod scene;
 pub mod types;
@@ -35,6 +36,12 @@ pub use hunter::{
     RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
 };
 pub use models::ModelManager;
+pub use neural_bridge::{
+    probe_neural_node, request_neural_convert, request_neural_separate, FallbackPolicy,
+    NeuralCapabilities, NeuralConvertRequest, NeuralConvertResponse, NeuralEngineKind,
+    NeuralNodeConfig, NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest,
+    NeuralSeparateResponse,
+};
 pub use patch::{surgical_patch_vocal_buffer, SurgicalPatchRequest, SurgicalPatchResult};
 pub use scene::*;
 pub use types::*;

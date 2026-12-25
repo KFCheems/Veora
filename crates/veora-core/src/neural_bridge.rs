@@ -1,0 +1,630 @@
+//! Pluggable Studio Neural Inference Node Bridge (`BS-RoFormer` + `RMVPE` + `RVC v2 48k` / `Seed-VC`).
+//!
+//! Keeps the Veora Rust desktop/CLI workstation ultra-lightweight (zero Python/PyTorch bundled)
+//! while providing a real, cross-platform HTTP/1.1 JSON protocol to dispatch studio-grade neural
+//! stem separation and vocal conversion to any local or LAN GPU inference node.
+//!
+//! Never degrades silently:
+//! - `FallbackPolicy::StrictStudio` fails closed if the GPU node is unreachable or lacks the
+//!   requested studio engine (`BS-RoFormer`, `RVC v2`, `Seed-VC`).
+//! - `FallbackPolicy::AllowPreviewWithWarning` surfaces explicit degradation warnings whenever
+//!   the workstation falls back to the local pure-Rust DSP/HNM preview engine.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+
+const CONFIG_FILENAME: &str = "neural_bridge.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackPolicy {
+    /// Refuse to silently degrade to local DSP/HNM preview if the studio neural node is offline.
+    StrictStudio,
+    /// Allow local pure-Rust DSP/HNM preview fallback while always emitting explicit warnings.
+    #[default]
+    AllowPreviewWithWarning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuralEngineKind {
+    RvcV2,
+    SeedVc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralNodeConfig {
+    /// Base HTTP URL of the studio neural node (e.g. `http://127.0.0.1:18480`).
+    pub endpoint_url: String,
+    /// Optional Bearer token for LAN / Tailscale GPU nodes.
+    pub api_token: Option<String>,
+    /// Read/write timeout in seconds for inference requests (default: 300 s).
+    pub timeout_secs: u64,
+    pub fallback_policy: FallbackPolicy,
+}
+
+impl Default for NeuralNodeConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: "http://127.0.0.1:18480".to_string(),
+            api_token: None,
+            timeout_secs: 300,
+            fallback_policy: FallbackPolicy::AllowPreviewWithWarning,
+        }
+    }
+}
+
+impl NeuralNodeConfig {
+    pub fn config_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(CONFIG_FILENAME)
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Self, CoreError> {
+        let path = Self::config_path(data_dir);
+        let mut cfg = if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            serde_json::from_str(&raw)?
+        } else {
+            Self::default()
+        };
+        if let Ok(env_url) = std::env::var("VEORA_NEURAL_NODE_URL") {
+            if !env_url.trim().is_empty() {
+                cfg.endpoint_url = env_url.trim().to_string();
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), CoreError> {
+        fs::create_dir_all(data_dir)?;
+        let path = Self::config_path(data_dir);
+        fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NeuralCapabilities {
+    pub bs_roformer: bool,
+    pub rmvpe: bool,
+    pub rvc_v2_48k: bool,
+    pub seed_vc: bool,
+    pub uvr_dereverb: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralNodeHealth {
+    pub status: String,
+    pub device: String,
+    pub vram_gb: f32,
+    pub version: String,
+    pub capabilities: NeuralCapabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralNodeStatus {
+    pub configured_url: String,
+    pub fallback_policy: FallbackPolicy,
+    pub reachable: bool,
+    pub health: Option<NeuralNodeHealth>,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralSeparateRequest {
+    pub input_wav_path: String,
+    pub output_dir: String,
+    /// Studio separation checkpoint identifier (default: `"bs-roformer"`).
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralSeparateResponse {
+    pub vocal_path: String,
+    pub backing_path: String,
+    pub model_used: String,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralConvertRequest {
+    pub vocal_wav_path: String,
+    pub output_wav_path: String,
+    pub engine: NeuralEngineKind,
+    /// Studio `.pth` model path (for `RvcV2`).
+    pub model_path: Option<String>,
+    /// Optional `.index` FAISS retrieval file (for `RvcV2`).
+    pub index_path: Option<String>,
+    /// Clean 15–30 s reference vocal clip (for `SeedVc` zero-shot).
+    pub reference_clip_path: Option<String>,
+    /// Pitch tracker method (default: `"rmvpe"`).
+    pub f0_method: String,
+    pub transpose: i32,
+    pub index_rate: f32,
+    pub protect: f32,
+    pub formant_shift: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralConvertResponse {
+    pub output_wav_path: String,
+    pub engine_used: String,
+    pub f0_method_used: String,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+struct ParsedHttpUrl {
+    host: String,
+    port: u16,
+    base_path: String,
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, CoreError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| CoreError::Other(format!("neural bridge expects http:// URL, got '{raw}'")))?;
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(CoreError::Other(format!("missing host in neural node URL '{raw}'")));
+    }
+
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| CoreError::Other(format!("invalid IPv6 host in URL '{raw}'")))?;
+        let h = &authority[1..close];
+        let after = &authority[close + 1..];
+        let p = if let Some(port_s) = after.strip_prefix(':') {
+            port_s
+                .parse::<u16>()
+                .map_err(|_| CoreError::Other(format!("invalid port in URL '{raw}'")))?
+        } else {
+            80
+        };
+        (h.to_string(), p)
+    } else if let Some((h, port_s)) = authority.rsplit_once(':') {
+        let p = port_s
+            .parse::<u16>()
+            .map_err(|_| CoreError::Other(format!("invalid port in URL '{raw}'")))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        base_path,
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .map_err(|e| CoreError::Other(format!("invalid chunk header: {e}")))?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16)
+            .map_err(|e| CoreError::Other(format!("invalid chunk size '{hex}': {e}")))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            return Err(CoreError::Other("truncated chunked HTTP response".to_string()));
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    Ok(out)
+}
+
+fn http_json_request(
+    cfg: &NeuralNodeConfig,
+    method: &str,
+    path: &str,
+    body_json: Option<&str>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<(u16, String), CoreError> {
+    let parsed = parse_http_url(&cfg.endpoint_url)?;
+    let addr = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| {
+            CoreError::Other(format!(
+                "could not resolve neural node host '{}:{}'",
+                parsed.host, parsed.port
+            ))
+        })?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
+    stream.set_read_timeout(Some(io_timeout))?;
+    stream.set_write_timeout(Some(io_timeout))?;
+
+    let full_path = format!("{}{}", parsed.base_path, path);
+    let body_bytes = body_json.unwrap_or("").as_bytes();
+    let host_header = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+
+    let mut req = format!(
+        "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if let Some(ref tok) = cfg.api_token {
+        if !tok.trim().is_empty() {
+            req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
+        }
+    }
+    if body_json.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("\r\n");
+
+    let mut wire = Vec::with_capacity(req.len() + body_bytes.len());
+    wire.extend_from_slice(req.as_bytes());
+    wire.extend_from_slice(body_bytes);
+    stream.write_all(&wire)?;
+    stream.flush()?;
+
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp)?;
+
+    let header_end = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| CoreError::Other("malformed HTTP response from neural node".to_string()))?;
+    let header_text = std::str::from_utf8(&raw_resp[..header_end])
+        .map_err(|e| CoreError::Other(format!("non-UTF8 HTTP headers: {e}")))?;
+    let status_line = header_text.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| CoreError::Other(format!("invalid HTTP status line: '{status_line}'")))?;
+
+    let is_chunked = header_text
+        .lines()
+        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let body_raw = &raw_resp[header_end + 4..];
+    let decoded = if is_chunked {
+        decode_chunked_body(body_raw)?
+    } else {
+        body_raw.to_vec()
+    };
+    let body_str = String::from_utf8(decoded)
+        .map_err(|e| CoreError::Other(format!("non-UTF8 JSON body from neural node: {e}")))?;
+    Ok((status_code, body_str))
+}
+
+/// Probe a configured studio neural inference node (`GET /health`) and return explicit capability
+/// and fallback-transparency status.
+pub fn probe_neural_node(cfg: &NeuralNodeConfig) -> NeuralNodeStatus {
+    let connect_t = Duration::from_secs(2);
+    let io_t = Duration::from_secs(3);
+    match http_json_request(cfg, "GET", "/health", None, connect_t, io_t) {
+        Ok((200..=299, body)) => match serde_json::from_str::<NeuralNodeHealth>(&body) {
+            Ok(health) => {
+                let mut warnings = Vec::new();
+                if !health.capabilities.bs_roformer {
+                    warnings.push(
+                        "Connected neural node lacks BS-RoFormer; stem separation will not reach studio grade."
+                            .to_string(),
+                    );
+                }
+                if !health.capabilities.rvc_v2_48k && !health.capabilities.seed_vc {
+                    warnings.push(
+                        "Connected neural node reports neither RVC v2 48k nor Seed-VC vocal engines."
+                            .to_string(),
+                    );
+                }
+                NeuralNodeStatus {
+                    configured_url: cfg.endpoint_url.clone(),
+                    fallback_policy: cfg.fallback_policy,
+                    reachable: true,
+                    health: Some(health),
+                    error: None,
+                    warnings,
+                }
+            }
+            Err(e) => NeuralNodeStatus {
+                configured_url: cfg.endpoint_url.clone(),
+                fallback_policy: cfg.fallback_policy,
+                reachable: false,
+                health: None,
+                error: Some(format!("invalid /health payload: {e}")),
+                warnings: offline_warnings(cfg),
+            },
+        },
+        Ok((code, body)) => NeuralNodeStatus {
+            configured_url: cfg.endpoint_url.clone(),
+            fallback_policy: cfg.fallback_policy,
+            reachable: false,
+            health: None,
+            error: Some(format!("HTTP {code}: {}", body.trim())),
+            warnings: offline_warnings(cfg),
+        },
+        Err(e) => NeuralNodeStatus {
+            configured_url: cfg.endpoint_url.clone(),
+            fallback_policy: cfg.fallback_policy,
+            reachable: false,
+            health: None,
+            error: Some(e.to_string()),
+            warnings: offline_warnings(cfg),
+        },
+    }
+}
+
+fn offline_warnings(cfg: &NeuralNodeConfig) -> Vec<String> {
+    match cfg.fallback_policy {
+        FallbackPolicy::StrictStudio => vec![format!(
+            "Studio neural node at {} is unreachable and FallbackPolicy is StrictStudio; preview DSP/HNM fallback is blocked.",
+            cfg.endpoint_url
+        )],
+        FallbackPolicy::AllowPreviewWithWarning => vec![format!(
+            "Studio neural node at {} is unreachable; local runs will fall back to pure-Rust DSP/HNM preview engine (not BS-RoFormer + RMVPE + RVC v2 48k).",
+            cfg.endpoint_url
+        )],
+    }
+}
+
+/// Dispatch studio-grade vocal/accompaniment separation (`BS-RoFormer`) to the neural node.
+pub fn request_neural_separate(
+    cfg: &NeuralNodeConfig,
+    req: &NeuralSeparateRequest,
+) -> Result<NeuralSeparateResponse, CoreError> {
+    let payload = serde_json::to_string(req)?;
+    let (status, body) = http_json_request(
+        cfg,
+        "POST",
+        "/v1/separate",
+        Some(&payload),
+        Duration::from_secs(3),
+        Duration::from_secs(cfg.timeout_secs.max(10)),
+    )?;
+    if !(200..=299).contains(&status) {
+        return Err(CoreError::Other(format!(
+            "neural separate failed (HTTP {status}): {}",
+            body.trim()
+        )));
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// Dispatch studio-grade neural vocal conversion (`RMVPE` + `RVC v2 48k` or `Seed-VC`) to the node.
+pub fn request_neural_convert(
+    cfg: &NeuralNodeConfig,
+    req: &NeuralConvertRequest,
+) -> Result<NeuralConvertResponse, CoreError> {
+    let payload = serde_json::to_string(req)?;
+    let (status, body) = http_json_request(
+        cfg,
+        "POST",
+        "/v1/convert",
+        Some(&payload),
+        Duration::from_secs(3),
+        Duration::from_secs(cfg.timeout_secs.max(10)),
+    )?;
+    if !(200..=299).contains(&status) {
+        return Err(CoreError::Other(format!(
+            "neural convert failed (HTTP {status}): {}",
+            body.trim()
+        )));
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_loopback_studio_node() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let lower = l.to_ascii_lowercase();
+                                    lower
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if raw.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&raw);
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                let resp_json = if first_line.starts_with("GET /health ") {
+                    serde_json::to_string(&NeuralNodeHealth {
+                        status: "ok".into(),
+                        device: "NVIDIA GeForce RTX 4090".into(),
+                        vram_gb: 24.0,
+                        version: "studio-node-0.2".into(),
+                        capabilities: NeuralCapabilities {
+                            bs_roformer: true,
+                            rmvpe: true,
+                            rvc_v2_48k: true,
+                            seed_vc: true,
+                            uvr_dereverb: true,
+                        },
+                    })
+                    .unwrap()
+                } else if first_line.starts_with("POST /v1/separate ") {
+                    serde_json::to_string(&NeuralSeparateResponse {
+                        vocal_path: "/tmp/vocal_bsroformer.wav".into(),
+                        backing_path: "/tmp/backing_bsroformer.wav".into(),
+                        model_used: "bs-roformer-viperx-1297".into(),
+                        elapsed_ms: 1420,
+                        warnings: vec![],
+                    })
+                    .unwrap()
+                } else {
+                    serde_json::to_string(&NeuralConvertResponse {
+                        output_wav_path: "/tmp/converted_rvc48k.wav".into(),
+                        engine_used: "rvc-v2-titan-48k".into(),
+                        f0_method_used: "rmvpe".into(),
+                        elapsed_ms: 980,
+                        warnings: vec![],
+                    })
+                    .unwrap()
+                };
+
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn neural_bridge_roundtrips_health_separate_and_convert_over_http() {
+        let (url, handle) = spawn_loopback_studio_node();
+        let cfg = NeuralNodeConfig {
+            endpoint_url: url,
+            api_token: Some("secret-token".into()),
+            timeout_secs: 15,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+
+        let status = probe_neural_node(&cfg);
+        assert!(status.reachable);
+        assert!(status.warnings.is_empty());
+        let health = status.health.unwrap();
+        assert!(health.capabilities.bs_roformer);
+        assert!(health.capabilities.rmvpe);
+        assert!(health.capabilities.rvc_v2_48k);
+        assert!(health.capabilities.seed_vc);
+
+        let sep = request_neural_separate(
+            &cfg,
+            &NeuralSeparateRequest {
+                input_wav_path: "/tmp/song.wav".into(),
+                output_dir: "/tmp/stems".into(),
+                model: "bs-roformer".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sep.model_used, "bs-roformer-viperx-1297");
+
+        let conv = request_neural_convert(
+            &cfg,
+            &NeuralConvertRequest {
+                vocal_wav_path: sep.vocal_path,
+                output_wav_path: "/tmp/converted_rvc48k.wav".into(),
+                engine: NeuralEngineKind::RvcV2,
+                model_path: Some("/models/kokoro.pth".into()),
+                index_path: Some("/models/kokoro.index".into()),
+                reference_clip_path: None,
+                f0_method: "rmvpe".into(),
+                transpose: 2,
+                index_rate: 0.75,
+                protect: 0.35,
+                formant_shift: 1.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(conv.engine_used, "rvc-v2-titan-48k");
+        assert_eq!(conv.f0_method_used, "rmvpe");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn offline_neural_node_emits_explicit_policy_warnings_and_never_silent() {
+        let strict_cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".into(),
+            fallback_policy: FallbackPolicy::StrictStudio,
+            ..Default::default()
+        };
+        let strict_status = probe_neural_node(&strict_cfg);
+        assert!(!strict_status.reachable);
+        assert!(strict_status.error.is_some());
+        assert!(strict_status
+            .warnings
+            .iter()
+            .any(|w| w.contains("StrictStudio")));
+
+        let preview_cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".into(),
+            fallback_policy: FallbackPolicy::AllowPreviewWithWarning,
+            ..Default::default()
+        };
+        let preview_status = probe_neural_node(&preview_cfg);
+        assert!(!preview_status.reachable);
+        assert!(preview_status
+            .warnings
+            .iter()
+            .any(|w| w.contains("BS-RoFormer")));
+    }
+
+    #[test]
+    fn neural_node_config_persists_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("veora_nb_cfg_{}", uuid::Uuid::new_v4()));
+        let cfg = NeuralNodeConfig {
+            endpoint_url: "http://100.64.0.12:18480".into(),
+            api_token: Some("lan-key".into()),
+            timeout_secs: 180,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&tmp).unwrap();
+        let loaded = NeuralNodeConfig::load(&tmp).unwrap();
+        assert_eq!(loaded.endpoint_url, "http://100.64.0.12:18480");
+        assert_eq!(loaded.fallback_policy, FallbackPolicy::StrictStudio);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

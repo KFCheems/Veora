@@ -8,9 +8,10 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    curate_dataset_files, hunt_voice_waterfall, render_music_video, surgical_patch_vocal_buffer,
-    CacheStats, CharacterAssetCard, CharacterAssetVault, DatasetCurationOutcome, DirectionOutcome,
-    ExportRequest, ExportResult, GestureKeyframe, HardwareStatus, LivingScene, ModelRecord,
+    curate_dataset_files, hunt_voice_waterfall, probe_neural_node, render_music_video,
+    surgical_patch_vocal_buffer, CacheStats, CharacterAssetCard, CharacterAssetVault,
+    DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
+    HardwareStatus, LivingScene, ModelRecord, NeuralNodeConfig, NeuralNodeStatus,
     PipelineOrchestrator, RegisterAssetInput, SceneDirector, SurgicalPatchRequest,
     SurgicalPatchResult, VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
 };
@@ -820,6 +821,39 @@ pub fn register_character_asset(
     Ok(card)
 }
 
+#[tauri::command]
+pub async fn get_neural_bridge_status(
+    state: State<'_, AppState>,
+    url_override: Option<String>,
+) -> Result<NeuralNodeStatus, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = NeuralNodeConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        if let Some(url) = url_override {
+            if !url.trim().is_empty() {
+                cfg.endpoint_url = url.trim().to_string();
+            }
+        }
+        Ok(probe_neural_node(&cfg))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn configure_neural_bridge(
+    state: State<'_, AppState>,
+    config: NeuralNodeConfig,
+) -> Result<NeuralNodeStatus, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        config.save(&data_dir).map_err(|e| e.to_string())?;
+        Ok(probe_neural_node(&config))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,5 +916,19 @@ mod tests {
         let reg: RegisterAssetInput = serde_json::from_str(reg_json).unwrap();
         assert_eq!(reg.character_name, "弦卷心");
         assert_eq!(reg.aliases.len(), 2);
+    }
+
+    #[test]
+    fn neural_bridge_ipc_payloads_match_ui_schema() {
+        let cfg_json = r#"{
+            "endpoint_url": "http://127.0.0.1:18480",
+            "api_token": "lan-secret",
+            "timeout_secs": 180,
+            "fallback_policy": "strict_studio"
+        }"#;
+        let cfg: NeuralNodeConfig = serde_json::from_str(cfg_json).unwrap();
+        assert_eq!(cfg.endpoint_url, "http://127.0.0.1:18480");
+        assert_eq!(cfg.timeout_secs, 180);
+        assert_eq!(cfg.fallback_policy, veora_core::FallbackPolicy::StrictStudio);
     }
 }

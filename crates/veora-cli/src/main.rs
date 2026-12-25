@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use veora_core::{
     curate_dataset_files, default_data_dir, hunt_voice_waterfall, native_simd_profile,
-    surgical_patch_vocal_buffer, ExportRequest, PipelineConfig, PipelineOrchestrator,
-    SceneDirector, SurgicalPatchRequest, VoiceHuntRequest, VoiceTargetConfig,
+    probe_neural_node, surgical_patch_vocal_buffer, ExportRequest, FallbackPolicy,
+    NeuralNodeConfig, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
+    VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -45,6 +46,7 @@ USAGE:
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
   veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [OPTIONS]
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
+  veora node (status [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
@@ -102,6 +104,7 @@ async fn main() {
         "forge" => run_forge(&args),
         "curate" => run_curate(&args),
         "hunt" => run_hunt(&args),
+        "node" => run_node(&args),
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
         "patch" => run_patch(&args),
@@ -692,5 +695,88 @@ fn run_hunt(args: &[String]) {
     }
     for w in &plan.warnings {
         println!("  [WARN] {w}");
+    }
+}
+
+fn run_node(args: &[String]) {
+    let sub = args.get(1).map(String::as_str).unwrap_or("status");
+    let data_dir = default_data_dir();
+    let as_json = args.iter().any(|a| a == "--json");
+
+    match sub {
+        "configure" => {
+            let mut cfg = NeuralNodeConfig::load(&data_dir).unwrap_or_default();
+            if let Some(url) = parse_arg(args, "--url") {
+                cfg.endpoint_url = url;
+            }
+            if let Some(tok) = parse_arg(args, "--token") {
+                cfg.api_token = if tok.is_empty() { None } else { Some(tok) };
+            }
+            if let Some(policy) = parse_arg(args, "--policy") {
+                cfg.fallback_policy = match policy.to_ascii_lowercase().as_str() {
+                    "strict" | "strict_studio" => FallbackPolicy::StrictStudio,
+                    _ => FallbackPolicy::AllowPreviewWithWarning,
+                };
+            }
+            if let Some(timeout) = parse_arg(args, "--timeout").and_then(|s| s.parse::<u64>().ok())
+            {
+                cfg.timeout_secs = timeout.max(5);
+            }
+            if let Err(e) = cfg.save(&data_dir) {
+                eprintln!("Failed to save neural bridge config: {e}");
+                std::process::exit(1);
+            }
+            let status = probe_neural_node(&cfg);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).expect("serialize neural node status")
+                );
+                return;
+            }
+            println!(
+                "[Veora Node] Saved config -> {} (policy={:?}, reachable={})",
+                status.configured_url, status.fallback_policy, status.reachable
+            );
+            for w in &status.warnings {
+                println!("  [WARN] {w}");
+            }
+        }
+        _ => {
+            let mut cfg = NeuralNodeConfig::load(&data_dir).unwrap_or_default();
+            if let Some(url) = parse_arg(args, "--url") {
+                cfg.endpoint_url = url;
+            }
+            let status = probe_neural_node(&cfg);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).expect("serialize neural node status")
+                );
+                return;
+            }
+            println!(
+                "[Veora Node] URL={} | Reachable={} | Policy={:?}",
+                status.configured_url, status.reachable, status.fallback_policy
+            );
+            if let Some(ref h) = status.health {
+                println!(
+                    "  Device={} ({:.1} GB VRAM) | Version={} | BS-RoFormer={} | RMVPE={} | RVCv2-48k={} | Seed-VC={}",
+                    h.device,
+                    h.vram_gb,
+                    h.version,
+                    h.capabilities.bs_roformer,
+                    h.capabilities.rmvpe,
+                    h.capabilities.rvc_v2_48k,
+                    h.capabilities.seed_vc
+                );
+            }
+            if let Some(ref err) = status.error {
+                println!("  Error: {err}");
+            }
+            for w in &status.warnings {
+                println!("  [WARN] {w}");
+            }
+        }
     }
 }
