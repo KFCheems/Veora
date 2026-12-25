@@ -8,7 +8,8 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    build_waveform_peaks, curate_dataset_files, diagnose_neural_node, encode_wav_window_pcm16_b64,
+    build_stem_audition_window, build_waveform_peaks, curate_dataset_files, diagnose_neural_node,
+    encode_wav_window_pcm16_b64, StemAuditionWindow,
     download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, CommunityDownloadOutcome,
     CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
@@ -769,6 +770,42 @@ pub async fn read_audio_window_wav_b64(
             start_sec,
             end_sec,
             pad_sec.unwrap_or(1.0),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_multi_stem_audition_window(
+    master_path: Option<String>,
+    vocal_path: Option<String>,
+    backing_path: Option<String>,
+    start_sec: f32,
+    window_sec: Option<f32>,
+    num_bins: Option<usize>,
+) -> Result<StemAuditionWindow, String> {
+    tokio::task::spawn_blocking(move || {
+        let decode_opt = |p: Option<String>| -> Result<Option<veora_dsp::AudioBuffer>, String> {
+            match p.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(path_str) if std::path::Path::new(path_str).is_file() => {
+                    decode_audio_file(std::path::Path::new(path_str))
+                        .map(Some)
+                        .map_err(|e| e.to_string())
+                }
+                _ => Ok(None),
+            }
+        };
+        let master = decode_opt(master_path)?;
+        let vocal = decode_opt(vocal_path)?;
+        let backing = decode_opt(backing_path)?;
+        Ok(build_stem_audition_window(
+            master.as_ref(),
+            vocal.as_ref(),
+            backing.as_ref(),
+            start_sec,
+            window_sec.unwrap_or(15.0),
+            num_bins.unwrap_or(240),
         ))
     })
     .await

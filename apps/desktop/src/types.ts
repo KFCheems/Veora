@@ -807,6 +807,16 @@ export interface AutonomousProgressEvent {
   elapsed_ms: number;
 }
 
+export interface StemAuditionWindow {
+  start_sec: number;
+  end_sec: number;
+  total_duration_sec: number;
+  master_wav_b64: string | null;
+  vocal_wav_b64: string | null;
+  backing_wav_b64: string | null;
+  master_peaks: WaveformPeaks | null;
+}
+
 export type AutonomousStageStatus =
   | "completed"
   | "skipped"

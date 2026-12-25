@@ -30,6 +30,7 @@ import type {
   NeuralNodeConfig,
   NeuralNodeStatus,
   NeuralTrainJobStatus,
+  StemAuditionWindow,
   SurgicalPatchRequest,
   BatchAutoPatchResult,
   SurgicalPatchResult,
@@ -157,6 +158,21 @@ export function ThreeModeStudioDrawer({
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
   const [autoOutcome, setAutoOutcome] = useState<AutonomousCoverOutcome | null>(null);
+  const [stemWin, setStemWin] = useState<StemAuditionWindow | null>(null);
+  const [stemLoading, setStemLoading] = useState(false);
+  const [stemPlaying, setStemPlaying] = useState(false);
+  const [activeStem, setActiveStem] = useState<"master" | "vocal" | "backing">("master");
+  const stemCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stemNodesRef = useRef<{
+    master?: { src: AudioBufferSourceNode; gain: GainNode };
+    vocal?: { src: AudioBufferSourceNode; gain: GainNode };
+    backing?: { src: AudioBufferSourceNode; gain: GainNode };
+  }>({});
+  const stemBuffersRef = useRef<{
+    master: AudioBuffer | null;
+    vocal: AudioBuffer | null;
+    backing: AudioBuffer | null;
+  }>({ master: null, vocal: null, backing: null });
   const [vaultAssets, setVaultAssets] = useState<CharacterAssetCard[]>([]);
   const [regName, setRegName] = useState("");
   const [regAliases, setRegAliases] = useState("");
@@ -280,12 +296,158 @@ export function ThreeModeStudioDrawer({
     setAbPlaying(null);
   }, []);
 
+  const stopStemPlayback = useCallback(() => {
+    for (const k of ["master", "vocal", "backing"] as const) {
+      try {
+        stemNodesRef.current[k]?.src.stop();
+      } catch {
+        // already stopped
+      }
+    }
+    stemNodesRef.current = {};
+    setStemPlaying(false);
+  }, []);
+
   useEffect(() => {
     return () => {
       stopAbPlayback();
+      stopStemPlayback();
       audioCtxRef.current?.close().catch(() => undefined);
     };
-  }, [stopAbPlayback]);
+  }, [stopAbPlayback, stopStemPlayback]);
+
+  // Mini waveform seek canvas for Mode 3 synchronized multi-stem audition player
+  useEffect(() => {
+    const canvas = stemCanvasRef.current;
+    const peaks = stemWin?.master_peaks;
+    if (!canvas || !peaks || peaks.num_bins === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(220, canvas.clientWidth || 380);
+    const cssH = 44;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.fillStyle = "rgba(8, 13, 18, 0.85)";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const bins = peaks.num_bins;
+    const barW = Math.max(1, cssW / bins);
+    ctx.fillStyle = "rgba(125, 255, 176, 0.55)";
+    for (let b = 0; b < bins; b++) {
+      const mn = peaks.min_max[b * 2] ?? 0;
+      const mx = peaks.min_max[b * 2 + 1] ?? 0;
+      const x = (b / bins) * cssW;
+      const yTop = (1 - mx) * (cssH * 0.42) + cssH * 0.08;
+      const yBot = (1 - mn) * (cssH * 0.42) + cssH * 0.08;
+      ctx.fillRect(x, yTop, barW, Math.max(1, yBot - yTop));
+    }
+
+    const total = Math.max(0.01, stemWin.total_duration_sec);
+    const wx0 = (stemWin.start_sec / total) * cssW;
+    const wx1 = (stemWin.end_sec / total) * cssW;
+    ctx.fillStyle = "rgba(34, 211, 238, 0.16)";
+    ctx.fillRect(wx0, 0, Math.max(2, wx1 - wx0), cssH);
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 1.25;
+    ctx.strokeRect(wx0 + 0.5, 0.5, Math.max(2, wx1 - wx0) - 1, cssH - 1);
+  }, [stemWin]);
+
+  const applyStemSoloGain = useCallback((stem: "master" | "vocal" | "backing") => {
+    setActiveStem(stem);
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    for (const k of ["master", "vocal", "backing"] as const) {
+      const node = stemNodesRef.current[k];
+      if (node) {
+        node.gain.gain.setTargetAtTime(k === stem ? 1.0 : 0.0, now, 0.01);
+      }
+    }
+  }, []);
+
+  const loadAndPlayStemsAt = async (
+    startSec: number,
+    autoPlay = true,
+    overrideOutcome?: AutonomousCoverOutcome
+  ) => {
+    const target = overrideOutcome ?? autoOutcome;
+    if (!target) return;
+    if (!target.master_mix_path && !target.converted_vocal_path && !target.backing_stem_path) {
+      return;
+    }
+    stopStemPlayback();
+    setStemLoading(true);
+    try {
+      const win = await invoke<StemAuditionWindow>("read_multi_stem_audition_window", {
+        masterPath: target.master_mix_path,
+        vocalPath: target.converted_vocal_path,
+        backingPath: target.backing_stem_path,
+        startSec,
+        windowSec: 15.0,
+        numBins: 240,
+      });
+      setStemWin(win);
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContext();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+      const [mBuf, vBuf, bBuf] = await Promise.all([
+        win.master_wav_b64 ? decodeB64Wav(ctx, win.master_wav_b64) : Promise.resolve(null),
+        win.vocal_wav_b64 ? decodeB64Wav(ctx, win.vocal_wav_b64) : Promise.resolve(null),
+        win.backing_wav_b64 ? decodeB64Wav(ctx, win.backing_wav_b64) : Promise.resolve(null),
+      ]);
+      stemBuffersRef.current = { master: mBuf, vocal: vBuf, backing: bBuf };
+
+      const initialStem: "master" | "vocal" | "backing" =
+        (activeStem === "master" && mBuf) || (activeStem === "vocal" && vBuf) || (activeStem === "backing" && bBuf)
+          ? activeStem
+          : mBuf
+          ? "master"
+          : vBuf
+          ? "vocal"
+          : "backing";
+      setActiveStem(initialStem);
+
+      if (autoPlay) {
+        const startAt = ctx.currentTime + 0.02;
+        const nodes: typeof stemNodesRef.current = {};
+        let primarySrc: AudioBufferSourceNode | null = null;
+        for (const k of ["master", "vocal", "backing"] as const) {
+          const buf = stemBuffersRef.current[k];
+          if (!buf) continue;
+          const src = ctx.createBufferSource();
+          const gain = ctx.createGain();
+          src.buffer = buf;
+          gain.gain.setValueAtTime(k === initialStem ? 1.0 : 0.0, startAt);
+          src.connect(gain);
+          gain.connect(ctx.destination);
+          src.start(startAt);
+          nodes[k] = { src, gain };
+          if (!primarySrc) primarySrc = src;
+        }
+        if (primarySrc) {
+          primarySrc.onended = () => {
+            setStemPlaying(false);
+            stemNodesRef.current = {};
+          };
+          stemNodesRef.current = nodes;
+          setStemPlaying(true);
+        }
+      }
+    } catch (e) {
+      onToast(`加载多轨试听片段失败: ${e}`, true);
+    } finally {
+      setStemLoading(false);
+    }
+  };
 
   // High-DPI Interactive Defect Waveform Canvas renderer
   useEffect(() => {
@@ -733,6 +895,8 @@ export function ThreeModeStudioDrawer({
     }
     setAutoBusy(true);
     setMode3Events([]);
+    stopStemPlayback();
+    setStemWin(null);
     try {
       const outcome = await invoke<AutonomousCoverOutcome>("execute_autonomous_cover_cmd", {
         request: {
@@ -1785,6 +1949,81 @@ export function ThreeModeStudioDrawer({
                     成品母带: {autoOutcome.master_mix_path}
                   </div>
                 )}
+                {(autoOutcome.master_mix_path ||
+                  autoOutcome.converted_vocal_path ||
+                  autoOutcome.backing_stem_path) && (
+                  <div
+                    style={{
+                      border: "1px solid var(--border-subtle)",
+                      borderRadius: 6,
+                      padding: "6px 8px",
+                      background: "rgba(8, 13, 18, 0.45)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
+                      <strong>多轨同步试听器（同钟锁相无缝切换）</strong>
+                      <span className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+                        {stemWin
+                          ? `${fmtSec(stemWin.start_sec)} – ${fmtSec(stemWin.end_sec)} / ${fmtSec(stemWin.total_duration_sec)}`
+                          : "点击播放加载 15s 窗口"}
+                      </span>
+                    </div>
+                    {stemWin?.master_peaks && (
+                      <canvas
+                        ref={stemCanvasRef}
+                        style={{ width: "100%", height: 44, borderRadius: 4, cursor: "pointer" }}
+                        title="点击波形任意位置跳转试听 15s 多轨窗口"
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                          loadAndPlayStemsAt(frac * stemWin.total_duration_sec, true);
+                        }}
+                      />
+                    )}
+                    <div className="tm-row" style={{ fontSize: 10.5 }}>
+                      <button
+                        className="cta-cyan"
+                        disabled={stemLoading}
+                        onClick={() => {
+                          if (stemPlaying) {
+                            stopStemPlayback();
+                          } else {
+                            loadAndPlayStemsAt(stemWin?.start_sec ?? 0, true);
+                          }
+                        }}
+                      >
+                        {stemLoading ? "解码中..." : stemPlaying ? "停止试听" : "播放多轨"}
+                      </button>
+                      {autoOutcome.master_mix_path && (
+                        <button
+                          className={activeStem === "master" ? "cta-amber" : ""}
+                          onClick={() => applyStemSoloGain("master")}
+                        >
+                          母带 Master
+                        </button>
+                      )}
+                      {autoOutcome.converted_vocal_path && (
+                        <button
+                          className={activeStem === "vocal" ? "cta-amber" : ""}
+                          onClick={() => applyStemSoloGain("vocal")}
+                        >
+                          翻唱干声 Vocal
+                        </button>
+                      )}
+                      {autoOutcome.backing_stem_path && (
+                        <button
+                          className={activeStem === "backing" ? "cta-amber" : ""}
+                          onClick={() => applyStemSoloGain("backing")}
+                        >
+                          原曲伴奏 Backing
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {autoOutcome.qc_report && (
                   <div className="tm-row" style={{ fontSize: 11, justifyContent: "space-between" }}>
                     <span>
@@ -1793,8 +2032,18 @@ export function ThreeModeStudioDrawer({
                     {autoOutcome.converted_vocal_path && (
                       <button
                         onClick={() => {
-                          setVocalPath(autoOutcome.converted_vocal_path ?? "");
+                          stopStemPlayback();
+                          const vp = autoOutcome.converted_vocal_path ?? "";
+                          setVocalPath(vp);
                           setQcReport(autoOutcome.qc_report);
+                          if (vp) {
+                            invoke<WaveformPeaks>("get_audio_waveform_peaks", {
+                              audioPath: vp,
+                              numBins: 480,
+                            })
+                              .then(setVocalPeaks)
+                              .catch(() => undefined);
+                          }
                           setTab("qc_patch");
                         }}
                       >

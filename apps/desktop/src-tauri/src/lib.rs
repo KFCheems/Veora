@@ -107,6 +107,7 @@ pub fn run() {
             commands::inspect_vocal_qc,
             commands::get_audio_waveform_peaks,
             commands::read_audio_window_wav_b64,
+            commands::read_multi_stem_audition_window,
             commands::patch_vocal_window,
             commands::batch_auto_patch_vocal,
             commands::curate_voice_dataset,

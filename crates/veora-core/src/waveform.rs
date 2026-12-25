@@ -1,6 +1,20 @@
+use serde::{Deserialize, Serialize};
 use veora_dsp::AudioBuffer;
 
 use crate::types::WaveformPeaks;
+
+/// Synchronized multi-stem audition bundle (Master / Converted Vocal / Backing) for zero-drift
+/// Web Audio API instant solo switching in Mode 3 and Mode 1 handoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StemAuditionWindow {
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub total_duration_sec: f32,
+    pub master_wav_b64: Option<String>,
+    pub vocal_wav_b64: Option<String>,
+    pub backing_wav_b64: Option<String>,
+    pub master_peaks: Option<WaveformPeaks>,
+}
 
 /// Build compact min/max peak pyramid bins for 60fps high-DPI Canvas waveform rendering.
 pub fn build_waveform_peaks(buffer: &AudioBuffer, num_bins: usize) -> WaveformPeaks {
@@ -137,6 +151,56 @@ pub fn encode_wav_window_pcm16_b64(
     encode_base64(&wav)
 }
 
+/// Build a synchronized `[start_sec, start_sec + window_sec]` (capped at 20 s) PCM16 Base64
+/// audition bundle across Master, Converted Vocal, and Backing stems so Web Audio API can start
+/// all available stems phase-locked on the same clock and crossfade solo gain instantaneously.
+pub fn build_stem_audition_window(
+    master: Option<&AudioBuffer>,
+    vocal: Option<&AudioBuffer>,
+    backing: Option<&AudioBuffer>,
+    start_sec: f32,
+    window_sec: f32,
+    num_bins: usize,
+) -> StemAuditionWindow {
+    let total_duration_sec = [master, vocal, backing]
+        .into_iter()
+        .flatten()
+        .map(|b| b.duration_seconds() as f32)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .fold(0.0_f32, f32::max);
+
+    let win_len = if window_sec.is_finite() {
+        window_sec.clamp(1.0, 20.0)
+    } else {
+        15.0
+    };
+    let s_clean = if start_sec.is_finite() {
+        start_sec.clamp(0.0, (total_duration_sec - 0.1).max(0.0))
+    } else {
+        0.0
+    };
+    let e_clean = (s_clean + win_len).min(total_duration_sec);
+
+    let slice_opt = |buf: Option<&AudioBuffer>| -> Option<String> {
+        let b = buf?;
+        let s = encode_wav_window_pcm16_b64(b, s_clean, e_clean, 0.0);
+        if s.is_empty() { None } else { Some(s) }
+    };
+
+    let peaks_src = master.or(vocal).or(backing);
+    let master_peaks = peaks_src.map(|b| build_waveform_peaks(b, num_bins.clamp(64, 512)));
+
+    StemAuditionWindow {
+        start_sec: s_clean,
+        end_sec: e_clean,
+        total_duration_sec,
+        master_wav_b64: slice_opt(master),
+        vocal_wav_b64: slice_opt(vocal),
+        backing_wav_b64: slice_opt(backing),
+        master_peaks,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +237,53 @@ mod tests {
         assert!(b64.starts_with("UklGR"));
         // Max 20s mono 16-bit 48kHz = 1,920,044 bytes -> <= ~2.57 MB Base64
         assert!(b64.len() <= 2_600_000);
+    }
+
+    #[test]
+    fn stem_audition_window_synchronizes_all_three_stems_and_clamps_bounds() {
+        let sr = 48_000_u32;
+        let frames = sr as usize * 25;
+        let make_tone = |freq: f32| {
+            let ch: Vec<f32> = (0..frames)
+                .map(|i| 0.35 * (2.0 * std::f32::consts::PI * freq * (i as f32 / sr as f32)).sin())
+                .collect();
+            AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap()
+        };
+        let master = make_tone(440.0);
+        let vocal = make_tone(330.0);
+        let backing = make_tone(220.0);
+
+        // Request 40s window -> must clamp strictly to 20s
+        let win = build_stem_audition_window(
+            Some(&master),
+            Some(&vocal),
+            Some(&backing),
+            2.0,
+            40.0,
+            180,
+        );
+        assert!((win.total_duration_sec - 25.0).abs() < 0.01);
+        assert!((win.start_sec - 2.0).abs() < 0.01);
+        assert!((win.end_sec - 22.0).abs() < 0.01);
+        assert!(win.master_wav_b64.as_deref().unwrap().starts_with("UklGR"));
+        assert!(win.vocal_wav_b64.as_deref().unwrap().starts_with("UklGR"));
+        assert!(win.backing_wav_b64.as_deref().unwrap().starts_with("UklGR"));
+        assert_eq!(win.master_peaks.as_ref().unwrap().num_bins, 180);
+    }
+
+    #[test]
+    fn stem_audition_window_handles_missing_stems_and_nan_inputs_cleanly() {
+        let sr = 48_000_u32;
+        let ch = vec![0.25_f32; sr as usize * 4];
+        let vocal = AudioBuffer::from_planar(sr, vec![ch]).unwrap();
+
+        let win = build_stem_audition_window(None, Some(&vocal), None, f32::NAN, -5.0, 16);
+        assert!(win.start_sec.is_finite() && win.start_sec == 0.0);
+        assert!((win.end_sec - 1.0).abs() < 0.01);
+        assert!(win.master_wav_b64.is_none());
+        assert!(win.backing_wav_b64.is_none());
+        assert!(win.vocal_wav_b64.as_deref().unwrap().starts_with("UklGR"));
+        // Falls back to vocal peaks and clamps num_bins floor to 64
+        assert_eq!(win.master_peaks.as_ref().unwrap().num_bins, 64);
     }
 }
