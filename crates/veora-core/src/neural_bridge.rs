@@ -14,9 +14,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use veora_dsp::{export_wav, AudioBuffer, WavBitDepth};
 
 use crate::hunter::{CharacterAssetCard, CharacterAssetVault, ModelTier, RegisterAssetInput};
 use crate::CoreError;
@@ -119,6 +120,35 @@ pub struct NeuralNodeStatus {
     pub reachable: bool,
     pub health: Option<NeuralNodeHealth>,
     pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticState {
+    Pass,
+    Warn,
+    Fail,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralDiagnosticCheck {
+    pub name: String,
+    pub state: DiagnosticState,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralDiagnosticsReport {
+    pub configured_url: String,
+    pub fallback_policy: FallbackPolicy,
+    pub reachable: bool,
+    pub health_latency_ms: u64,
+    pub overall_studio_ready: bool,
+    pub checks: Vec<NeuralDiagnosticCheck>,
+    pub health: Option<NeuralNodeHealth>,
     pub warnings: Vec<String>,
 }
 
@@ -637,6 +667,256 @@ pub fn register_trained_voice_to_vault(
     Ok(card)
 }
 
+struct DiagTempDirGuard(PathBuf);
+
+impl Drop for DiagTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_loopback_endpoint(url: &str) -> bool {
+    parse_http_url(url)
+        .map(|p| {
+            let h = p.host.to_ascii_lowercase();
+            h == "127.0.0.1" || h == "localhost" || h == "::1"
+        })
+        .unwrap_or(false)
+}
+
+/// Run an end-to-end self-diagnostic probe against the configured Studio Neural Node:
+/// checks `/health` RTT latency, studio capability flags (`BS-RoFormer`, `RMVPE` + `RVC v2 48k`,
+/// `Seed-VC`, `/v1/train`), and optionally executes a tiny 0.25 s synthetic `/v1/separate`
+/// audio round-trip smoke check.
+pub fn diagnose_neural_node(
+    cfg: &NeuralNodeConfig,
+    run_synthetic_separate_probe: bool,
+) -> NeuralDiagnosticsReport {
+    let t_health = Instant::now();
+    let status = probe_neural_node(cfg);
+    let health_latency_ms = t_health.elapsed().as_millis() as u64;
+    let mut warnings = status.warnings.clone();
+    let mut checks = Vec::with_capacity(6);
+
+    if !status.reachable {
+        let err_detail = status
+            .error
+            .clone()
+            .unwrap_or_else(|| "neural node unreachable".to_string());
+        checks.push(NeuralDiagnosticCheck {
+            name: "health_probe".to_string(),
+            state: DiagnosticState::Fail,
+            latency_ms: health_latency_ms,
+            detail: format!("GET /health failed: {err_detail}"),
+        });
+        for name in [
+            "bs_roformer",
+            "rmvpe_rvc_v2",
+            "seed_vc_zero_shot",
+            "rvc_v2_train",
+            "synthetic_separate_roundtrip",
+        ] {
+            checks.push(NeuralDiagnosticCheck {
+                name: name.to_string(),
+                state: DiagnosticState::Skipped,
+                latency_ms: 0,
+                detail: "skipped because neural node is offline".to_string(),
+            });
+        }
+        return NeuralDiagnosticsReport {
+            configured_url: status.configured_url,
+            fallback_policy: status.fallback_policy,
+            reachable: false,
+            health_latency_ms,
+            overall_studio_ready: false,
+            checks,
+            health: None,
+            warnings,
+        };
+    }
+
+    let health = status.health.clone().expect("reachable status has health");
+    let caps = &health.capabilities;
+    checks.push(NeuralDiagnosticCheck {
+        name: "health_probe".to_string(),
+        state: DiagnosticState::Pass,
+        latency_ms: health_latency_ms,
+        detail: format!(
+            "{} ({:.1} GB VRAM) · v{} · {} ms",
+            health.device, health.vram_gb, health.version, health_latency_ms
+        ),
+    });
+
+    checks.push(NeuralDiagnosticCheck {
+        name: "bs_roformer".to_string(),
+        state: if caps.bs_roformer {
+            DiagnosticState::Pass
+        } else if cfg.fallback_policy == FallbackPolicy::StrictStudio {
+            DiagnosticState::Fail
+        } else {
+            DiagnosticState::Warn
+        },
+        latency_ms: 0,
+        detail: if caps.bs_roformer {
+            "BS-RoFormer studio stem separation enabled".to_string()
+        } else {
+            "BS-RoFormer not enabled on node".to_string()
+        },
+    });
+
+    let rvc_ready = caps.rmvpe && caps.rvc_v2_48k;
+    checks.push(NeuralDiagnosticCheck {
+        name: "rmvpe_rvc_v2".to_string(),
+        state: if rvc_ready {
+            DiagnosticState::Pass
+        } else if cfg.fallback_policy == FallbackPolicy::StrictStudio && !caps.seed_vc {
+            DiagnosticState::Fail
+        } else {
+            DiagnosticState::Warn
+        },
+        latency_ms: 0,
+        detail: format!("rmvpe={}, rvc_v2_48k={}", caps.rmvpe, caps.rvc_v2_48k),
+    });
+
+    checks.push(NeuralDiagnosticCheck {
+        name: "seed_vc_zero_shot".to_string(),
+        state: if caps.seed_vc {
+            DiagnosticState::Pass
+        } else {
+            DiagnosticState::Warn
+        },
+        latency_ms: 0,
+        detail: if caps.seed_vc {
+            "Seed-VC L2 zero-shot audition available".to_string()
+        } else {
+            "Seed-VC not enabled (L2 zero-shot unavailable)".to_string()
+        },
+    });
+
+    checks.push(NeuralDiagnosticCheck {
+        name: "rvc_v2_train".to_string(),
+        state: if caps.rvc_v2_train {
+            DiagnosticState::Pass
+        } else {
+            DiagnosticState::Warn
+        },
+        latency_ms: 0,
+        detail: if caps.rvc_v2_train {
+            "Remote GPU /v1/train enabled for Mode 2/3".to_string()
+        } else {
+            "/v1/train not enabled (Mode 2/3 remote training unavailable)".to_string()
+        },
+    });
+
+    let mut synth_ok = true;
+    if run_synthetic_separate_probe && caps.bs_roformer {
+        let t_sep = Instant::now();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_node_diag_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _guard = DiagTempDirGuard(tmp_dir.clone());
+        let probe_res = (|| -> Result<NeuralSeparateResponse, CoreError> {
+            fs::create_dir_all(&tmp_dir)?;
+            let sr = 48_000u32;
+            let frames = (sr / 4) as usize; // 0.25 s synthetic vocal-band tone
+            let mut buf = AudioBuffer::zeros(sr, 2, frames)?;
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin() * 0.25;
+                buf.channels[0][i] = s;
+                buf.channels[1][i] = s;
+            }
+            let in_wav = tmp_dir.join("diag_probe.wav");
+            let out_dir = tmp_dir.join("out");
+            fs::create_dir_all(&out_dir)?;
+            export_wav(&buf, &in_wav, WavBitDepth::Int24, sr)?;
+            request_neural_separate(
+                cfg,
+                &NeuralSeparateRequest {
+                    input_wav_path: in_wav.to_string_lossy().into_owned(),
+                    output_dir: out_dir.to_string_lossy().into_owned(),
+                    model: "bs-roformer".to_string(),
+                },
+            )
+        })();
+        let sep_ms = t_sep.elapsed().as_millis() as u64;
+        match probe_res {
+            Ok(resp) => {
+                let paths_non_empty =
+                    !resp.vocal_path.trim().is_empty() && !resp.backing_path.trim().is_empty();
+                let local_exists = !is_loopback_endpoint(&cfg.endpoint_url)
+                    || (Path::new(&resp.vocal_path).is_file()
+                        && Path::new(&resp.backing_path).is_file());
+                if paths_non_empty && local_exists {
+                    checks.push(NeuralDiagnosticCheck {
+                        name: "synthetic_separate_roundtrip".to_string(),
+                        state: DiagnosticState::Pass,
+                        latency_ms: sep_ms,
+                        detail: format!(
+                            "0.25s /v1/separate ok via {} ({sep_ms} ms)",
+                            resp.model_used
+                        ),
+                    });
+                } else {
+                    synth_ok = false;
+                    let msg = format!(
+                        "/v1/separate returned HTTP 200 but output files missing on loopback (vocal='{}', backing='{}')",
+                        resp.vocal_path, resp.backing_path
+                    );
+                    warnings.push(msg.clone());
+                    checks.push(NeuralDiagnosticCheck {
+                        name: "synthetic_separate_roundtrip".to_string(),
+                        state: DiagnosticState::Fail,
+                        latency_ms: sep_ms,
+                        detail: msg,
+                    });
+                }
+            }
+            Err(e) => {
+                synth_ok = false;
+                let msg = format!("0.25s /v1/separate smoke check failed: {e}");
+                warnings.push(msg.clone());
+                checks.push(NeuralDiagnosticCheck {
+                    name: "synthetic_separate_roundtrip".to_string(),
+                    state: DiagnosticState::Fail,
+                    latency_ms: sep_ms,
+                    detail: msg,
+                });
+            }
+        }
+    } else {
+        checks.push(NeuralDiagnosticCheck {
+            name: "synthetic_separate_roundtrip".to_string(),
+            state: DiagnosticState::Skipped,
+            latency_ms: 0,
+            detail: if !run_synthetic_separate_probe {
+                "skipped by caller (--no-synth)".to_string()
+            } else {
+                "skipped because bs_roformer is disabled".to_string()
+            },
+        });
+    }
+
+    let overall_studio_ready =
+        caps.bs_roformer && caps.rmvpe && (caps.rvc_v2_48k || caps.seed_vc) && synth_ok;
+
+    NeuralDiagnosticsReport {
+        configured_url: status.configured_url,
+        fallback_policy: status.fallback_policy,
+        reachable: true,
+        health_latency_ms,
+        overall_studio_ready,
+        checks,
+        health: Some(health),
+        warnings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,5 +1383,123 @@ mod tests {
         let health = ok_status.health.expect("health payload");
         assert_eq!(health.status, "ok");
         assert!(!health.version.is_empty());
+    }
+
+    #[test]
+    fn diagnose_neural_node_reports_full_studio_matrix_and_synthetic_separate_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let lower = l.to_ascii_lowercase();
+                                    lower
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                    }
+                    if let Some(tot) = expected_total {
+                        if raw.len() >= tot {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let first_line = text.lines().next().unwrap_or("");
+                let body_start = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(raw.len());
+                let body_str = String::from_utf8_lossy(&raw[body_start..]);
+                let resp_json = if first_line.starts_with("GET /health ") {
+                    r#"{"status":"ok","device":"RTX 4090","vram_gb":24.0,"version":"diag-1.0","capabilities":{"bs_roformer":true,"rmvpe":true,"rvc_v2_48k":true,"seed_vc":true,"uvr_dereverb":true,"rvc_v2_train":true}}"#.to_string()
+                } else if first_line.starts_with("POST /v1/separate ") {
+                    let req: NeuralSeparateRequest = serde_json::from_str(&body_str).unwrap();
+                    let out_dir = Path::new(&req.output_dir);
+                    let v = out_dir.join("vocal.wav");
+                    let b = out_dir.join("backing.wav");
+                    fs::copy(&req.input_wav_path, &v).unwrap();
+                    fs::copy(&req.input_wav_path, &b).unwrap();
+                    serde_json::to_string(&NeuralSeparateResponse {
+                        vocal_path: v.to_string_lossy().into_owned(),
+                        backing_path: b.to_string_lossy().into_owned(),
+                        model_used: "bs-roformer-1297".to_string(),
+                        elapsed_ms: 4,
+                        warnings: vec![],
+                    })
+                    .unwrap()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cfg = NeuralNodeConfig {
+            endpoint_url: format!("http://{addr}"),
+            api_token: None,
+            timeout_secs: 10,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        let report = diagnose_neural_node(&cfg, true);
+        server.join().unwrap();
+
+        assert!(report.reachable);
+        assert!(report.overall_studio_ready);
+        assert_eq!(report.checks.len(), 6);
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|c| c.state == DiagnosticState::Pass),
+            "expected all checks Pass, got {:?}",
+            report.checks
+        );
+    }
+
+    #[test]
+    fn diagnose_neural_node_reports_honest_failure_when_offline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let cfg = NeuralNodeConfig {
+            endpoint_url: format!("http://{addr}"),
+            api_token: None,
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        let report = diagnose_neural_node(&cfg, true);
+        assert!(!report.reachable);
+        assert!(!report.overall_studio_ready);
+        assert_eq!(report.checks[0].name, "health_probe");
+        assert_eq!(report.checks[0].state, DiagnosticState::Fail);
+        assert!(!report.warnings.is_empty());
     }
 }

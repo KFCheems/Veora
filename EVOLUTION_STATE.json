@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 18,
+  "round_count": 19,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T19:48:45Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-25T21:11:00Z",
   "baseline": {
-    "workspace_tests_passed": 67,
+    "workspace_tests_passed": 70,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 717,
+    "desktop_vite_build_ms": 732,
     "curate_114s_audio_ms": 411,
     "inspect_qc_214s_audio_ms": 440,
     "inspect_qc_214s_max_rss_kb": 110488,
@@ -33,6 +33,7 @@
     "R15: Mode 3 L3 Public Sourcing Downloader (veora-core::hunter::download_public_sourcing_audio with shell-free yt-dlp argv isolation, leading-dash sanitization, per-query timeout, duration/file-count/disk budgets, CLI --public-sourcing/--sourcing-max-min/--ytdlp-bin, Desktop Mode 3 toggle, closing the full zero-asset autonomous cover loop)",
     "R16: Red-Team & Prune + Windows CI Fix (fixed Windows CI mock_ytdlp.cmd metacharacter failure on 842c897, pruned O(N) full-file fs::read in probe_audio_duration_secs to 4 KiB stack header read, added 2 cross-platform red-team tests for flag/control-char sanitization & missing yt-dlp fail-closed, verified 0 TODO/FIXME and 214s QC/patch RTF < 0.0055x)",
     "R17: Mode 1 Batch Auto-Patch & Undo/Redo Stack (veora-core::patch::batch_auto_patch_vocal_buffer_with_node with severity-ranked non-overlapping defect queue & bit-exact outside-window preservation, CLI veora patch --auto-all, Tauri batch_auto_patch_vocal, and Desktop Mode 1 one-click batch repair + snapshot undo/redo stack)",
-    "R18: Mode 3 L1 Community Model Auto-Downloader (veora-core::hunter::download_community_rvc_model with strict owner/repo & sibling path traversal validation, streaming SHA-256 verification, hard byte cap, atomic .part promotion into CharacterAssetVault, auto-wired into execute_autonomous_cover, CLI veora download-model, Tauri download_community_model & Mode 3 UI)"
+    "R18: Mode 3 L1 Community Model Auto-Downloader (veora-core::hunter::download_community_rvc_model with strict owner/repo & sibling path traversal validation, streaming SHA-256 verification, hard byte cap, atomic .part promotion into CharacterAssetVault, auto-wired into execute_autonomous_cover, CLI veora download-model, Tauri download_community_model & Mode 3 UI)",
+    "R19: Desktop Live Events & Neural Node Diagnostics (veora-core::neural_bridge::diagnose_neural_node end-to-end RTT/capability/0.25s synthetic /v1/separate round-trip probe, execute_autonomous_cover_with_progress live stage & epoch emitter, Tauri veora://studio-progress event stream + diagnose_neural_bridge IPC, CLI veora node diagnose, and Desktop Mode 2/3 live progress bars + one-click diagnostics matrix)"
   ]
 }

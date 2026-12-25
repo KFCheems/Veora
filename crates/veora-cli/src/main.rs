@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    curate_dataset_files, default_data_dir, download_community_rvc_model,
+    curate_dataset_files, default_data_dir, diagnose_neural_node, download_community_rvc_model,
     execute_autonomous_cover, hunt_voice_waterfall,
     native_simd_profile,
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
@@ -907,6 +907,34 @@ fn run_node(args: &[String]) {
                 status.configured_url, status.fallback_policy, status.reachable
             );
             for w in &status.warnings {
+                println!("  [WARN] {w}");
+            }
+        }
+        "diagnose" => {
+            let mut cfg = NeuralNodeConfig::load(&data_dir).unwrap_or_default();
+            if let Some(url) = parse_arg(args, "--url") {
+                cfg.endpoint_url = url;
+            }
+            let run_synth = !args.iter().any(|a| a == "--no-synth");
+            let report = diagnose_neural_node(&cfg, run_synth);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).expect("serialize neural diagnostics")
+                );
+                return;
+            }
+            println!(
+                "[Veora Node Diagnose] URL={} | Reachable={} | StudioReady={} | HealthRTT={}ms",
+                report.configured_url,
+                report.reachable,
+                report.overall_studio_ready,
+                report.health_latency_ms
+            );
+            for c in &report.checks {
+                println!("  [{:?}] {} ({}ms): {}", c.state, c.name, c.latency_ms, c.detail);
+            }
+            for w in &report.warnings {
                 println!("  [WARN] {w}");
             }
         }

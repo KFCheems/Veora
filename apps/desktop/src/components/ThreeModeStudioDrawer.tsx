@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -15,14 +16,17 @@ import {
 } from "lucide-react";
 
 import type {
+  AutonomousProgressEvent,
   CharacterAssetCard,
   CommunityDownloadOutcome,
   CurationConfig,
   DatasetCurationOutcome,
   DefectKind,
+  DiagnosticState,
   FallbackPolicy,
   HuntTier,
   ModelTier,
+  NeuralDiagnosticsReport,
   NeuralNodeConfig,
   NeuralNodeStatus,
   NeuralTrainJobStatus,
@@ -159,16 +163,44 @@ export function ThreeModeStudioDrawer({
   const [regModelPath, setRegModelPath] = useState("");
   const [regTier, setRegTier] = useState<ModelTier>("studio_rvc_v2");
 
-  // Studio Neural Node Bridge status & config
+  // Studio Neural Node Bridge status, diagnostics & live stage events
   const [nodeStatus, setNodeStatus] = useState<NeuralNodeStatus | null>(null);
+  const [nodeDiag, setNodeDiag] = useState<NeuralDiagnosticsReport | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
   const [nodeExpanded, setNodeExpanded] = useState(false);
   const [nodeBusy, setNodeBusy] = useState(false);
+  const [mode2Events, setMode2Events] = useState<AutonomousProgressEvent[]>([]);
+  const [mode3Events, setMode3Events] = useState<AutonomousProgressEvent[]>([]);
   const [nodeCfg, setNodeCfg] = useState<NeuralNodeConfig>({
     endpoint_url: "http://127.0.0.1:18480",
     api_token: null,
     timeout_secs: 300,
     fallback_policy: "allow_preview_with_warning",
   });
+
+  const runNodeDiagnostics = async () => {
+    setDiagBusy(true);
+    setNodeExpanded(true);
+    try {
+      const report = await invoke<NeuralDiagnosticsReport>("diagnose_neural_bridge", {
+        urlOverride: nodeCfg.endpoint_url.trim() || null,
+        runSyntheticProbe: true,
+      });
+      setNodeDiag(report);
+      onToast(
+        report.overall_studio_ready
+          ? `神经节点端到端诊断全绿 (${report.health_latency_ms} ms)`
+          : report.reachable
+          ? `节点在线但部分录音棚能力受限（详见诊断面板）`
+          : `节点离线：${report.checks[0]?.detail ?? "连接失败"}`,
+        !report.overall_studio_ready
+      );
+    } catch (e) {
+      onToast(`节点自检失败: ${e}`, true);
+    } finally {
+      setDiagBusy(false);
+    }
+  };
 
   const refreshNodeStatus = useCallback(() => {
     invoke<NeuralNodeStatus>("get_neural_bridge_status", { urlOverride: null })
@@ -211,6 +243,32 @@ export function ThreeModeStudioDrawer({
     refreshVault();
     refreshNodeStatus();
   }, [refreshVault, refreshNodeStatus]);
+
+  useEffect(() => {
+    let active = true;
+    let unlistenFn: (() => void) | null = null;
+    listen<AutonomousProgressEvent>("veora://studio-progress", (event) => {
+      if (!active) return;
+      const p = event.payload;
+      if (p.mode.startsWith("mode2")) {
+        setMode2Events((prev) => [...prev.slice(-23), p]);
+      } else {
+        setMode3Events((prev) => [...prev.slice(-23), p]);
+      }
+    })
+      .then((fn) => {
+        if (active) {
+          unlistenFn = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unlistenFn?.();
+    };
+  }, []);
 
   const stopAbPlayback = useCallback(() => {
     try {
@@ -674,6 +732,7 @@ export function ThreeModeStudioDrawer({
       return;
     }
     setAutoBusy(true);
+    setMode3Events([]);
     try {
       const outcome = await invoke<AutonomousCoverOutcome>("execute_autonomous_cover_cmd", {
         request: {
@@ -818,12 +877,21 @@ export function ThreeModeStudioDrawer({
                   }`}
             </span>
           </div>
-          <button
-            onClick={() => setNodeExpanded((v) => !v)}
-            style={{ fontSize: 10.5, padding: "2px 8px", flexShrink: 0 }}
-          >
-            {nodeExpanded ? "收起配置" : "节点配置"}
-          </button>
+          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+            <button
+              onClick={runNodeDiagnostics}
+              disabled={diagBusy}
+              style={{ fontSize: 10.5, padding: "2px 8px" }}
+            >
+              {diagBusy ? "诊断中..." : "一键诊断"}
+            </button>
+            <button
+              onClick={() => setNodeExpanded((v) => !v)}
+              style={{ fontSize: 10.5, padding: "2px 8px" }}
+            >
+              {nodeExpanded ? "收起配置" : "节点配置"}
+            </button>
+          </div>
         </div>
 
         {nodeExpanded && (
@@ -850,6 +918,64 @@ export function ThreeModeStudioDrawer({
                 {nodeBusy ? "探测中..." : "保存并探测"}
               </button>
             </div>
+            {nodeDiag && (
+              <div
+                style={{
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: 6,
+                  padding: "6px 8px",
+                  background: "rgba(8, 13, 18, 0.55)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong>
+                    端到端能力自检 · {nodeDiag.overall_studio_ready ? "录音棚就绪" : "受限/离线"}
+                  </strong>
+                  <span className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+                    /health RTT {nodeDiag.health_latency_ms} ms
+                  </span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  {nodeDiag.checks.map((chk) => {
+                    const colorMap: Record<DiagnosticState, string> = {
+                      pass: "#7dffb0",
+                      warn: "#fbbf24",
+                      fail: "#f87171",
+                      skipped: "var(--ink-muted)",
+                    };
+                    return (
+                      <div
+                        key={chk.name}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          fontSize: 10.5,
+                        }}
+                      >
+                        <span className="mono" style={{ color: colorMap[chk.state] }}>
+                          [{chk.state.toUpperCase()}] {chk.name}
+                        </span>
+                        <span
+                          style={{
+                            color: "var(--ink-secondary)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={chk.detail}
+                        >
+                          {chk.detail}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {nodeStatus?.warnings && nodeStatus.warnings.length > 0 && (
               <div style={{ color: "#fbbf24", fontSize: 10.5 }}>
                 {nodeStatus.warnings[0]}
@@ -1322,6 +1448,38 @@ export function ThreeModeStudioDrawer({
               </button>
             </div>
 
+            {mode2Events.length > 0 && (
+              <div className="tm-card" style={{ gap: 6 }}>
+                <div className="lab-section-title">
+                  <span>实时阶段进度流 (Mode 2)</span>
+                  <span className="mono">
+                    {Math.round((mode2Events[mode2Events.length - 1]?.progress ?? 0) * 100)}%
+                  </span>
+                </div>
+                <div
+                  style={{
+                    height: 5,
+                    borderRadius: 99,
+                    background: "rgba(255,255,255,0.08)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.round((mode2Events[mode2Events.length - 1]?.progress ?? 0) * 100)}%`,
+                      height: "100%",
+                      background: "linear-gradient(90deg, #22d3ee, #7dffb0)",
+                      transition: "width 180ms ease",
+                    }}
+                  />
+                </div>
+                <div style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                  <strong className="mono">{mode2Events[mode2Events.length - 1]?.stage}</strong> ·{" "}
+                  {mode2Events[mode2Events.length - 1]?.detail}
+                </div>
+              </div>
+            )}
+
             {curateOutcome && (
               <div className="tm-card">
                 <div className="lab-section-title">
@@ -1556,6 +1714,46 @@ export function ThreeModeStudioDrawer({
                 </div>
               </div>
             </div>
+
+            {mode3Events.length > 0 && (
+              <div className="tm-card" style={{ gap: 6 }}>
+                <div className="lab-section-title">
+                  <span>实时阶段进度流 (Mode 3)</span>
+                  <span className="mono">
+                    {Math.round((mode3Events[mode3Events.length - 1]?.progress ?? 0) * 100)}%
+                  </span>
+                </div>
+                <div
+                  style={{
+                    height: 5,
+                    borderRadius: 99,
+                    background: "rgba(255,255,255,0.08)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.round((mode3Events[mode3Events.length - 1]?.progress ?? 0) * 100)}%`,
+                      height: "100%",
+                      background: "linear-gradient(90deg, #22d3ee, #7dffb0)",
+                      transition: "width 180ms ease",
+                    }}
+                  />
+                </div>
+                <div className="tm-list" style={{ maxHeight: 110 }}>
+                  {mode3Events.slice(-5).map((ev, i) => (
+                    <div key={i} className="tm-list-item" style={{ fontSize: 10.5, padding: "3px 6px" }}>
+                      <div>
+                        <strong className="mono">{ev.stage}</strong>{" "}
+                        <span className="tm-badge">{ev.status}</span>
+                        <div style={{ color: "var(--ink-secondary)" }}>{ev.detail}</div>
+                      </div>
+                      <span className="mono">{Math.round(ev.progress * 100)}%</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {autoOutcome && (
               <div className="tm-card">

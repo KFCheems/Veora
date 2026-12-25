@@ -1576,10 +1576,58 @@ fn pad_or_trim_stereo(mut buf: AudioBuffer, target_frames: usize) -> Result<Audi
 /// - **L3 Auto-Upgrade (`raw_source_paths` + `allow_auto_train`)** -> 67-D speaker-purity curation -> remote GPU `/v1/train`
 ///   with live polling -> automatic `CharacterAssetVault` registration (promoting to L1) -> studio RVC v2 cover -> post-QC.
 /// - Never fabricates a DSP filter disguised as a studio neural cover; respects `StrictStudio` fail-closed policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousProgressEvent {
+    /// Mode identifier: `"mode2_curate"` | `"mode2_train"` | `"mode3_autonomous"`.
+    pub mode: String,
+    /// Stage identifier (e.g. `"voice_hunt_waterfall"`, `"l3_public_sourcing"`, `"l3_neural_train"`).
+    pub stage: String,
+    /// `"running"` | `"completed"` | `"degraded"` | `"blocked"` | `"skipped"` | `"pending_external_action"`.
+    pub status: String,
+    /// Coarse progress fraction in `0.0..=1.0`.
+    pub progress: f32,
+    pub detail: String,
+    pub elapsed_ms: u64,
+}
+
+fn stage_status_str(status: AutonomousStageStatus) -> &'static str {
+    match status {
+        AutonomousStageStatus::Completed => "completed",
+        AutonomousStageStatus::Skipped => "skipped",
+        AutonomousStageStatus::Degraded => "degraded",
+        AutonomousStageStatus::Blocked => "blocked",
+        AutonomousStageStatus::PendingExternalAction => "pending_external_action",
+    }
+}
+
 pub fn execute_autonomous_cover(
     req: &AutonomousCoverRequest,
     data_dir: &Path,
 ) -> Result<AutonomousCoverOutcome, CoreError> {
+    execute_autonomous_cover_with_progress(req, data_dir, |_| {})
+}
+
+/// Same end-to-end Mode 3 autonomous runner as [`execute_autonomous_cover`], streaming
+/// real-time [`AutonomousProgressEvent`] updates to `on_progress` as each stage starts,
+/// ticks (including live L3 GPU training epochs), and completes.
+pub fn execute_autonomous_cover_with_progress<F>(
+    req: &AutonomousCoverRequest,
+    data_dir: &Path,
+    mut on_progress: F,
+) -> Result<AutonomousCoverOutcome, CoreError>
+where
+    F: FnMut(&AutonomousProgressEvent),
+{
+    let mut emit = |stage: &str, status: &str, progress: f32, detail: String, elapsed_ms: u64| {
+        on_progress(&AutonomousProgressEvent {
+            mode: "mode3_autonomous".to_string(),
+            stage: stage.to_string(),
+            status: status.to_string(),
+            progress: progress.clamp(0.0, 1.0),
+            detail,
+            elapsed_ms,
+        });
+    };
     let song_path = Path::new(req.song_audio_path.trim());
     if !song_path.is_file() {
         return Err(CoreError::Other(format!(
@@ -1597,6 +1645,13 @@ pub fn execute_autonomous_cover(
     let mut warnings: Vec<String> = Vec::new();
 
     // Stage 1: Parse intent & run 3-tier Voice Hunter Waterfall
+    emit(
+        "voice_hunt_waterfall",
+        "running",
+        0.05,
+        format!("Parsing intent & scanning L1/L2/L3 waterfall for '{}'", req.prompt.trim()),
+        0,
+    );
     let t0 = Instant::now();
     let hunt_req = VoiceHuntRequest {
         prompt: req.prompt.clone(),
@@ -1607,7 +1662,7 @@ pub fn execute_autonomous_cover(
     };
     let plan = hunt_voice_waterfall(&hunt_req, data_dir)?;
     warnings.extend(plan.warnings.clone());
-    steps.push(AutonomousStepReport {
+    let s1 = AutonomousStepReport {
         stage: "voice_hunt_waterfall".to_string(),
         status: AutonomousStageStatus::Completed,
         detail: format!(
@@ -1618,14 +1673,23 @@ pub fn execute_autonomous_cover(
             plan.local_candidates.len()
         ),
         elapsed_ms: t0.elapsed().as_millis() as u64,
-    });
+    };
+    emit("voice_hunt_waterfall", "completed", 0.12, s1.detail.clone(), s1.elapsed_ms);
+    steps.push(s1);
 
     // Stage 2: Single-probe neural bridge health
+    emit(
+        "neural_node_probe",
+        "running",
+        0.14,
+        "Probing configured Studio Neural Node /health".to_string(),
+        0,
+    );
     let t_probe = Instant::now();
     let node_cfg = NeuralNodeConfig::load(data_dir)?;
     let node_status = probe_neural_node(&node_cfg);
     let caps = node_status.health.as_ref().map(|h| h.capabilities.clone());
-    steps.push(AutonomousStepReport {
+    let s2 = AutonomousStepReport {
         stage: "neural_node_probe".to_string(),
         status: if node_status.reachable {
             AutonomousStageStatus::Completed
@@ -1655,7 +1719,9 @@ pub fn execute_autonomous_cover(
             )
         },
         elapsed_ms: t_probe.elapsed().as_millis() as u64,
-    });
+    };
+    emit("neural_node_probe", stage_status_str(s2.status), 0.18, s2.detail.clone(), s2.elapsed_ms);
+    steps.push(s2);
 
     // Stage 3: Resolve executable voice target (L1 Studio RVC -> L3 Curate+Train+Vault -> L2 Seed-VC)
     let mut executed_tier = plan.selected_tier;
@@ -1677,13 +1743,22 @@ pub fn execute_autonomous_cover(
         target_engine = Some(NeuralEngineKind::RvcV2);
         model_path = Some(studio.model_path.clone());
         index_path = studio.index_path.clone();
+        let detail = format!("L1 Studio RVC v2 hit: {}", studio.model_path);
+        emit("voice_resolution", "completed", 0.35, detail.clone(), 0);
         steps.push(AutonomousStepReport {
             stage: "voice_resolution".to_string(),
             status: AutonomousStageStatus::Completed,
-            detail: format!("L1 Studio RVC v2 hit: {}", studio.model_path),
+            detail,
             elapsed_ms: 0,
         });
     } else if let Some(top_comm) = plan.community_candidates.first().filter(|_| req.allow_online_lookup) {
+        emit(
+            "l1_community_download",
+            "running",
+            0.22,
+            format!("Downloading L1 community RVC v2 model '{}' with SHA-256 verification", top_comm.repo_id),
+            0,
+        );
         let t_dl = Instant::now();
         let voice_name = if plan.intent.character_query.trim().is_empty() {
             top_comm.repo_id.clone()
@@ -1705,28 +1780,33 @@ pub fn execute_autonomous_cover(
                 target_engine = Some(NeuralEngineKind::RvcV2);
                 model_path = Some(dl.model_path.clone());
                 index_path = dl.index_path.clone();
+                let dl_detail = format!(
+                    "downloaded {} ({} B, sha256:{}) and promoted '{}' to L1 Vault",
+                    dl.repo_id,
+                    dl.model_bytes,
+                    &dl.model_sha256[..12.min(dl.model_sha256.len())],
+                    dl.registered_asset.character_name
+                );
+                let dl_ms = t_dl.elapsed().as_millis() as u64;
+                emit("l1_community_download", "completed", 0.35, dl_detail.clone(), dl_ms);
                 steps.push(AutonomousStepReport {
                     stage: "l1_community_download".to_string(),
                     status: AutonomousStageStatus::Completed,
-                    detail: format!(
-                        "downloaded {} ({} B, sha256:{}) and promoted '{}' to L1 Vault",
-                        dl.repo_id,
-                        dl.model_bytes,
-                        &dl.model_sha256[..12.min(dl.model_sha256.len())],
-                        dl.registered_asset.character_name
-                    ),
-                    elapsed_ms: t_dl.elapsed().as_millis() as u64,
+                    detail: dl_detail,
+                    elapsed_ms: dl_ms,
                 });
                 registered_asset = Some(dl.registered_asset);
             }
             Err(e) => {
                 let msg = format!("L1 community model download failed for '{}': {e}", top_comm.repo_id);
+                let dl_ms = t_dl.elapsed().as_millis() as u64;
+                emit("l1_community_download", "blocked", 0.35, msg.clone(), dl_ms);
                 warnings.push(msg.clone());
                 steps.push(AutonomousStepReport {
                     stage: "l1_community_download".to_string(),
                     status: AutonomousStageStatus::Blocked,
                     detail: msg,
-                    elapsed_ms: t_dl.elapsed().as_millis() as u64,
+                    elapsed_ms: dl_ms,
                 });
             }
         }
@@ -1743,6 +1823,13 @@ pub fn execute_autonomous_cover(
         // L3.1: Optional controlled public audio sourcing via yt-dlp when no local raw_source_paths exist
         let mut raw_paths: Vec<PathBuf> = req.raw_source_paths.iter().map(PathBuf::from).collect();
         if raw_paths.is_empty() && req.allow_public_sourcing {
+            emit(
+                "l3_public_sourcing",
+                "running",
+                0.22,
+                format!("Sourcing public vocals for '{}' via controlled yt-dlp", voice_name),
+                0,
+            );
             let t_src = Instant::now();
             let sourced_dir = out_dir.join(format!("sourced_{safe_slug}"));
             let src_cfg = req.sourcing_config.clone().unwrap_or_default();
@@ -1753,23 +1840,29 @@ pub fn execute_autonomous_cover(
                     let dur_s = outcome.total_duration_sec;
                     let stopped = outcome.stopped_reason.clone();
                     raw_paths = outcome.downloaded_files.iter().map(PathBuf::from).collect();
+                    let src_status = if count > 0 {
+                        AutonomousStageStatus::Completed
+                    } else {
+                        AutonomousStageStatus::Blocked
+                    };
+                    let src_detail = format!(
+                        "sourced {count} file(s) ({dur_s:.1} s, reason={stopped}) -> {}",
+                        outcome.output_dir
+                    );
+                    let src_ms = t_src.elapsed().as_millis() as u64;
+                    emit("l3_public_sourcing", stage_status_str(src_status), 0.35, src_detail.clone(), src_ms);
                     steps.push(AutonomousStepReport {
                         stage: "l3_public_sourcing".to_string(),
-                        status: if count > 0 {
-                            AutonomousStageStatus::Completed
-                        } else {
-                            AutonomousStageStatus::Blocked
-                        },
-                        detail: format!(
-                            "sourced {count} file(s) ({dur_s:.1} s, reason={stopped}) -> {}",
-                            outcome.output_dir
-                        ),
-                        elapsed_ms: t_src.elapsed().as_millis() as u64,
+                        status: src_status,
+                        detail: src_detail,
+                        elapsed_ms: src_ms,
                     });
                     sourcing_outcome = Some(outcome);
                 }
                 Err(e) => {
                     let msg = format!("L3 public sourcing failed: {e}");
+                    let src_ms = t_src.elapsed().as_millis() as u64;
+                    emit("l3_public_sourcing", "blocked", 0.35, msg.clone(), src_ms);
                     if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                         return Err(CoreError::Other(msg));
                     }
@@ -1778,7 +1871,7 @@ pub fn execute_autonomous_cover(
                         stage: "l3_public_sourcing".to_string(),
                         status: AutonomousStageStatus::Blocked,
                         detail: msg,
-                        elapsed_ms: t_src.elapsed().as_millis() as u64,
+                        elapsed_ms: src_ms,
                     });
                 }
             }
@@ -1786,6 +1879,13 @@ pub fn execute_autonomous_cover(
 
         // L3.2: 67-D speaker-purity curation (proceed only when we have raw audio files)
         if !raw_paths.is_empty() {
+        emit(
+            "l3_dataset_curation",
+            "running",
+            0.38,
+            format!("Curating & 67-D clustering {} raw audio file(s) for '{}'", raw_paths.len(), voice_name),
+            0,
+        );
         let t_curate = Instant::now();
         let curate_cfg = CurationConfig {
             separate_vocals: false,
@@ -1796,14 +1896,17 @@ pub fn execute_autonomous_cover(
         let accepted = curated.curation.accepted_slices;
         let slices_dir = curated.slices_dir.clone();
         let manifest_path = curated.manifest_path.clone();
+        let cur_detail = format!(
+            "purified {accepted}/{} slices ({:.1} s) -> {slices_dir}",
+            curated.curation.candidate_slices, curated.curation.accepted_duration_sec
+        );
+        let cur_ms = t_curate.elapsed().as_millis() as u64;
+        emit("l3_dataset_curation", "completed", 0.48, cur_detail.clone(), cur_ms);
         steps.push(AutonomousStepReport {
             stage: "l3_dataset_curation".to_string(),
             status: AutonomousStageStatus::Completed,
-            detail: format!(
-                "purified {accepted}/{} slices ({:.1} s) -> {slices_dir}",
-                curated.curation.candidate_slices, curated.curation.accepted_duration_sec
-            ),
-            elapsed_ms: t_curate.elapsed().as_millis() as u64,
+            detail: cur_detail,
+            elapsed_ms: cur_ms,
         });
         curation_outcome = Some(curated);
 
@@ -1841,6 +1944,13 @@ pub fn execute_autonomous_cover(
                 build_faiss_index: true,
             };
             let mut job = submit_neural_train(&node_cfg, &train_req)?;
+            emit(
+                "l3_neural_train",
+                "running",
+                0.50,
+                format!("Submitted remote GPU RVC v2 48k job '{}' ({} epochs)", job.job_id, job.total_epochs),
+                t_train.elapsed().as_millis() as u64,
+            );
             let poll_interval = Duration::from_millis(req.train_poll_interval_ms.unwrap_or(1500).max(5));
             let max_wait = Duration::from_secs(req.train_max_wait_secs.unwrap_or(3600).max(1));
             let mut consecutive_poll_errors: u32 = 0;
@@ -1862,6 +1972,24 @@ pub fn execute_autonomous_cover(
                     Ok(updated) => {
                         consecutive_poll_errors = 0;
                         job = updated;
+                        let train_frac = 0.50 + 0.24 * job.progress.clamp(0.0, 1.0);
+                        emit(
+                            "l3_neural_train",
+                            "running",
+                            train_frac,
+                            format!(
+                                "job '{}' {:?} · Epoch {}/{} ({:.0}%){}",
+                                job.job_id,
+                                job.state,
+                                job.current_epoch,
+                                job.total_epochs,
+                                job.progress * 100.0,
+                                job.loss_g
+                                    .map(|l| format!(" · loss_g={l:.2}"))
+                                    .unwrap_or_default()
+                            ),
+                            t_train.elapsed().as_millis() as u64,
+                        );
                     }
                     Err(e) => {
                         consecutive_poll_errors += 1;
@@ -1889,14 +2017,17 @@ pub fn execute_autonomous_cover(
                 return Err(CoreError::Other(err_msg));
             }
             let card = register_trained_voice_to_vault(data_dir, &job, aliases)?;
+            let tr_detail = format!(
+                "trained job '{}' ({}/{} epochs) and promoted '{}' to L1 CharacterAssetVault",
+                job.job_id, job.current_epoch, job.total_epochs, card.character_name
+            );
+            let tr_ms = t_train.elapsed().as_millis() as u64;
+            emit("l3_neural_train_and_vault", "completed", 0.75, tr_detail.clone(), tr_ms);
             steps.push(AutonomousStepReport {
                 stage: "l3_neural_train_and_vault".to_string(),
                 status: AutonomousStageStatus::Completed,
-                detail: format!(
-                    "trained job '{}' ({}/{} epochs) and promoted '{}' to L1 CharacterAssetVault",
-                    job.job_id, job.current_epoch, job.total_epochs, card.character_name
-                ),
-                elapsed_ms: t_train.elapsed().as_millis() as u64,
+                detail: tr_detail,
+                elapsed_ms: tr_ms,
             });
             model_path = Some(card.model_path.clone());
             index_path = card.index_path.clone();
@@ -1947,6 +2078,7 @@ pub fn execute_autonomous_cover(
             return Err(CoreError::Other(reason.to_string()));
         }
         warnings.push(reason.to_string());
+        emit("voice_resolution", "pending_external_action", 0.35, reason.to_string(), 0);
         steps.push(AutonomousStepReport {
             stage: "voice_resolution".to_string(),
             status: AutonomousStageStatus::PendingExternalAction,
@@ -1973,6 +2105,13 @@ pub fn execute_autonomous_cover(
     };
 
     // Stage 4: Stem Separation (BS-RoFormer via /v1/separate or transparent DSP fallback under AllowPreviewWithWarning)
+    emit(
+        "stem_separation",
+        "running",
+        0.78,
+        "Separating vocals & backing track (BS-RoFormer)".to_string(),
+        0,
+    );
     let t_sep = Instant::now();
     let sep_dir = out_dir.join("stems");
     fs::create_dir_all(&sep_dir)?;
@@ -1987,11 +2126,14 @@ pub fn execute_autonomous_cover(
                 },
             )?;
             warnings.extend(sep_resp.warnings);
+            let sep_detail = format!("BS-RoFormer ({}) -> {}", sep_resp.model_used, sep_resp.vocal_path);
+            let sep_ms = t_sep.elapsed().as_millis() as u64;
+            emit("stem_separation", "completed", 0.85, sep_detail.clone(), sep_ms);
             steps.push(AutonomousStepReport {
                 stage: "stem_separation".to_string(),
                 status: AutonomousStageStatus::Completed,
-                detail: format!("BS-RoFormer ({}) -> {}", sep_resp.model_used, sep_resp.vocal_path),
-                elapsed_ms: t_sep.elapsed().as_millis() as u64,
+                detail: sep_detail,
+                elapsed_ms: sep_ms,
             });
             (sep_resp.vocal_path, sep_resp.backing_path, sep_resp.model_used)
         } else if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
@@ -2011,11 +2153,13 @@ pub fn execute_autonomous_cover(
             let b_path = sep_dir.join("backing_preview_dsp.wav");
             export_wav(&sep.vocal, &v_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
             export_wav(&sep.backing, &b_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+            let sep_ms = t_sep.elapsed().as_millis() as u64;
+            emit("stem_separation", "degraded", 0.85, warn.clone(), sep_ms);
             steps.push(AutonomousStepReport {
                 stage: "stem_separation".to_string(),
                 status: AutonomousStageStatus::Degraded,
                 detail: warn,
-                elapsed_ms: t_sep.elapsed().as_millis() as u64,
+                elapsed_ms: sep_ms,
             });
             (
                 v_path.to_string_lossy().into_owned(),
@@ -2025,6 +2169,13 @@ pub fn execute_autonomous_cover(
         };
 
     // Stage 5: Studio Neural Vocal Conversion (RMVPE + RVC v2 48k or Seed-VC)
+    emit(
+        "neural_voice_convert",
+        "running",
+        0.87,
+        format!("Running studio neural vocal conversion ({engine:?} + RMVPE)"),
+        0,
+    );
     let t_vc = Instant::now();
     let engine_supported = node_status.reachable
         && caps.as_ref().is_some_and(|c| match engine {
@@ -2040,11 +2191,13 @@ pub fn execute_autonomous_cover(
             return Err(CoreError::Other(msg));
         }
         warnings.push(msg.clone());
+        let vc_ms = t_vc.elapsed().as_millis() as u64;
+        emit("neural_voice_convert", "blocked", 0.93, msg.clone(), vc_ms);
         steps.push(AutonomousStepReport {
             stage: "neural_voice_convert".to_string(),
             status: AutonomousStageStatus::Blocked,
             detail: msg,
-            elapsed_ms: t_vc.elapsed().as_millis() as u64,
+            elapsed_ms: vc_ms,
         });
         return Ok(AutonomousCoverOutcome {
             plan,
@@ -2088,14 +2241,17 @@ pub fn execute_autonomous_cover(
         "{sep_backend} + {} ({})",
         conv_resp.engine_used, conv_resp.f0_method_used
     );
+    let vc_detail = format!(
+        "{} (f0={}) -> {}",
+        conv_resp.engine_used, conv_resp.f0_method_used, converted_vocal_path
+    );
+    let vc_ms = t_vc.elapsed().as_millis() as u64;
+    emit("neural_voice_convert", "completed", 0.93, vc_detail.clone(), vc_ms);
     steps.push(AutonomousStepReport {
         stage: "neural_voice_convert".to_string(),
         status: AutonomousStageStatus::Completed,
-        detail: format!(
-            "{} (f0={}) -> {}",
-            conv_resp.engine_used, conv_resp.f0_method_used, converted_vocal_path
-        ),
-        elapsed_ms: t_vc.elapsed().as_millis() as u64,
+        detail: vc_detail,
+        elapsed_ms: vc_ms,
     });
 
     // Stage 6: Master Mixdown (24-bit 48 kHz WAV)
@@ -2106,20 +2262,31 @@ pub fn execute_autonomous_cover(
     let converted_buf = decode_48k_stereo(Path::new(&converted_vocal_path))?;
     let frames = backing_buf.num_frames().max(converted_buf.num_frames());
     let qc_report = if req.run_post_qc {
+        emit(
+            "post_qc_inspection",
+            "running",
+            0.94,
+            "Running automatic post-conversion vocal crack QC inspection".to_string(),
+            0,
+        );
         let t_qc = Instant::now();
         let report = inspect_vocal_quality(&converted_buf);
+        let qc_detail = format!(
+            "health={:.1}/100, defects={} (ready for Mode 1 surgical neural patch)",
+            report.health_score,
+            report.defects.len()
+        );
+        let qc_ms = t_qc.elapsed().as_millis() as u64;
+        emit("post_qc_inspection", "completed", 0.96, qc_detail.clone(), qc_ms);
         steps.push(AutonomousStepReport {
             stage: "post_qc_inspection".to_string(),
             status: AutonomousStageStatus::Completed,
-            detail: format!(
-                "health={:.1}/100, defects={} (ready for Mode 1 surgical neural patch)",
-                report.health_score,
-                report.defects.len()
-            ),
-            elapsed_ms: t_qc.elapsed().as_millis() as u64,
+            detail: qc_detail,
+            elapsed_ms: qc_ms,
         });
         Some(report)
     } else {
+        emit("post_qc_inspection", "skipped", 0.96, "skipped by request".to_string(), 0);
         steps.push(AutonomousStepReport {
             stage: "post_qc_inspection".to_string(),
             status: AutonomousStageStatus::Skipped,
@@ -2134,6 +2301,13 @@ pub fn execute_autonomous_cover(
     let conv_aligned = pad_or_trim_stereo(converted_buf, frames)?;
     let silence_harmony = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, frames)?;
 
+    emit(
+        "master_mixdown",
+        "running",
+        0.97,
+        "Rendering 24-bit/48kHz studio master mixdown".to_string(),
+        0,
+    );
     let (master_buf, lufs) = render_master_offline(
         &orig_aligned,
         &conv_aligned,
@@ -2144,15 +2318,18 @@ pub fn execute_autonomous_cover(
     )?;
     let master_path = out_dir.join("master_cover.wav");
     export_wav(&master_buf, &master_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+    let mix_detail = format!(
+        "exported 24-bit/48kHz master ({:.1} LUFS) -> {}",
+        lufs,
+        master_path.display()
+    );
+    let mix_ms = t_mix.elapsed().as_millis() as u64;
+    emit("master_mixdown", "completed", 1.0, mix_detail.clone(), mix_ms);
     steps.push(AutonomousStepReport {
         stage: "master_mixdown".to_string(),
         status: AutonomousStageStatus::Completed,
-        detail: format!(
-            "exported 24-bit/48kHz master ({:.1} LUFS) -> {}",
-            lufs,
-            master_path.display()
-        ),
-        elapsed_ms: t_mix.elapsed().as_millis() as u64,
+        detail: mix_detail,
+        elapsed_ms: mix_ms,
     });
 
 
@@ -3134,6 +3311,59 @@ exit /b 0\r\n",
         )
         .expect_err("non-HTTPS non-loopback base_url must be rejected");
         assert!(err.to_string().contains("insecure"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn autonomous_cover_with_progress_emits_ordered_stage_events() {
+        let tmp = std::env::temp_dir().join(format!("veora_prog_evt_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let song_path = tmp.join("song.wav");
+        let sr = 48_000u32;
+        let buf = AudioBuffer::zeros(sr, 2, (sr / 4) as usize).unwrap();
+        export_wav(&buf, &song_path, WavBitDepth::Int24, sr).unwrap();
+
+        let out_dir = tmp.join("out");
+        let req = AutonomousCoverRequest {
+            prompt: "让未入库角色唱《TestSong》".to_string(),
+            song_audio_path: song_path.to_string_lossy().into_owned(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            character_override: None,
+            song_override: None,
+            reference_clip_path: None,
+            raw_source_paths: vec![],
+            allow_online_lookup: false,
+            allow_public_sourcing: false,
+            sourcing_config: None,
+            allow_auto_train: false,
+            train_epochs: None,
+            run_post_qc: true,
+            train_poll_interval_ms: None,
+            train_max_wait_secs: None,
+        };
+
+        let mut events = Vec::new();
+        let outcome = execute_autonomous_cover_with_progress(&req, &tmp, |e| {
+            events.push(e.clone());
+        })
+        .unwrap();
+
+        assert!(!outcome.completed);
+        assert!(events.len() >= 4, "expected at least 4 live events, got {}", events.len());
+        assert_eq!(events[0].mode, "mode3_autonomous");
+        assert_eq!(events[0].stage, "voice_hunt_waterfall");
+        assert_eq!(events[0].status, "running");
+        assert!(events.iter().any(|e| e.stage == "voice_hunt_waterfall" && e.status == "completed"));
+        assert!(events.iter().any(|e| e.stage == "neural_node_probe" && e.status == "degraded"));
+        for w in events.windows(2) {
+            assert!(
+                w[1].progress >= w[0].progress,
+                "progress must be monotonic: {} -> {}",
+                w[0].progress,
+                w[1].progress
+            );
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

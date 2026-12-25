@@ -4,23 +4,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    build_waveform_peaks, curate_dataset_files, encode_wav_window_pcm16_b64,
-    download_community_rvc_model, execute_autonomous_cover, AutonomousCoverOutcome,
-    AutonomousCoverRequest, CommunityDownloadOutcome, CommunityDownloadRequest,
-    hunt_voice_waterfall, poll_neural_train,
-    probe_neural_node,
+    build_waveform_peaks, curate_dataset_files, diagnose_neural_node, encode_wav_window_pcm16_b64,
+    download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
+    AutonomousCoverRequest, AutonomousProgressEvent, CommunityDownloadOutcome,
+    CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
     batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
     BatchAutoPatchRequest, BatchAutoPatchResult, CacheStats, CharacterAssetCard, CharacterAssetVault,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
-    HardwareStatus, LivingScene, ModelRecord, NeuralNodeConfig, NeuralNodeStatus,
-    NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator, RegisterAssetInput,
-    SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState, VideoExportRequest,
-    VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
+    HardwareStatus, LivingScene, ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig,
+    NeuralNodeStatus, NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator,
+    RegisterAssetInput, SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
+    VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
@@ -856,6 +855,7 @@ pub async fn batch_auto_patch_vocal(
 
 #[tauri::command]
 pub async fn curate_voice_dataset(
+    app: AppHandle,
     input_paths: Vec<String>,
     output_dir: String,
     voice_name: String,
@@ -863,16 +863,65 @@ pub async fn curate_voice_dataset(
     forge_vvoice: bool,
 ) -> Result<DatasetCurationOutcome, String> {
     tokio::task::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        let file_count = input_paths.len();
+        let _ = app.emit(
+            "veora://studio-progress",
+            AutonomousProgressEvent {
+                mode: "mode2_curate".to_string(),
+                stage: "dataset_curation".to_string(),
+                status: "running".to_string(),
+                progress: 0.15,
+                detail: format!("正在解码与 67-D 声纹聚类提纯 {file_count} 个原始素材 ({voice_name})"),
+                elapsed_ms: 0,
+            },
+        );
         let paths: Vec<PathBuf> = input_paths.into_iter().map(PathBuf::from).collect();
         let cfg = config.unwrap_or_default();
-        curate_dataset_files(
+        let res = curate_dataset_files(
             &paths,
             std::path::Path::new(&output_dir),
             &voice_name,
             &cfg,
             forge_vvoice,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        match &res {
+            Ok(out) => {
+                let _ = app.emit(
+                    "veora://studio-progress",
+                    AutonomousProgressEvent {
+                        mode: "mode2_curate".to_string(),
+                        stage: "dataset_curation".to_string(),
+                        status: "completed".to_string(),
+                        progress: 1.0,
+                        detail: format!(
+                            "保留 {}/{} 切片 ({:.1} s · 纯度 {:.1}%)",
+                            out.curation.accepted_slices,
+                            out.curation.candidate_slices,
+                            out.curation.accepted_duration_sec,
+                            out.curation.mean_speaker_similarity * 100.0
+                        ),
+                        elapsed_ms,
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = app.emit(
+                    "veora://studio-progress",
+                    AutonomousProgressEvent {
+                        mode: "mode2_curate".to_string(),
+                        stage: "dataset_curation".to_string(),
+                        status: "blocked".to_string(),
+                        progress: 1.0,
+                        detail: err.clone(),
+                        elapsed_ms,
+                    },
+                );
+            }
+        }
+        res
     })
     .await
     .map_err(|e| e.to_string())?
@@ -906,12 +955,16 @@ pub async fn download_community_model(
 
 #[tauri::command]
 pub async fn execute_autonomous_cover_cmd(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: AutonomousCoverRequest,
 ) -> Result<AutonomousCoverOutcome, String> {
     let data_dir = state.orch.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        execute_autonomous_cover(&request, &data_dir).map_err(|e| e.to_string())
+        execute_autonomous_cover_with_progress(&request, &data_dir, |evt| {
+            let _ = app.emit("veora://studio-progress", evt);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -954,6 +1007,26 @@ pub async fn get_neural_bridge_status(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn diagnose_neural_bridge(
+    state: State<'_, AppState>,
+    url_override: Option<String>,
+    run_synthetic_probe: Option<bool>,
+) -> Result<NeuralDiagnosticsReport, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = NeuralNodeConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        if let Some(url) = url_override {
+            if !url.trim().is_empty() {
+                cfg.endpoint_url = url.trim().to_string();
+            }
+        }
+        Ok(diagnose_neural_node(&cfg, run_synthetic_probe.unwrap_or(true)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainPollOutcome {
     pub status: NeuralTrainJobStatus,
@@ -976,13 +1049,29 @@ pub async fn configure_neural_bridge(
 
 #[tauri::command]
 pub async fn submit_neural_train_job(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: NeuralTrainRequest,
 ) -> Result<NeuralTrainJobStatus, String> {
     let data_dir = state.orch.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let cfg = NeuralNodeConfig::load(&data_dir).map_err(|e| e.to_string())?;
-        submit_neural_train(&cfg, &request).map_err(|e| e.to_string())
+        let status = submit_neural_train(&cfg, &request).map_err(|e| e.to_string())?;
+        let _ = app.emit(
+            "veora://studio-progress",
+            AutonomousProgressEvent {
+                mode: "mode2_train".to_string(),
+                stage: "remote_rvc_train".to_string(),
+                status: "running".to_string(),
+                progress: status.progress.clamp(0.0, 1.0),
+                detail: format!(
+                    "已提交任务 {} ({:?} · Epoch {}/{})",
+                    status.job_id, status.state, status.current_epoch, status.total_epochs
+                ),
+                elapsed_ms: 0,
+            },
+        );
+        Ok(status)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -990,6 +1079,7 @@ pub async fn submit_neural_train_job(
 
 #[tauri::command]
 pub async fn poll_neural_train_job(
+    app: AppHandle,
     state: State<'_, AppState>,
     job_id: String,
     aliases: Option<Vec<String>>,
@@ -1007,6 +1097,32 @@ pub async fn poll_neural_train_job(
         } else {
             None
         };
+        let evt_status = match status.state {
+            TrainJobState::Completed => "completed",
+            TrainJobState::Failed | TrainJobState::Cancelled => "blocked",
+            _ => "running",
+        };
+        let _ = app.emit(
+            "veora://studio-progress",
+            AutonomousProgressEvent {
+                mode: "mode2_train".to_string(),
+                stage: "remote_rvc_train".to_string(),
+                status: evt_status.to_string(),
+                progress: status.progress.clamp(0.0, 1.0),
+                detail: format!(
+                    "{} · {:?} · Epoch {}/{}{}",
+                    status.job_id,
+                    status.state,
+                    status.current_epoch,
+                    status.total_epochs,
+                    status
+                        .loss_g
+                        .map(|l| format!(" · loss_g={l:.2}"))
+                        .unwrap_or_default()
+                ),
+                elapsed_ms: 0,
+            },
+        );
         Ok(TrainPollOutcome {
             status,
             registered_asset,

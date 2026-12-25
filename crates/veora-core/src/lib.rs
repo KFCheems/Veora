@@ -32,18 +32,19 @@ pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
 pub use hunter::{
     download_community_rvc_model, download_public_sourcing_audio, execute_autonomous_cover,
-    hunt_voice_waterfall, parse_cover_intent, validate_hf_repo_id, AutonomousCoverOutcome,
-    AutonomousCoverRequest, AutonomousStageStatus, AutonomousStepReport, CharacterAssetCard,
-    CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
-    CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate, ModelTier,
-    PublicSourcingConfig, PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec,
-    VoiceHuntPlan, VoiceHuntRequest,
+    execute_autonomous_cover_with_progress, hunt_voice_waterfall, parse_cover_intent,
+    validate_hf_repo_id, AutonomousCoverOutcome, AutonomousCoverRequest, AutonomousProgressEvent,
+    AutonomousStageStatus, AutonomousStepReport, CharacterAssetCard, CharacterAssetVault,
+    CommunityDownloadOutcome, CommunityDownloadRequest, CommunityModelCandidate, CoverIntent,
+    HuntTier, LocalModelCandidate, ModelTier, PublicSourcingConfig, PublicSourcingOutcome,
+    RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{
-    poll_neural_train, probe_neural_node, register_trained_voice_to_vault, request_neural_convert,
-    request_neural_separate, submit_neural_train, FallbackPolicy, NeuralCapabilities,
-    NeuralConvertRequest, NeuralConvertResponse, NeuralEngineKind, NeuralNodeConfig,
+    diagnose_neural_node, poll_neural_train, probe_neural_node, register_trained_voice_to_vault,
+    request_neural_convert, request_neural_separate, submit_neural_train, DiagnosticState,
+    FallbackPolicy, NeuralCapabilities, NeuralConvertRequest, NeuralConvertResponse,
+    NeuralDiagnosticCheck, NeuralDiagnosticsReport, NeuralEngineKind, NeuralNodeConfig,
     NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest, NeuralSeparateResponse,
     NeuralTrainJobStatus, NeuralTrainRequest, TrainJobState,
 };

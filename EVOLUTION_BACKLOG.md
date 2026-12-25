@@ -20,5 +20,5 @@
 - [x] **[Red-Team / Prune] Round 16 红队压测与瘦身剪枝轮**：审查神经节点协议一致性、外部子进程安全隔离（参数注入/超时/磁盘配额）、桌面端渲染性能与全链路 RTF/RSS 复测，并修复 Windows CI 红灯。 — Round 16
 - [x] **[Mode 1 Batch Auto-Patch & Undo Stack] 多破音队列一键批量手术级重绘与撤销栈**：在 `veora-core::patch` 与桌面端 Mode 1 支持按严重度排序对多处破音窗口顺序执行神经重绘（窗口外逐比特零损伤），并提供修补快照撤销/重做与多段 A/B 对比。 — Round 17
 - [x] **[Mode 3 L1 Community Auto-Download] 社区 RVC v2 音模受控下载与自动入库**：在 `veora-core::hunter` 为 L1 社区命中（HuggingFace `.pth`/`.index`）增加带大小上限、路径安全校验与 SHA-256 记录的流式下载器并自动注册至 `CharacterAssetVault`。 — Round 18
-- [ ] **[Desktop Live Events & Node Diagnostics] 桌面端实时阶段进度流与神经节点自检探针**：通过 Tauri Event 向 Mode 2/3 前端实时推送拉源/提纯/训练/翻唱阶段进度，并在节点面板增加一键端到端能力自检诊断。
+- [x] **[Desktop Live Events & Node Diagnostics] 桌面端实时阶段进度流与神经节点自检探针**：通过 Tauri Event 向 Mode 2/3 前端实时推送拉源/提纯/训练/翻唱阶段进度，并在节点面板增加一键端到端能力自检诊断。 — Round 19
 - [ ] **[Red-Team / Prune] Round 20 红队压测与瘦身剪枝轮**：审查批量重绘内存峰值、社区下载路径穿越与磁盘配额隔离、全链路 RTF/RSS 复测与死代码零容忍审计。

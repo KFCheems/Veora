@@ -778,6 +778,35 @@ export interface NeuralNodeStatus {
   warnings: string[];
 }
 
+export type DiagnosticState = "pass" | "warn" | "fail" | "skipped";
+
+export interface NeuralDiagnosticCheck {
+  name: string;
+  state: DiagnosticState;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface NeuralDiagnosticsReport {
+  configured_url: string;
+  fallback_policy: FallbackPolicy;
+  reachable: boolean;
+  health_latency_ms: number;
+  overall_studio_ready: boolean;
+  checks: NeuralDiagnosticCheck[];
+  health: NeuralNodeHealth | null;
+  warnings: string[];
+}
+
+export interface AutonomousProgressEvent {
+  mode: string;
+  stage: string;
+  status: string;
+  progress: number;
+  detail: string;
+  elapsed_ms: number;
+}
+
 export type AutonomousStageStatus =
   | "completed"
   | "skipped"
