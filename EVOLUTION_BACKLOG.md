@@ -15,6 +15,6 @@
 - [x] **[Mode 3 Autonomous Runner] AI 一句话寻声端到端编排执行器**：在 `veora-core::hunter` 新增可执行的闭环调度器，按 L1 命中直连翻唱 / L2 零样本 Seed-VC 秒出试听 / L3 寻声→提纯→`/v1/train`→自动入库→翻唱全自动推进。 — Round 11
 - [x] **[Red-Team / Prune] Round 12 红队压测与瘦身剪枝轮**：覆盖训练轮询状态机、局部神经重绘窗口对齐精度、全链路 RTF/内存复测与死代码零容忍审计。 — Round 12
 - [x] **[Neural Worker Reference] 录音棚级 GPU 神经推理节点标准实现（BS-RoFormer + RMVPE + RVC v2 48k / Seed-VC + `/v1/train`）**：在 `services/neural-node` 提供与 `veora-core::neural_bridge` 100% 协议对齐的可部署 GPU 推理/训练节点服务与健康探针测试，确保零配置对接 Veora 纯 Rust 客户端。 — Round 13
-- [ ] **[Mode 1 Interactive Waveform & A/B Audition] 破音波形可视化标红与局部修补前后 A/B 盲听对比**：在桌面端 Mode 1 面板接入干声波形峰值渲染、破音区间红色高亮点击定位，以及局部神经重绘前/后即时切换试听。
+- [x] **[Mode 1 Interactive Waveform & A/B Audition] 破音波形可视化标红与局部修补前后 A/B 盲听对比**：在桌面端 Mode 1 面板接入干声波形峰值渲染、破音区间红色高亮点击定位，以及局部神经重绘前/后即时切换试听。 — Round 14
 - [ ] **[Mode 3 L3 Public Sourcing Downloader] 全网公开音源自动抓取执行器**：在 `veora-core::hunter` 为 L3 寻声计划增加受控的 `yt-dlp` 公开干声/角色歌自动下载与时长预算控制，真正打通无素材前提下的“一句话全自动拉源→提纯→训练→翻唱”。
 - [ ] **[Red-Team / Prune] Round 16 红队压测与瘦身剪枝轮**：审查神经节点协议一致性、外部子进程安全隔离（参数注入/超时/磁盘配额）、桌面端渲染性能与全链路 RTF/RSS 复测。

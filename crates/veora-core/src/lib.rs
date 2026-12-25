@@ -51,7 +51,7 @@ pub use patch::{
 pub use scene::*;
 pub use types::*;
 pub use video::{render_music_video, VideoExportRequest, VideoExportResult};
-pub use waveform::build_waveform_peaks;
+pub use waveform::{build_waveform_peaks, encode_wav_window_pcm16_b64};
 
 /// Detect native SIMD acceleration profile at compile/runtime.
 pub fn native_simd_profile() -> String {

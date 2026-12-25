@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 13,
+  "round_count": 14,
   "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T15:32:00Z",
+  "last_updated_utc": "2026-12-25T15:57:09Z",
   "baseline": {
-    "workspace_tests_passed": 57,
+    "workspace_tests_passed": 59,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
     "desktop_vite_build_ms": 709,
@@ -28,6 +28,7 @@
     "R10: Mode 1 Surgical Neural Patch (surgical_patch_vocal_buffer_with_node dispatches ±1.5s crack context window to /v1/convert with GCC-PHAT sub-sample alignment, Hann crossfade, bit-exact outside-window preservation, StrictStudio fail-closed, CLI --model/--index/--ref & Desktop Mode 1 model picker)",
     "R11: Mode 3 Autonomous Runner (execute_autonomous_cover end-to-end L1 RVC v2 / L2 Seed-VC zero-shot / L3 curate->/v1/train->vault->cover + automatic post-QC handoff to Mode 1 across Core, CLI veora hunt --song-audio, Tauri IPC & Desktop UI)",
     "R12: Red-Team & Prune (eliminated NaN/Inf clamp panic in surgical patch, verified +37-sample GCC-PHAT realignment <2 samples, strict ASCII allowlist for /v1/train job_id against HTTP smuggling, bounded 3-retry transient 503 recovery & zero-copy stereo mixdown in Mode 3 autonomous runner)",
-    "R13: Reference Studio GPU Neural Node (zero-dep services/neural-node/server.py implementing GET /health, POST /v1/separate, POST /v1/convert, POST/GET /v1/train with Bearer auth, shell-free argv templating, honest HTTP 503 fail-closed, stdlib unittest & Rust cross-process contract test)"
+    "R13: Reference Studio GPU Neural Node (zero-dep services/neural-node/server.py implementing GET /health, POST /v1/separate, POST /v1/convert, POST/GET /v1/train with Bearer auth, shell-free argv templating, honest HTTP 503 fail-closed, stdlib unittest & Rust cross-process contract test)",
+    "R14: Mode 1 Interactive Defect Waveform & Seamless A/B Blind Audition (veora-core::waveform::encode_wav_window_pcm16_b64 + Tauri get_audio_waveform_peaks/read_audio_window_wav_b64 + high-DPI Canvas waveform with red defect bands, click-to-seek repair window, and Web Audio API instant A/B & blind X/Y audition with reveal)"
   ]
 }

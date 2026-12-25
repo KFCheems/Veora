@@ -8,7 +8,8 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    curate_dataset_files, execute_autonomous_cover, AutonomousCoverOutcome, AutonomousCoverRequest, hunt_voice_waterfall, poll_neural_train,
+    build_waveform_peaks, curate_dataset_files, encode_wav_window_pcm16_b64,
+    execute_autonomous_cover, AutonomousCoverOutcome, AutonomousCoverRequest, hunt_voice_waterfall, poll_neural_train,
     probe_neural_node,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, CacheStats, CharacterAssetCard, CharacterAssetVault,
@@ -732,6 +733,41 @@ pub async fn inspect_vocal_qc(audio_path: String) -> Result<VocalQualityReport, 
         let audio = decode_audio_file(std::path::Path::new(&audio_path))
             .map_err(|e| e.to_string())?;
         Ok(inspect_vocal_quality(&audio))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_audio_waveform_peaks(
+    audio_path: String,
+    num_bins: Option<usize>,
+) -> Result<veora_core::WaveformPeaks, String> {
+    tokio::task::spawn_blocking(move || {
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        Ok(build_waveform_peaks(&audio, num_bins.unwrap_or(480).clamp(64, 2048)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_audio_window_wav_b64(
+    audio_path: String,
+    start_sec: f32,
+    end_sec: f32,
+    pad_sec: Option<f32>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        Ok(encode_wav_window_pcm16_b64(
+            &audio,
+            start_sec,
+            end_sec,
+            pad_sec.unwrap_or(1.0),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?

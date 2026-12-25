@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -32,6 +32,7 @@ import type {
   VocalQualityReport,
   AutonomousCoverOutcome,
   VoiceHuntPlan,
+  WaveformPeaks,
 } from "../types";
 
 export type StudioModeTab = "qc_patch" | "curate" | "hunter";
@@ -81,6 +82,22 @@ export function ThreeModeStudioDrawer({
   const [selectedDefectId, setSelectedDefectId] = useState<number | null>(null);
   const [patchBusy, setPatchBusy] = useState(false);
   const [patchResult, setPatchResult] = useState<SurgicalPatchResult | null>(null);
+  const [patchedOutPath, setPatchedOutPath] = useState<string>("");
+  const [vocalPeaks, setVocalPeaks] = useState<WaveformPeaks | null>(null);
+  const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const abSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const abBuffersRef = useRef<{ a: AudioBuffer | null; b: AudioBuffer | null; startedAt: number; offset: number }>({
+    a: null,
+    b: null,
+    startedAt: 0,
+    offset: 0,
+  });
+  const [abPlaying, setAbPlaying] = useState<"a" | "b" | null>(null);
+  const [abBlind, setAbBlind] = useState(false);
+  const [abBlindSwap, setAbBlindSwap] = useState(false);
+  const [abRevealed, setAbRevealed] = useState(false);
+  const [abLoading, setAbLoading] = useState(false);
   const [patchReq, setPatchReq] = useState<SurgicalPatchRequest>({
     start_sec: 0,
     end_sec: 0.5,
@@ -186,6 +203,165 @@ export function ThreeModeStudioDrawer({
     refreshNodeStatus();
   }, [refreshVault, refreshNodeStatus]);
 
+  const stopAbPlayback = useCallback(() => {
+    try {
+      abSourceRef.current?.stop();
+    } catch {
+      // already stopped
+    }
+    abSourceRef.current = null;
+    setAbPlaying(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopAbPlayback();
+      audioCtxRef.current?.close().catch(() => undefined);
+    };
+  }, [stopAbPlayback]);
+
+  // High-DPI Interactive Defect Waveform Canvas renderer
+  useEffect(() => {
+    const canvas = waveCanvasRef.current;
+    if (!canvas || !qcReport) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(240, canvas.clientWidth || 420);
+    const cssH = 74;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    // Background & center axis
+    ctx.fillStyle = "rgba(8, 13, 18, 0.9)";
+    ctx.fillRect(0, 0, cssW, cssH);
+    ctx.strokeStyle = "rgba(125, 255, 176, 0.14)";
+    ctx.beginPath();
+    ctx.moveTo(0, cssH / 2);
+    ctx.lineTo(cssW, cssH / 2);
+    ctx.stroke();
+
+    const dur = Math.max(0.01, qcReport.duration_sec);
+
+    // Waveform peak bars
+    if (vocalPeaks && vocalPeaks.num_bins > 0) {
+      const bins = vocalPeaks.num_bins;
+      const barW = Math.max(1, cssW / bins);
+      ctx.fillStyle = "rgba(92, 225, 230, 0.68)";
+      for (let b = 0; b < bins; b++) {
+        const mn = vocalPeaks.min_max[b * 2] ?? 0;
+        const mx = vocalPeaks.min_max[b * 2 + 1] ?? 0;
+        const x = (b / bins) * cssW;
+        const yTop = (1 - mx) * (cssH * 0.44) + cssH * 0.06;
+        const yBot = (1 - mn) * (cssH * 0.44) + cssH * 0.06;
+        ctx.fillRect(x, yTop, barW, Math.max(1.2, yBot - yTop));
+      }
+    }
+
+    // Defect red/amber overlay bands
+    for (const d of qcReport.defects) {
+      const x0 = (d.start_sec / dur) * cssW;
+      const w = Math.max(3, ((d.end_sec - d.start_sec) / dur) * cssW);
+      const isSel = selectedDefectId === d.id;
+      ctx.fillStyle =
+        d.kind === "sibilance_spike"
+          ? isSel
+            ? "rgba(251, 191, 36, 0.55)"
+            : "rgba(251, 191, 36, 0.32)"
+          : isSel
+          ? "rgba(239, 91, 91, 0.58)"
+          : "rgba(239, 91, 91, 0.34)";
+      ctx.fillRect(x0, 0, w, cssH);
+    }
+
+    // Active surgical patch window bracket (neon green)
+    const px0 = (Math.max(0, patchReq.start_sec) / dur) * cssW;
+    const px1 = (Math.min(dur, patchReq.end_sec) / dur) * cssW;
+    ctx.fillStyle = "rgba(125, 255, 176, 0.14)";
+    ctx.fillRect(px0, 0, Math.max(2, px1 - px0), cssH);
+    ctx.strokeStyle = "#7dffb0";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(px0 + 0.5, 1, Math.max(2, px1 - px0) - 1, cssH - 2);
+  }, [qcReport, vocalPeaks, selectedDefectId, patchReq.start_sec, patchReq.end_sec]);
+
+  const decodeB64Wav = async (ctx: AudioContext, b64: string): Promise<AudioBuffer> => {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return ctx.decodeAudioData(bytes.buffer.slice(0));
+  };
+
+  const playAbSide = async (side: "a" | "b") => {
+    if (!vocalPath.trim() || !patchedOutPath.trim()) return;
+    const realSide: "a" | "b" = abBlind && abBlindSwap ? (side === "a" ? "b" : "a") : side;
+    if (!audioCtxRef.current) {
+      audioCtxRef.current = new AudioContext();
+    }
+    const ctx = audioCtxRef.current;
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+
+    // Lazy-load ±1.0s window WAV slices for instant A/B switching
+    if (!abBuffersRef.current.a || !abBuffersRef.current.b) {
+      setAbLoading(true);
+      try {
+        const [aB64, bB64] = await Promise.all([
+          invoke<string>("read_audio_window_wav_b64", {
+            audioPath: vocalPath,
+            startSec: patchReq.start_sec,
+            endSec: patchReq.end_sec,
+            padSec: 1.0,
+          }),
+          invoke<string>("read_audio_window_wav_b64", {
+            audioPath: patchedOutPath,
+            startSec: patchReq.start_sec,
+            endSec: patchReq.end_sec,
+            padSec: 1.0,
+          }),
+        ]);
+        abBuffersRef.current.a = await decodeB64Wav(ctx, aB64);
+        abBuffersRef.current.b = await decodeB64Wav(ctx, bB64);
+      } catch (e) {
+        onToast(`载入 A/B 试听片段失败: ${e}`, true);
+        setAbLoading(false);
+        return;
+      } finally {
+        setAbLoading(false);
+      }
+    }
+
+    const buf = realSide === "a" ? abBuffersRef.current.a : abBuffersRef.current.b;
+    if (!buf) return;
+
+    // Seamless offset handoff when switching mid-playback!
+    let offset = 0;
+    if (abPlaying !== null) {
+      const elapsed = ctx.currentTime - abBuffersRef.current.startedAt;
+      offset = (abBuffersRef.current.offset + elapsed) % Math.max(0.05, buf.duration);
+    }
+    stopAbPlayback();
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.onended = () => {
+      if (abSourceRef.current === src) {
+        abSourceRef.current = null;
+        setAbPlaying(null);
+      }
+    };
+    abBuffersRef.current.startedAt = ctx.currentTime;
+    abBuffersRef.current.offset = offset;
+    abSourceRef.current = src;
+    setAbPlaying(side);
+    src.start(0, offset);
+  };
+
   const selectDefect = (d: VocalDefect) => {
     setSelectedDefectId(d.id);
     setPatchReq((prev) => ({
@@ -206,8 +382,14 @@ export function ThreeModeStudioDrawer({
     setQcBusy(true);
     setPatchResult(null);
     try {
-      const report = await invoke<VocalQualityReport>("inspect_vocal_qc", { audioPath: p });
+      const [report, peaks] = await Promise.all([
+        invoke<VocalQualityReport>("inspect_vocal_qc", { audioPath: p }),
+        invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: p, numBins: 480 }).catch(() => null),
+      ]);
       setQcReport(report);
+      setVocalPeaks(peaks);
+      stopAbPlayback();
+      abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
       if (report.defects.length > 0) {
         selectDefect(report.defects[0]);
       } else {
@@ -254,7 +436,11 @@ export function ThreeModeStudioDrawer({
         voiceCapsulePath: capsulePath.trim() ? capsulePath.trim() : null,
       });
       setPatchResult(res);
+      setPatchedOutPath(outPath);
       setQcReport(res.after);
+      stopAbPlayback();
+      abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbRevealed(false);
       onToast(
         `局部精修已导出：健康度 ${res.before.health_score.toFixed(1)} → ${res.after.health_score.toFixed(1)}`
       );
@@ -590,21 +776,41 @@ export function ThreeModeStudioDrawer({
                     </div>
                   </div>
 
-                  <div className="tm-timeline" title="点击红色/橙色异常区间定位局部精修窗口">
-                    {qcReport.defects.map((d) => {
-                      const dur = Math.max(0.01, qcReport.duration_sec);
-                      const leftPct = (d.start_sec / dur) * 100;
-                      const widthPct = Math.max(1.2, ((d.end_sec - d.start_sec) / dur) * 100);
-                      return (
-                        <button
-                          key={d.id}
-                          className={`tm-defect-marker ${d.kind} ${selectedDefectId === d.id ? "selected" : ""}`}
-                          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                          title={`#${d.id} ${DEFECT_LABEL[d.kind]} (${fmtSec(d.start_sec)} - ${fmtSec(d.end_sec)})`}
-                          onClick={() => selectDefect(d)}
-                        />
-                      );
-                    })}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <canvas
+                      ref={waveCanvasRef}
+                      style={{
+                        width: "100%",
+                        height: 74,
+                        borderRadius: 6,
+                        cursor: "crosshair",
+                        border: "1px solid var(--line-subtle)",
+                        display: "block",
+                      }}
+                      title="点击波形定位精修窗口；点击红/橙色破音高亮区间自动填充建议修复参数"
+                      onClick={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                        const clickSec = ratio * qcReport.duration_sec;
+                        const hit = qcReport.defects.find(
+                          (d) => clickSec >= d.start_sec - 0.15 && clickSec <= d.end_sec + 0.15
+                        );
+                        if (hit) {
+                          selectDefect(hit);
+                        } else {
+                          setSelectedDefectId(null);
+                          setPatchReq((prev) => ({
+                            ...prev,
+                            start_sec: Number(Math.max(0, clickSec - 0.4).toFixed(3)),
+                            end_sec: Number(Math.min(qcReport.duration_sec, clickSec + 0.4).toFixed(3)),
+                          }));
+                        }
+                      }}
+                    />
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "var(--ink-muted)" }}>
+                      <span>青色：干声峰值 · 红/橙：破音/齿音标红 · 绿框：当前精修窗</span>
+                      <span className="mono">{fmtSec(patchReq.start_sec)} – {fmtSec(patchReq.end_sec)}</span>
+                    </div>
                   </div>
 
                   {qcReport.defects.length > 0 ? (
@@ -763,11 +969,53 @@ export function ThreeModeStudioDrawer({
               </button>
 
               {patchResult && (
-                <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                  局部重绘引擎：<span className="mono">{patchResult.backend_used}</span> · 健康度{" "}
-                  <span className="mono">
-                    {patchResult.before.health_score.toFixed(1)} → {patchResult.after.health_score.toFixed(1)}
-                  </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                    局部重绘引擎：<span className="mono">{patchResult.backend_used}</span> · 健康度{" "}
+                    <span className="mono">
+                      {patchResult.before.health_score.toFixed(1)} → {patchResult.after.health_score.toFixed(1)}
+                    </span>
+                  </div>
+                  {patchedOutPath && (
+                    <div className="tm-row" style={{ fontSize: 11 }}>
+                      <button
+                        className={abPlaying === "a" ? "cta-cyan" : ""}
+                        onClick={() => playAbSide("a")}
+                        disabled={abLoading}
+                      >
+                        {abBlind && !abRevealed ? "试听 X" : "试听 A (修补前)"}
+                      </button>
+                      <button
+                        className={abPlaying === "b" ? "cta-cyan" : ""}
+                        onClick={() => playAbSide("b")}
+                        disabled={abLoading}
+                      >
+                        {abBlind && !abRevealed ? "试听 Y" : "试听 B (修补后)"}
+                      </button>
+                      {abPlaying && <button onClick={stopAbPlayback}>停止</button>}
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <input
+                          type="checkbox"
+                          checked={abBlind}
+                          onChange={(e) => {
+                            const on = e.target.checked;
+                            setAbBlind(on);
+                            setAbRevealed(false);
+                            if (on) setAbBlindSwap(Math.random() >= 0.5);
+                          }}
+                        />
+                        盲听 X/Y
+                      </label>
+                      {abBlind && !abRevealed && (
+                        <button onClick={() => setAbRevealed(true)}>揭晓</button>
+                      )}
+                      {abBlind && abRevealed && (
+                        <span className="mono" style={{ color: "#7dffb0" }}>
+                          X={abBlindSwap ? "修补后" : "修补前"} / Y={abBlindSwap ? "修补前" : "修补后"}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -105,6 +105,8 @@ pub fn run() {
             commands::export_living_scene_audio,
             commands::export_living_scene_video,
             commands::inspect_vocal_qc,
+            commands::get_audio_waveform_peaks,
+            commands::read_audio_window_wav_b64,
             commands::patch_vocal_window,
             commands::curate_voice_dataset,
             commands::hunt_voice_for_prompt,
