@@ -19,6 +19,7 @@ pub mod mixer;
 pub mod morph;
 pub mod phrase;
 pub mod pitch;
+pub mod qc;
 pub mod resampler;
 pub mod reverb;
 pub mod scene_mixer;
@@ -50,6 +51,10 @@ pub use mixer::{
 pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, MusicalMode, PhraseSegment};
 pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
+pub use qc::{
+    apply_local_dsp_patch, inspect_vocal_quality, splice_patched_window, DefectCounts, DefectKind,
+    SuggestedPatch, SurgicalPatchParams, VocalDefect, VocalQualityReport,
+};
 pub use resampler::{resample_buffer, PolyphaseSincResampler};
 pub use reverb::{HadamardFdnReverb, ReverbParams};
 pub use scene_mixer::{

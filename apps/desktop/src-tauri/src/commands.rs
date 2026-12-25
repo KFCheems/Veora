@@ -8,13 +8,15 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    render_music_video, CacheStats, DirectionOutcome, ExportRequest, ExportResult,
-    GestureKeyframe, HardwareStatus, LivingScene, ModelRecord, PipelineOrchestrator,
-    SceneDirector, VideoExportRequest, VideoExportResult,
+    render_music_video, surgical_patch_vocal_buffer, CacheStats, DirectionOutcome, ExportRequest,
+    ExportResult, GestureKeyframe, HardwareStatus, LivingScene, ModelRecord, PipelineOrchestrator,
+    SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, VideoExportRequest,
+    VideoExportResult,
 };
 use veora_dsp::{
-    AcousticVenueParams, ChoreographyMode, ExpressionParams, HarmonyRole, SceneMonitorMode,
-    StagePosition,
+    decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
+    ExpressionParams, HarmonyRole, SceneMonitorMode, StagePosition, VocalQualityReport,
+    WavBitDepth,
 };
 use veora_nn::DistillationReport;
 
@@ -717,4 +719,47 @@ pub async fn export_living_scene_video(
         .map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&tmp_wav);
     res
+}
+
+#[tauri::command]
+pub async fn inspect_vocal_qc(audio_path: String) -> Result<VocalQualityReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        Ok(inspect_vocal_quality(&audio))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn patch_vocal_window(
+    audio_path: String,
+    output_path: String,
+    request: SurgicalPatchRequest,
+    voice_capsule_path: Option<String>,
+) -> Result<SurgicalPatchResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        let capsule = match voice_capsule_path {
+            Some(ref p) if !p.trim().is_empty() => Some(
+                veora_nn::VoiceDnaCapsule::load_from_file(std::path::Path::new(p))
+                    .map_err(|e| e.to_string())?,
+            ),
+            _ => None,
+        };
+        let (patched, result) = surgical_patch_vocal_buffer(&audio, &request, capsule.as_ref())
+            .map_err(|e| e.to_string())?;
+        export_wav(
+            &patched,
+            std::path::Path::new(&output_path),
+            WavBitDepth::Int24,
+            patched.sample_rate,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

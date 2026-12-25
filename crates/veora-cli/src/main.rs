@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    default_data_dir, native_simd_profile, ExportRequest, PipelineConfig, PipelineOrchestrator,
-    SceneDirector, VoiceTargetConfig,
+    default_data_dir, native_simd_profile, surgical_patch_vocal_buffer, ExportRequest,
+    PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest, VoiceTargetConfig,
 };
-use veora_dsp::{decode_audio_file, AcousticVenueParams, ExportBitDepth, VenuePreset};
+use veora_dsp::{
+    decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ExportBitDepth,
+    VenuePreset, WavBitDepth,
+};
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {
@@ -40,6 +43,8 @@ USAGE:
   veora direct (--song <audio> | --demo | --void) [OPTIONS]
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
   veora inspect <file.vvoice | file.safetensors>
+  veora inspect-qc --vocal <audio> [--json]
+  veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
   veora produce --song <audio> [--voice <voice.vvoice|vocal.wav>] [OPTIONS]
   veora --version
 
@@ -93,6 +98,8 @@ async fn main() {
         }
         "forge" => run_forge(&args),
         "inspect" => run_inspect(&args),
+        "inspect-qc" => run_inspect_qc(&args),
+        "patch" => run_patch(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
         _ => {
@@ -395,4 +402,158 @@ async fn run_produce(args: &[String]) {
         "Pure-native cover exported: {} ({:.2} LUFS | {:.2} dBTP | {} stems)",
         res.master_path, res.integrated_lufs, res.true_peak_dbtp, res.stem_paths.len()
     );
+}
+
+fn run_inspect_qc(args: &[String]) {
+    let vocal_path = parse_arg(args, "--vocal")
+        .or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned())
+        .unwrap_or_else(|| {
+            print_usage();
+            std::process::exit(1);
+        });
+    let as_json = args.iter().any(|a| a == "--json");
+
+    let audio = decode_audio_file(Path::new(&vocal_path)).unwrap_or_else(|e| {
+        eprintln!("Failed to decode {}: {e}", vocal_path);
+        std::process::exit(1);
+    });
+    let report = inspect_vocal_quality(&audio);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize qc report")
+        );
+        return;
+    }
+
+    println!(
+        "[Veora QC] {} | {:.2}s | Health: {:.1}/100 | Voiced: {:.1}% | Peak: {:.2} dBFS",
+        vocal_path,
+        report.duration_sec,
+        report.health_score,
+        report.voiced_ratio * 100.0,
+        report.peak_dbfs
+    );
+    println!(
+        "  Defects: {} total (octave_jumps={}, hard_clips={}, sibilance_spikes={}, voicing_dropouts={})",
+        report.defect_counts.total(),
+        report.defect_counts.octave_jumps,
+        report.defect_counts.hard_clips,
+        report.defect_counts.sibilance_spikes,
+        report.defect_counts.voicing_dropouts
+    );
+    for d in report.defects.iter().take(20) {
+        println!(
+            "  #{:<2} [{:>6.2}s - {:>6.2}s] sev={:.2} {:?}: {} | suggest: pitch={:+.1}st deess={:.2} declip={:.2} gain={:+.1}dB",
+            d.id,
+            d.start_sec,
+            d.end_sec,
+            d.severity,
+            d.kind,
+            d.summary,
+            d.suggested_patch.pitch_shift_semitones,
+            d.suggested_patch.deess_amount,
+            d.suggested_patch.declip_strength,
+            d.suggested_patch.gain_db
+        );
+    }
+    if report.defects.len() > 20 {
+        println!(
+            "  ... and {} more (pass --json for full list)",
+            report.defects.len() - 20
+        );
+    }
+}
+
+fn run_patch(args: &[String]) {
+    let vocal_path = parse_arg(args, "--vocal").unwrap_or_else(|| {
+        print_usage();
+        std::process::exit(1);
+    });
+    let start_sec: f32 = parse_arg(args, "--start")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            eprintln!("Missing or invalid --start <sec>");
+            std::process::exit(1);
+        });
+    let end_sec: f32 = parse_arg(args, "--end")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            eprintln!("Missing or invalid --end <sec>");
+            std::process::exit(1);
+        });
+    let output_path = parse_arg(args, "--output").unwrap_or_else(|| {
+        eprintln!("Missing --output <out.wav>");
+        std::process::exit(1);
+    });
+
+    let audio = decode_audio_file(Path::new(&vocal_path)).unwrap_or_else(|e| {
+        eprintln!("Failed to decode {}: {e}", vocal_path);
+        std::process::exit(1);
+    });
+
+    let capsule = parse_arg(args, "--voice").map(|vp| {
+        VoiceDnaCapsule::load_from_file(Path::new(&vp)).unwrap_or_else(|e| {
+            eprintln!("Failed to load .vvoice capsule {}: {e}", vp);
+            std::process::exit(1);
+        })
+    });
+
+    let req = SurgicalPatchRequest {
+        start_sec,
+        end_sec,
+        crossfade_ms: parse_arg(args, "--crossfade-ms")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(80.0),
+        pitch_shift_semitones: parse_arg(args, "--pitch")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        deess_amount: parse_arg(args, "--deess")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        declip_strength: parse_arg(args, "--declip")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        gain_db: parse_arg(args, "--gain-db")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        resynth_with_voice: capsule.is_some(),
+        protect: parse_arg(args, "--protect")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.42),
+        formant_shift: parse_arg(args, "--formant-shift")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0),
+    };
+
+    let (patched, result) = surgical_patch_vocal_buffer(&audio, &req, capsule.as_ref())
+        .unwrap_or_else(|e| {
+            eprintln!("Surgical patch failed: {e}");
+            std::process::exit(1);
+        });
+
+    export_wav(
+        &patched,
+        Path::new(&output_path),
+        WavBitDepth::Int24,
+        patched.sample_rate,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Failed to write {}: {e}", output_path);
+        std::process::exit(1);
+    });
+
+    println!(
+        "[Veora Patch] [{:.2}s - {:.2}s] -> {} | Health: {:.1} -> {:.1} | Defects: {} -> {}",
+        result.patched_start_sec,
+        result.patched_end_sec,
+        output_path,
+        result.before.health_score,
+        result.after.health_score,
+        result.before.defect_counts.total(),
+        result.after.defect_counts.total()
+    );
+    for w in &result.warnings {
+        println!("  [WARN] {w}");
+    }
 }
