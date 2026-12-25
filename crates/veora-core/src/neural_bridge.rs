@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::CoreError;
 
 const CONFIG_FILENAME: &str = "neural_bridge.json";
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +173,11 @@ struct ParsedHttpUrl {
 }
 
 fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, CoreError> {
+    if raw.contains('\r') || raw.contains('\n') {
+        return Err(CoreError::Other(
+            "neural node URL must not contain CR/LF characters".to_string(),
+        ));
+    }
     let trimmed = raw.trim().trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("http://")
@@ -217,9 +223,10 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, CoreError> {
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut saw_terminator = false;
     while pos < raw.len() {
         let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err(CoreError::Other("truncated chunked HTTP header".to_string()));
         };
         let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
             .map_err(|e| CoreError::Other(format!("invalid chunk header: {e}")))?;
@@ -228,13 +235,34 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
             .map_err(|e| CoreError::Other(format!("invalid chunk size '{hex}': {e}")))?;
         pos += rel_crlf + 2;
         if chunk_len == 0 {
+            saw_terminator = true;
             break;
         }
-        if pos + chunk_len > raw.len() {
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| CoreError::Other("chunked HTTP size overflow".to_string()))?;
+        let next_pos = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| CoreError::Other("chunked HTTP framing overflow".to_string()))?;
+        if chunk_end > raw.len() {
             return Err(CoreError::Other("truncated chunked HTTP response".to_string()));
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(CoreError::Other(format!(
+                "chunked HTTP response exceeds {} byte safety cap",
+                MAX_HTTP_RESPONSE_BYTES
+            )));
+        }
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        if next_pos <= raw.len() && &raw[chunk_end..next_pos] != b"\r\n" {
+            return Err(CoreError::Other("malformed chunked HTTP terminator".to_string()));
+        }
+        pos = next_pos;
+    }
+    if !saw_terminator {
+        return Err(CoreError::Other(
+            "chunked HTTP response missing zero-length terminator".to_string(),
+        ));
     }
     Ok(out)
 }
@@ -274,6 +302,11 @@ fn http_json_request(
         "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
     if let Some(ref tok) = cfg.api_token {
+        if tok.contains('\r') || tok.contains('\n') {
+            return Err(CoreError::Other(
+                "neural node API token must not contain CR/LF characters".to_string(),
+            ));
+        }
         if !tok.trim().is_empty() {
             req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
         }
@@ -291,7 +324,14 @@ fn http_json_request(
     stream.flush()?;
 
     let mut raw_resp = Vec::new();
-    stream.read_to_end(&mut raw_resp)?;
+    let mut limited = stream.take((MAX_HTTP_RESPONSE_BYTES as u64) + 1);
+    limited.read_to_end(&mut raw_resp)?;
+    if raw_resp.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(CoreError::Other(format!(
+            "neural node HTTP response exceeded {} byte safety cap",
+            MAX_HTTP_RESPONSE_BYTES
+        )));
+    }
 
     let header_end = raw_resp
         .windows(4)
@@ -626,5 +666,33 @@ mod tests {
         assert_eq!(loaded.endpoint_url, "http://100.64.0.12:18480");
         assert_eq!(loaded.fallback_policy, FallbackPolicy::StrictStudio);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_chunked_decoding_overflow_and_crlf_injection_hardening() {
+        let valid = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(valid).unwrap(), b"hello world");
+
+        // Overflowing 64-bit chunk length must error cleanly, never panic
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
+        // Truncated chunk without zero terminator must error
+        assert!(decode_chunked_body(b"5\r\nhello\r\n").is_err());
+        // CRLF injection in URL or Bearer token must be rejected
+        assert!(parse_http_url("http://127.0.0.1:18480\r\nX-Injected: 1").is_err());
+        let bad_tok_cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:18480".into(),
+            api_token: Some("tok\r\nX-Evil: 1".into()),
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        assert!(request_neural_separate(
+            &bad_tok_cfg,
+            &NeuralSeparateRequest {
+                input_wav_path: "/tmp/a.wav".into(),
+                output_dir: "/tmp".into(),
+                model: "bs-roformer".into(),
+            }
+        )
+        .is_err());
     }
 }

@@ -29,7 +29,8 @@ use crate::models::ModelManager;
 use crate::native_simd_profile;
 use crate::neural_bridge::{
     probe_neural_node, request_neural_convert, request_neural_separate, FallbackPolicy,
-    NeuralConvertRequest, NeuralEngineKind, NeuralNodeConfig, NeuralSeparateRequest,
+    NeuralConvertRequest, NeuralEngineKind, NeuralNodeConfig, NeuralNodeStatus,
+    NeuralSeparateRequest,
 };
 use crate::types::{
     CacheStats, CrashRecoveryInfo, ExportRequest, ExportResult, HardwareStatus, PipelineConfig,
@@ -82,6 +83,14 @@ struct MixMasterManifest {
 }
 
 type PitchComputeResult = (Vec<f32>, Vec<f32>, Option<f32>, bool);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn stage_degradation_warnings(stage: StageId, backend: &str) -> Vec<String> {
     match stage {
@@ -470,11 +479,32 @@ impl PipelineOrchestrator {
         let ingest_buf = self.blobs.get_buffer(&ingest_hash)?;
         emit_done(StageId::Ingest, true, 0, "vblob-cache", "48 kHz cleaned source ready");
 
-        // Stage 1: Native Dual-Res Stem Separation
+        // Probe configured studio neural node ONCE per DAG run so Stage 1 & Stage 4 share the
+        // exact same live capability snapshot and cache fingerprints reflect the active tier.
+        let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
+        let node_status = probe_neural_node(&node_cfg);
+        let sep_tier_key = if node_status.reachable
+            && node_status
+                .health
+                .as_ref()
+                .is_some_and(|h| h.capabilities.bs_roformer)
+        {
+            "neural:bs-roformer"
+        } else {
+            if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                return Err(CoreError::Other(format!(
+                    "StrictStudio blocked preview DSP separation: studio neural node {} is unavailable or lacks BS-RoFormer.",
+                    node_cfg.endpoint_url
+                )));
+            }
+            "preview:native-dualres-hpss-wiener"
+        };
+
+        // Stage 1: Studio BS-RoFormer or Native Dual-Res Stem Separation
         self.check_cancelled()?;
         self.db
             .record_job_state(job_id, &pid, "running", StageId::Separate.as_str())?;
-        let sep_fp = Self::sha256_str(&["separate", &ingest_hash, "native-dualres-hpss-wiener"]);
+        let sep_fp = Self::sha256_str(&["separate", &ingest_hash, sep_tier_key]);
         let (raw_vocal, backing, raw_vocal_hash, backing_hash, sep_hit, sep_backend) =
             if let Some(cp) = self.db.get_checkpoint(&pid, StageId::Separate.as_str())? {
                 if cp.input_fingerprint == sep_fp {
@@ -486,19 +516,19 @@ impl PipelineOrchestrator {
                             emit_done(StageId::Separate, true, 0, &cp.backend_used, "命中分离缓存");
                             (vb, bb, m.raw_vocal_blob, m.backing_blob, true, cp.backend_used)
                         } else {
-                            let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                            let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
                             (v, b, vh, bh, false, be)
                         }
                     } else {
-                        let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                        let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
                         (v, b, vh, bh, false, be)
                     }
                 } else {
-                    let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                    let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
                     (v, b, vh, bh, false, be)
                 }
             } else {
-                let (v, b, vh, bh, be) = self.compute_separate(&pid, &ingest_buf, &sep_fp)?;
+                let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
                 (v, b, vh, bh, false, be)
             };
         if !sep_hit {
@@ -519,7 +549,7 @@ impl PipelineOrchestrator {
             &format!("{:.3}", project.config.dereverb_strength),
             if project.config.gate_enabled { "gate1" } else { "gate0" },
         ]);
-        let (lead_dry, harmony_bed, lead_hash, _hrm_hash) =
+        let (lead_dry, harmony_bed, lead_hash, _hrm_hash, dr_hit) =
             if let Some(cp) = self.db.get_checkpoint(&pid, StageId::DeReverb.as_str())? {
                 if cp.input_fingerprint == dr_fp {
                     if let Ok(m) = serde_json::from_str::<DeReverbManifest>(&cp.output_manifest_json) {
@@ -528,19 +558,26 @@ impl PipelineOrchestrator {
                             self.blobs.get_buffer(&m.harmony_blob),
                         ) {
                             emit_done(StageId::DeReverb, true, 0, &cp.backend_used, "命中去混响缓存");
-                            (dbuf, hbuf, m.lead_dry_blob, m.harmony_blob)
+                            (dbuf, hbuf, m.lead_dry_blob, m.harmony_blob, true)
                         } else {
-                            self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?
+                            let (d, h, dh, hh) = self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?;
+                            (d, h, dh, hh, false)
                         }
                     } else {
-                        self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?
+                        let (d, h, dh, hh) = self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?;
+                        (d, h, dh, hh, false)
                     }
                 } else {
-                    self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?
+                    let (d, h, dh, hh) = self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?;
+                    (d, h, dh, hh, false)
                 }
             } else {
-                self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?
+                let (d, h, dh, hh) = self.compute_dereverb(&pid, &raw_vocal, project.config.dereverb_strength, project.config.gate_enabled, &dr_fp)?;
+                (d, h, dh, hh, false)
             };
+        if !dr_hit {
+            emit_done(StageId::DeReverb, false, 1, "native-spectral-dsp", "去混响与门限处理完成");
+        }
         project.artifacts.lead_dry_blob = Some(lead_hash.clone());
         project.artifacts.harmony_blob = Some(_hrm_hash);
         self.db.upsert_project(project)?;
@@ -566,6 +603,9 @@ impl PipelineOrchestrator {
             } else {
                 self.compute_pitch(&pid, &lead_dry, &pitch_fp)?
             };
+        if !pitch_hit {
+            emit_done(StageId::PitchExtract, false, 1, "native-yin-fft", "音高曲线提取完成");
+        }
         let ratio = 2.0_f32.powf(project.config.semitones / 12.0);
         let edited_f0 = if pitch_hit {
             prev_edits
@@ -602,8 +642,32 @@ impl PipelineOrchestrator {
         }
         let f0_edit_hash = format!("{:x}", h.finalize());
         let vt_json = serde_json::to_string(&project.config.voice_target)?;
+        let vc_tier_key = if node_status.reachable {
+            if node_status.health.as_ref().is_some_and(|h| h.capabilities.rvc_v2_48k) {
+                "neural:rvc_v2"
+            } else if node_status.health.as_ref().is_some_and(|h| h.capabilities.seed_vc) {
+                "neural:seed_vc"
+            } else {
+                if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                    return Err(CoreError::Other(format!(
+                        "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} lacks RVC v2 48k / Seed-VC.",
+                        node_cfg.endpoint_url
+                    )));
+                }
+                "preview:veora-nn-hnm"
+            }
+        } else {
+            if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                return Err(CoreError::Other(format!(
+                    "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} is unavailable.",
+                    node_cfg.endpoint_url
+                )));
+            }
+            "preview:veora-nn-hnm"
+        };
         let vc_fp = Self::sha256_str(&[
             "voice_convert_nn",
+            vc_tier_key,
             &lead_hash,
             &f0_edit_hash,
             &vt_json,
@@ -618,22 +682,22 @@ impl PipelineOrchestrator {
                             emit_done(StageId::VoiceConvert, true, 0, &cp.backend_used, "命中神经合成缓存");
                             (cb, m.converted_vocal_blob, m.alignment, m.auto_vocal_match_gain_db)
                         } else {
-                            let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                            let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
                             emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                             (cb, ch, al, am)
                         }
                     } else {
-                        let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                        let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
                         emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                         (cb, ch, al, am)
                     }
                 } else {
-                    let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                    let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
                     emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                     (cb, ch, al, am)
                 }
             } else {
-                let (cb, ch, al, am, be) = self.compute_vc(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp)?;
+                let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
                 emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                 (cb, ch, al, am)
             };
@@ -682,15 +746,27 @@ impl PipelineOrchestrator {
         Ok(())
     }
 
+    #[cfg(test)]
     fn compute_separate(
         &self,
         pid: &str,
         ingest: &AudioBuffer,
         fp: &str,
     ) -> Result<(AudioBuffer, AudioBuffer, String, String, String), CoreError> {
-        let t0 = Instant::now();
         let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
         let node_status = probe_neural_node(&node_cfg);
+        self.compute_separate_with_node(pid, ingest, fp, &node_cfg, &node_status)
+    }
+
+    fn compute_separate_with_node(
+        &self,
+        pid: &str,
+        ingest: &AudioBuffer,
+        fp: &str,
+        node_cfg: &NeuralNodeConfig,
+        node_status: &NeuralNodeStatus,
+    ) -> Result<(AudioBuffer, AudioBuffer, String, String, String), CoreError> {
+        let t0 = Instant::now();
         let has_roformer = node_status
             .health
             .as_ref()
@@ -699,10 +775,11 @@ impl PipelineOrchestrator {
         let (vocal, backing, backend_used) = if node_status.reachable && has_roformer {
             let tmp_dir = self.data_dir.join("tmp_neural").join(Uuid::new_v4().to_string());
             std::fs::create_dir_all(&tmp_dir)?;
+            let _guard = TempDirGuard(tmp_dir.clone());
             let in_wav = tmp_dir.join("ingest.wav");
             export_wav(ingest, &in_wav, WavBitDepth::Float32, ingest.sample_rate)?;
             let res = request_neural_separate(
-                &node_cfg,
+                node_cfg,
                 &NeuralSeparateRequest {
                     input_wav_path: in_wav.to_string_lossy().into_owned(),
                     output_dir: tmp_dir.to_string_lossy().into_owned(),
@@ -717,11 +794,9 @@ impl PipelineOrchestrator {
                     let mut b = decode_audio_file(Path::new(&resp.backing_path))?.to_stereo();
                     b.sanitize_and_remove_dc();
                     let b = resample_buffer(&b, INTERNAL_SAMPLE_RATE)?;
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
                     (v, b, resp.model_used)
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
                     if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                         return Err(CoreError::Other(format!(
                             "StrictStudio blocked preview fallback after BS-RoFormer dispatch failed: {e}"
@@ -824,6 +899,7 @@ impl PipelineOrchestrator {
         Ok((track.f0_hz, track.confidence, med, false))
     }
 
+    #[cfg(test)]
     fn compute_vc(
         &self,
         pid: &str,
@@ -833,9 +909,24 @@ impl PipelineOrchestrator {
         cfg: &PipelineConfig,
         fp: &str,
     ) -> Result<(AudioBuffer, String, veora_dsp::AlignmentResult, f32, String), CoreError> {
-        let t0 = Instant::now();
         let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
         let node_status = probe_neural_node(&node_cfg);
+        self.compute_vc_with_node(pid, lead_dry, orig_f0, edited_f0, cfg, fp, &node_cfg, &node_status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_vc_with_node(
+        &self,
+        pid: &str,
+        lead_dry: &AudioBuffer,
+        orig_f0: &[f32],
+        edited_f0: &[f32],
+        cfg: &PipelineConfig,
+        fp: &str,
+        node_cfg: &NeuralNodeConfig,
+        node_status: &NeuralNodeStatus,
+    ) -> Result<(AudioBuffer, String, veora_dsp::AlignmentResult, f32, String), CoreError> {
+        let t0 = Instant::now();
         let engine_opt = node_status.health.as_ref().and_then(|h| {
             if h.capabilities.rvc_v2_48k {
                 Some(NeuralEngineKind::RvcV2)
@@ -850,6 +941,7 @@ impl PipelineOrchestrator {
             if let Some(engine) = engine_opt {
                 let tmp_dir = self.data_dir.join("tmp_neural").join(Uuid::new_v4().to_string());
                 std::fs::create_dir_all(&tmp_dir)?;
+                let _guard = TempDirGuard(tmp_dir.clone());
                 let in_wav = tmp_dir.join("lead_dry.wav");
                 let out_wav = tmp_dir.join("converted.wav");
                 export_wav(lead_dry, &in_wav, WavBitDepth::Float32, lead_dry.sample_rate)?;
@@ -872,7 +964,7 @@ impl PipelineOrchestrator {
                     } => (None, None),
                 };
                 let res = request_neural_convert(
-                    &node_cfg,
+                    node_cfg,
                     &NeuralConvertRequest {
                         vocal_wav_path: in_wav.to_string_lossy().into_owned(),
                         output_wav_path: out_wav.to_string_lossy().into_owned(),
@@ -893,11 +985,9 @@ impl PipelineOrchestrator {
                             decode_audio_file(Path::new(&resp.output_wav_path))?.to_stereo();
                         conv.sanitize_and_remove_dc();
                         let conv = resample_buffer(&conv, INTERNAL_SAMPLE_RATE)?;
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
                         Some((conv, resp.engine_used))
                     }
                     Err(e) => {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
                         if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                             return Err(CoreError::Other(format!(
                                 "StrictStudio blocked HNM fallback after neural convert failed: {e}"
@@ -1209,6 +1299,54 @@ mod tests {
         assert!(stage_degradation_warnings(StageId::Separate, &backend).is_empty());
 
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn strict_studio_never_serves_stale_preview_checkpoint_cache() {
+        let dir = std::env::temp_dir().join(format!("veora_dag_nocache_{}", Uuid::new_v4()));
+        let orch = PipelineOrchestrator::open(&dir).unwrap();
+        let song_wav = dir.join("song.wav");
+        let sample_buf = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, 4800).unwrap();
+        export_wav(&sample_buf, &song_wav, WavBitDepth::Float32, INTERNAL_SAMPLE_RATE).unwrap();
+
+        // First run with AllowPreviewWithWarning populates preview checkpoints in SQLite.
+        NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".to_string(),
+            api_token: None,
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::AllowPreviewWithWarning,
+        }
+        .save(&dir)
+        .unwrap();
+        let proj = orch.ingest_source_song(&song_wav, None).unwrap();
+        let mut rx = orch.subscribe_progress();
+        orch.run_pipeline(&proj.project_id, None).await.unwrap();
+
+        // Verify cold preview run emitted explicit warnings for Separate, DeReverb, PitchExtract, VoiceConvert
+        let mut warned_stages = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if !evt.warnings.is_empty() {
+                warned_stages.push(evt.stage);
+            }
+        }
+        assert!(warned_stages.contains(&StageId::Separate));
+        assert!(warned_stages.contains(&StageId::DeReverb));
+        assert!(warned_stages.contains(&StageId::PitchExtract));
+        assert!(warned_stages.contains(&StageId::VoiceConvert));
+
+        // Now switch to StrictStudio: MUST fail closed instead of returning cached preview stems!
+        NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".to_string(),
+            api_token: None,
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        }
+        .save(&dir)
+        .unwrap();
+        let err = orch.run_pipeline(&proj.project_id, None).await.unwrap_err();
+        assert!(err.to_string().contains("StrictStudio"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
