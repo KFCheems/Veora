@@ -523,12 +523,16 @@ export interface SurgicalPatchRequest {
   resynth_with_voice: boolean;
   protect: number;
   formant_shift: number;
+  neural_model_path?: string | null;
+  neural_index_path?: string | null;
+  neural_reference_clip_path?: string | null;
 }
 
 export interface SurgicalPatchResult {
   patched_start_sec: number;
   patched_end_sec: number;
   used_voice_resynth: boolean;
+  backend_used: string;
   before: VocalQualityReport;
   after: VocalQualityReport;
   warnings: string[];

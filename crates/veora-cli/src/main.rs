@@ -6,7 +6,7 @@ use std::sync::Arc;
 use veora_core::{
     curate_dataset_files, default_data_dir, hunt_voice_waterfall, native_simd_profile,
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
-    surgical_patch_vocal_buffer, ExportRequest, FallbackPolicy, NeuralNodeConfig,
+    surgical_patch_vocal_buffer_with_node, ExportRequest, FallbackPolicy, NeuralNodeConfig,
     NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
     TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
 };
@@ -510,6 +510,12 @@ fn run_patch(args: &[String]) {
         })
     });
 
+    let neural_model_path = parse_arg(args, "--model");
+    let neural_index_path = parse_arg(args, "--index");
+    let neural_reference_clip_path = parse_arg(args, "--ref");
+    let resynth_with_voice =
+        capsule.is_some() || neural_model_path.is_some() || neural_reference_clip_path.is_some();
+
     let req = SurgicalPatchRequest {
         start_sec,
         end_sec,
@@ -528,20 +534,25 @@ fn run_patch(args: &[String]) {
         gain_db: parse_arg(args, "--gain-db")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0),
-        resynth_with_voice: capsule.is_some(),
+        resynth_with_voice,
         protect: parse_arg(args, "--protect")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.42),
         formant_shift: parse_arg(args, "--formant-shift")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0),
+        neural_model_path,
+        neural_index_path,
+        neural_reference_clip_path,
     };
 
-    let (patched, result) = surgical_patch_vocal_buffer(&audio, &req, capsule.as_ref())
-        .unwrap_or_else(|e| {
-            eprintln!("Surgical patch failed: {e}");
-            std::process::exit(1);
-        });
+    let data_dir = default_data_dir();
+    let (patched, result) =
+        surgical_patch_vocal_buffer_with_node(&audio, &req, capsule.as_ref(), Some(&data_dir))
+            .unwrap_or_else(|e| {
+                eprintln!("Surgical patch failed: {e}");
+                std::process::exit(1);
+            });
 
     export_wav(
         &patched,
@@ -555,9 +566,10 @@ fn run_patch(args: &[String]) {
     });
 
     println!(
-        "[Veora Patch] [{:.2}s - {:.2}s] -> {} | Health: {:.1} -> {:.1} | Defects: {} -> {}",
+        "[Veora Patch] [{:.2}s - {:.2}s] ({}) -> {} | Health: {:.1} -> {:.1} | Defects: {} -> {}",
         result.patched_start_sec,
         result.patched_end_sec,
+        result.backend_used,
         output_path,
         result.before.health_score,
         result.after.health_score,

@@ -10,7 +10,7 @@ use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
     curate_dataset_files, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
-    surgical_patch_vocal_buffer, CacheStats, CharacterAssetCard, CharacterAssetVault,
+    surgical_patch_vocal_buffer_with_node, CacheStats, CharacterAssetCard, CharacterAssetVault,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, ModelRecord, NeuralNodeConfig, NeuralNodeStatus,
     NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator, RegisterAssetInput,
@@ -738,11 +738,13 @@ pub async fn inspect_vocal_qc(audio_path: String) -> Result<VocalQualityReport, 
 
 #[tauri::command]
 pub async fn patch_vocal_window(
+    state: State<'_, AppState>,
     audio_path: String,
     output_path: String,
     request: SurgicalPatchRequest,
     voice_capsule_path: Option<String>,
 ) -> Result<SurgicalPatchResult, String> {
+    let data_dir = state.orch.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let audio = decode_audio_file(std::path::Path::new(&audio_path))
             .map_err(|e| e.to_string())?;
@@ -753,8 +755,13 @@ pub async fn patch_vocal_window(
             ),
             _ => None,
         };
-        let (patched, result) = surgical_patch_vocal_buffer(&audio, &request, capsule.as_ref())
-            .map_err(|e| e.to_string())?;
+        let (patched, result) = surgical_patch_vocal_buffer_with_node(
+            &audio,
+            &request,
+            capsule.as_ref(),
+            Some(&data_dir),
+        )
+        .map_err(|e| e.to_string())?;
         export_wav(
             &patched,
             std::path::Path::new(&output_path),

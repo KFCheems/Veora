@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 9,
+  "round_count": 10,
   "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T10:12:00Z",
+  "last_updated_utc": "2026-12-25T11:36:00Z",
   "baseline": {
-    "workspace_tests_passed": 48,
+    "workspace_tests_passed": 50,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 708,
+    "desktop_vite_build_ms": 740,
     "curate_114s_audio_ms": 411,
     "inspect_qc_214s_audio_ms": 440,
     "inspect_qc_214s_max_rss_kb": 110488,
@@ -24,6 +24,7 @@
     "R6: Pluggable Studio Neural Bridge Protocol (BS-RoFormer + RMVPE + RVC v2 48k / Seed-VC zero-dep HTTP/1.1 client, StrictStudio/AllowPreviewWithWarning policies, CLI veora node & Tauri IPC)",
     "R7: DAG Neural Dispatch & Desktop Node Panel (PipelineOrchestrator Separate/VoiceConvert live dispatch to BS-RoFormer/RVCv2/Seed-VC, StrictStudio fail-closed enforcement, ThreeModeStudioDrawer inline node status & config bar)",
     "R8: Red-Team & Prune (single-probe DAG neural tier fingerprinting + StrictStudio stale-cache blocker, RAII TempDirGuard, cold-run DeReverb/PitchExtract warning closure, 8 MiB HTTP OOM cap + checked chunked decoding + CRLF injection rejection)",
-    "R9: Mode 2/3 Remote GPU Training Bridge (/v1/train submit/poll protocol, automatic CharacterAssetVault studio RVC v2 registration, CLI veora train, Tauri IPC & Mode 2 UI one-click train/progress panel)"
+    "R9: Mode 2/3 Remote GPU Training Bridge (/v1/train submit/poll protocol, automatic CharacterAssetVault studio RVC v2 registration, CLI veora train, Tauri IPC & Mode 2 UI one-click train/progress panel)",
+    "R10: Mode 1 Surgical Neural Patch (surgical_patch_vocal_buffer_with_node dispatches ±1.5s crack context window to /v1/convert with GCC-PHAT sub-sample alignment, Hann crossfade, bit-exact outside-window preservation, StrictStudio fail-closed, CLI --model/--index/--ref & Desktop Mode 1 model picker)"
   ]
 }

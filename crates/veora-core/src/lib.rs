@@ -43,7 +43,10 @@ pub use neural_bridge::{
     NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest, NeuralSeparateResponse,
     NeuralTrainJobStatus, NeuralTrainRequest, TrainJobState,
 };
-pub use patch::{surgical_patch_vocal_buffer, SurgicalPatchRequest, SurgicalPatchResult};
+pub use patch::{
+    surgical_patch_vocal_buffer, surgical_patch_vocal_buffer_with_node, SurgicalPatchRequest,
+    SurgicalPatchResult,
+};
 pub use scene::*;
 pub use types::*;
 pub use video::{render_music_video, VideoExportRequest, VideoExportResult};

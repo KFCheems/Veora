@@ -685,6 +685,23 @@ export function ThreeModeStudioDrawer({
                   onClick={async () => {
                     const p = await open({
                       multiple: false,
+                      filters: [{ name: "Studio RVC v2 (.pth)", extensions: ["pth"] }],
+                    });
+                    if (typeof p === "string") {
+                      setPatchReq((prev) => ({
+                        ...prev,
+                        resynth_with_voice: true,
+                        neural_model_path: p,
+                      }));
+                    }
+                  }}
+                >
+                  {patchReq.neural_model_path ? "已选 .pth" : "选择 RVC .pth"}
+                </button>
+                <button
+                  onClick={async () => {
+                    const p = await open({
+                      multiple: false,
                       filters: [{ name: "Veora Voice DNA", extensions: ["vvoice"] }],
                     });
                     if (typeof p === "string") setCapsulePath(p);
@@ -697,6 +714,15 @@ export function ThreeModeStudioDrawer({
               <button className="cta-amber" onClick={runSurgicalPatch} disabled={patchBusy || !vocalPath}>
                 <Wrench size={12} /> {patchBusy ? "正在手术级局部精修..." : "执行局部精修并导出 24-bit WAV"}
               </button>
+
+              {patchResult && (
+                <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                  局部重绘引擎：<span className="mono">{patchResult.backend_used}</span> · 健康度{" "}
+                  <span className="mono">
+                    {patchResult.before.health_score.toFixed(1)} → {patchResult.after.health_score.toFixed(1)}
+                  </span>
+                </div>
+              )}
 
               {patchResult && patchResult.warnings.length > 0 && (
                 <div className="tm-warning-box">
