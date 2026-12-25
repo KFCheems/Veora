@@ -819,3 +819,68 @@ pub fn register_character_asset(
     vault.save(&state.orch.data_dir).map_err(|e| e.to_string())?;
     Ok(card)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_mode_desktop_ipc_payloads_deserialize_cleanly() {
+        let patch_json = r#"{
+            "start_sec": 12.5,
+            "end_sec": 13.8,
+            "crossfade_ms": 80.0,
+            "pitch_shift_semitones": -12.0,
+            "deess_amount": 0.45,
+            "declip_strength": 0.9,
+            "gain_db": -2.5,
+            "resynth_with_voice": true,
+            "protect": 0.42,
+            "formant_shift": 1.0
+        }"#;
+        let patch: SurgicalPatchRequest = serde_json::from_str(patch_json).unwrap();
+        assert_eq!(patch.start_sec, 12.5);
+        assert!(patch.resynth_with_voice);
+
+        let curate_json = r#"{
+            "min_slice_sec": 1.5,
+            "max_slice_sec": 8.0,
+            "min_snr_db": 10.0,
+            "min_voiced_ratio": 0.3,
+            "max_peak_dbfs": -0.2,
+            "min_speaker_similarity": 0.72,
+            "separate_vocals": false,
+            "dereverb_lead": true
+        }"#;
+        let cfg: CurationConfig = serde_json::from_str(curate_json).unwrap();
+        assert!(cfg.dereverb_lead);
+        assert!(!cfg.separate_vocals);
+    }
+
+    #[test]
+    fn voice_hunt_and_vault_register_ipc_payloads_match_ui_schema() {
+        let hunt_json = r#"{
+            "prompt": "让弦卷心唱《Idol》升2半音",
+            "character_override": null,
+            "song_override": null,
+            "reference_clip_path": null,
+            "allow_online_lookup": false
+        }"#;
+        let req: VoiceHuntRequest = serde_json::from_str(hunt_json).unwrap();
+        assert_eq!(req.prompt, "让弦卷心唱《Idol》升2半音");
+        assert!(!req.allow_online_lookup);
+
+        let reg_json = r#"{
+            "character_name": "弦卷心",
+            "aliases": ["Kokoro", "心心"],
+            "model_tier": "studio_rvc_v2",
+            "model_path": "/models/kokoro.pth",
+            "index_path": null,
+            "sample_preview_path": null,
+            "source_origin": "desktop-manual-register"
+        }"#;
+        let reg: RegisterAssetInput = serde_json::from_str(reg_json).unwrap();
+        assert_eq!(reg.character_name, "弦卷心");
+        assert_eq!(reg.aliases.len(), 2);
+    }
+}

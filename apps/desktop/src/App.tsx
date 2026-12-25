@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   FolderOpen,
+  Layers,
   Pause,
   Play,
   Repeat,
@@ -39,6 +40,7 @@ import { GlottalExpressionPad } from "./components/GlottalExpressionPad";
 import { PhraseRibbonCanvas } from "./components/PhraseRibbonCanvas";
 import { DirectorCommandBar } from "./components/DirectorCommandBar";
 import { AcousticsLabDrawer } from "./components/AcousticsLabDrawer";
+import { ThreeModeStudioDrawer, type StudioModeTab } from "./components/ThreeModeStudioDrawer";
 
 const IDLE_METER: SceneMeterSnapshot = {
   playhead_frame: 0,
@@ -89,6 +91,8 @@ export function App() {
   const [meter, setMeter] = useState<SceneMeterSnapshot>(IDLE_METER);
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [labOpen, setLabOpen] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioTab, setStudioTab] = useState<StudioModeTab>("qc_patch");
   const [loading, setLoading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
@@ -210,6 +214,8 @@ export function App() {
         toggleRecord();
       } else if (lower === "l") {
         setLabOpen((v) => !v);
+      } else if (lower === "m") {
+        setStudioOpen((v) => !v);
       } else if (e.key === "1") {
         handleMonitorMode("living_stage");
       } else if (e.key === "2") {
@@ -485,6 +491,13 @@ export function App() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            className={studioOpen ? "pill-active" : ""}
+            onClick={() => setStudioOpen((v) => !v)}
+            title="打开三态闭环工作站 (快捷键 M)"
+          >
+            <Layers size={12} /> 三态工作站
+          </button>
           <button onClick={launchVoid} disabled={loading}>
             <Wand2 size={12} /> 凭空造声
           </button>
@@ -515,6 +528,14 @@ export function App() {
             </button>
             <button onClick={pickSong} disabled={loading}>
               <FolderOpen size={14} /> 导入本地音频
+            </button>
+            <button
+              onClick={() => {
+                setStudioTab("hunter");
+                setStudioOpen(true);
+              }}
+            >
+              <Layers size={14} /> 三态工作站（破音精修 / 喂料提纯 / AI寻声）
             </button>
           </div>
         </main>
@@ -671,6 +692,23 @@ export function App() {
               showToast(`视频渲染失败: ${e}`, true);
             }
           }}
+        />
+      )}
+
+      {studioOpen && (
+        <ThreeModeStudioDrawer
+          initialTab={studioTab}
+          hasActiveScene={Boolean(scene)}
+          onImportVvoice={(path) => {
+            invoke<LivingScene>("import_vvoice_star", { path })
+              .then((sc) => {
+                syncScene(sc);
+                showToast("已点亮提纯生成的 .vvoice 音色胶囊");
+              })
+              .catch((e) => showToast(`胶囊导入失败: ${e}`, true));
+          }}
+          onToast={showToast}
+          onClose={() => setStudioOpen(false)}
         />
       )}
 

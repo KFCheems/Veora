@@ -471,3 +471,207 @@ export function harmonyLabel(role: HarmonyRole): string {
       return `${role.value >= 0 ? "+" : ""}${role.value}st`;
   }
 }
+
+/* ==================== Three-Mode Studio Workbench Types ==================== */
+
+export type DefectKind = "octave_jump" | "hard_clip" | "sibilance_spike" | "voicing_dropout";
+
+export interface DefectCounts {
+  octave_jumps: number;
+  hard_clips: number;
+  sibilance_spikes: number;
+  voicing_dropouts: number;
+}
+
+export interface SuggestedPatch {
+  pitch_shift_semitones: number;
+  deess_amount: number;
+  declip_strength: number;
+  gain_db: number;
+  protect_hint: number;
+}
+
+export interface VocalDefect {
+  id: number;
+  kind: DefectKind;
+  start_sec: number;
+  end_sec: number;
+  peak_sec: number;
+  severity: number;
+  metric_value: number;
+  summary: string;
+  suggested_patch: SuggestedPatch;
+}
+
+export interface VocalQualityReport {
+  duration_sec: number;
+  health_score: number;
+  voiced_ratio: number;
+  peak_dbfs: number;
+  defect_counts: DefectCounts;
+  defects: VocalDefect[];
+}
+
+export interface SurgicalPatchRequest {
+  start_sec: number;
+  end_sec: number;
+  crossfade_ms: number;
+  pitch_shift_semitones: number;
+  deess_amount: number;
+  declip_strength: number;
+  gain_db: number;
+  resynth_with_voice: boolean;
+  protect: number;
+  formant_shift: number;
+}
+
+export interface SurgicalPatchResult {
+  patched_start_sec: number;
+  patched_end_sec: number;
+  used_voice_resynth: boolean;
+  before: VocalQualityReport;
+  after: VocalQualityReport;
+  warnings: string[];
+}
+
+export type SliceRejectReason =
+  | "too_short"
+  | "low_snr"
+  | "low_voicing"
+  | "hard_clipped"
+  | "off_speaker_outlier";
+
+export interface RejectionBreakdown {
+  too_short: number;
+  low_snr: number;
+  low_voicing: number;
+  hard_clipped: number;
+  off_speaker_outlier: number;
+}
+
+export interface CurationConfig {
+  min_slice_sec: number;
+  max_slice_sec: number;
+  min_snr_db: number;
+  min_voiced_ratio: number;
+  max_peak_dbfs: number;
+  min_speaker_similarity: number;
+  separate_vocals: boolean;
+  dereverb_lead: boolean;
+}
+
+export interface CuratedSliceMeta {
+  id: number;
+  source_label: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  snr_db: number;
+  voiced_ratio: number;
+  peak_dbfs: number;
+  speaker_similarity: number;
+  accepted: boolean;
+  reject_reason: SliceRejectReason | null;
+}
+
+export interface CurationReport {
+  total_input_files: number;
+  total_input_sec: number;
+  candidate_slices: number;
+  accepted_slices: number;
+  accepted_duration_sec: number;
+  rejected_slices: number;
+  rejection_breakdown: RejectionBreakdown;
+  mean_snr_db: number;
+  mean_speaker_similarity: number;
+  warnings: string[];
+  slices: CuratedSliceMeta[];
+}
+
+export interface DatasetCurationOutcome {
+  voice_name: string;
+  output_dir: string;
+  slices_dir: string;
+  manifest_path: string;
+  exported_slice_paths: string[];
+  vvoice_capsule_path: string | null;
+  curation: CurationReport;
+}
+
+export type ModelTier = "preview_vvoice" | "safetensors" | "studio_rvc_v2";
+export type HuntTier =
+  | "l1_local_vault_hit"
+  | "l1_community_model_hit"
+  | "l2_zero_shot_audition"
+  | "l3_autonomous_sourcing_and_train";
+
+export interface CoverIntent {
+  raw_prompt: string;
+  character_query: string;
+  song_query: string;
+  transpose_hint: number | null;
+}
+
+export interface CharacterAssetCard {
+  asset_id: string;
+  character_name: string;
+  aliases: string[];
+  model_tier: ModelTier;
+  model_path: string;
+  index_path: string | null;
+  sample_preview_path: string | null;
+  source_origin: string;
+  created_at: string;
+}
+
+export interface RegisterAssetInput {
+  character_name: string;
+  aliases: string[];
+  model_tier: ModelTier;
+  model_path: string;
+  index_path: string | null;
+  sample_preview_path: string | null;
+  source_origin: string;
+}
+
+export interface LocalModelCandidate {
+  character_name: string;
+  model_tier: ModelTier;
+  model_path: string;
+  index_path: string | null;
+  match_score: number;
+  from_vault: boolean;
+}
+
+export interface CommunityModelCandidate {
+  repo_id: string;
+  source: string;
+  url: string;
+  downloads: number;
+  likes: number;
+}
+
+export interface SourcingQuerySpec {
+  channel: string;
+  query: string;
+  target_minutes: number;
+  suggested_command: string;
+}
+
+export interface VoiceHuntRequest {
+  prompt: string;
+  character_override: string | null;
+  song_override: string | null;
+  reference_clip_path: string | null;
+  allow_online_lookup: boolean;
+}
+
+export interface VoiceHuntPlan {
+  intent: CoverIntent;
+  selected_tier: HuntTier;
+  local_candidates: LocalModelCandidate[];
+  community_candidates: CommunityModelCandidate[];
+  sourcing_plan: SourcingQuerySpec[];
+  execution_steps: string[];
+  warnings: string[];
+}

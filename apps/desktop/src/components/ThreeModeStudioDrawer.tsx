@@ -1,0 +1,899 @@
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  Activity,
+  AlertTriangle,
+  Database,
+  FolderOpen,
+  Layers,
+  Plus,
+  Search,
+  Sparkles,
+  Wrench,
+  X,
+} from "lucide-react";
+
+import type {
+  CharacterAssetCard,
+  CurationConfig,
+  DatasetCurationOutcome,
+  DefectKind,
+  HuntTier,
+  ModelTier,
+  SurgicalPatchRequest,
+  SurgicalPatchResult,
+  VocalDefect,
+  VocalQualityReport,
+  VoiceHuntPlan,
+} from "../types";
+
+export type StudioModeTab = "qc_patch" | "curate" | "hunter";
+
+interface Props {
+  initialTab?: StudioModeTab;
+  hasActiveScene: boolean;
+  onImportVvoice?: (path: string) => void;
+  onToast: (msg: string, err?: boolean) => void;
+  onClose: () => void;
+}
+
+const DEFECT_LABEL: Record<DefectKind, string> = {
+  hard_clip: "削波爆音",
+  octave_jump: "八度破音",
+  sibilance_spike: "刺耳齿音",
+  voicing_dropout: "断声撕裂",
+};
+
+const HUNT_TIER_LABEL: Record<HuntTier, string> = {
+  l1_local_vault_hit: "L1 · 本地角色资产库秒命中",
+  l1_community_model_hit: "L1 · 社区音模检索命中",
+  l2_zero_shot_audition: "L2 · 零样本秒出试听通道",
+  l3_autonomous_sourcing_and_train: "L3 · 全网寻声 → 提纯 → 自训闭环",
+};
+
+function fmtSec(sec: number): string {
+  const m = Math.floor(Math.max(0, sec) / 60);
+  const s = Math.max(0, sec) - m * 60;
+  return `${String(m).padStart(2, "0")}:${s.toFixed(2).padStart(5, "0")}`;
+}
+
+export function ThreeModeStudioDrawer({
+  initialTab = "qc_patch",
+  hasActiveScene,
+  onImportVvoice,
+  onToast,
+  onClose,
+}: Props) {
+  const [tab, setTab] = useState<StudioModeTab>(initialTab);
+
+  // Mode 1: QC & Surgical Patch
+  const [vocalPath, setVocalPath] = useState("");
+  const [capsulePath, setCapsulePath] = useState("");
+  const [qcBusy, setQcBusy] = useState(false);
+  const [qcReport, setQcReport] = useState<VocalQualityReport | null>(null);
+  const [selectedDefectId, setSelectedDefectId] = useState<number | null>(null);
+  const [patchBusy, setPatchBusy] = useState(false);
+  const [patchResult, setPatchResult] = useState<SurgicalPatchResult | null>(null);
+  const [patchReq, setPatchReq] = useState<SurgicalPatchRequest>({
+    start_sec: 0,
+    end_sec: 0.5,
+    crossfade_ms: 80,
+    pitch_shift_semitones: 0,
+    deess_amount: 0,
+    declip_strength: 0.85,
+    gain_db: -2.0,
+    resynth_with_voice: false,
+    protect: 0.42,
+    formant_shift: 1.0,
+  });
+
+  // Mode 2: Batch Curate
+  const [curateInputs, setCurateInputs] = useState<string[]>([]);
+  const [curateVoiceName, setCurateVoiceName] = useState("NewVoice");
+  const [curateOutDir, setCurateOutDir] = useState("");
+  const [forgeVvoice, setForgeVvoice] = useState(true);
+  const [curateCfg, setCurateCfg] = useState<CurationConfig>({
+    min_slice_sec: 1.5,
+    max_slice_sec: 8.0,
+    min_snr_db: 10.0,
+    min_voiced_ratio: 0.3,
+    max_peak_dbfs: -0.2,
+    min_speaker_similarity: 0.72,
+    separate_vocals: false,
+    dereverb_lead: false,
+  });
+  const [curateBusy, setCurateBusy] = useState(false);
+  const [curateOutcome, setCurateOutcome] = useState<DatasetCurationOutcome | null>(null);
+
+  // Mode 3: Voice Hunter & Vault
+  const [huntPrompt, setHuntPrompt] = useState("让弦卷心唱《Idol》");
+  const [huntRefPath, setHuntRefPath] = useState("");
+  const [allowOnline, setAllowOnline] = useState(false);
+  const [huntBusy, setHuntBusy] = useState(false);
+  const [huntPlan, setHuntPlan] = useState<VoiceHuntPlan | null>(null);
+  const [vaultAssets, setVaultAssets] = useState<CharacterAssetCard[]>([]);
+  const [regName, setRegName] = useState("");
+  const [regAliases, setRegAliases] = useState("");
+  const [regModelPath, setRegModelPath] = useState("");
+  const [regTier, setRegTier] = useState<ModelTier>("studio_rvc_v2");
+
+  const refreshVault = useCallback(() => {
+    invoke<CharacterAssetCard[]>("list_character_assets")
+      .then(setVaultAssets)
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    refreshVault();
+  }, [refreshVault]);
+
+  const selectDefect = (d: VocalDefect) => {
+    setSelectedDefectId(d.id);
+    setPatchReq((prev) => ({
+      ...prev,
+      start_sec: Number(Math.max(0, d.start_sec - 0.04).toFixed(3)),
+      end_sec: Number((d.end_sec + 0.04).toFixed(3)),
+      pitch_shift_semitones: d.suggested_patch.pitch_shift_semitones,
+      deess_amount: d.suggested_patch.deess_amount,
+      declip_strength: d.suggested_patch.declip_strength,
+      gain_db: d.suggested_patch.gain_db,
+      protect: d.suggested_patch.protect_hint,
+    }));
+  };
+
+  const runInspectQc = async (targetPath?: string) => {
+    const p = targetPath ?? vocalPath;
+    if (!p.trim()) return;
+    setQcBusy(true);
+    setPatchResult(null);
+    try {
+      const report = await invoke<VocalQualityReport>("inspect_vocal_qc", { audioPath: p });
+      setQcReport(report);
+      if (report.defects.length > 0) {
+        selectDefect(report.defects[0]);
+      } else {
+        setSelectedDefectId(null);
+      }
+      onToast(
+        `破音巡检完成：健康度 ${report.health_score.toFixed(1)}/100 · 检出 ${report.defects.length} 处异常`
+      );
+    } catch (e) {
+      onToast(`巡检失败: ${e}`, true);
+    } finally {
+      setQcBusy(false);
+    }
+  };
+
+  const pickVocalForQc = async () => {
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "Audio", extensions: ["wav", "flac", "mp3", "ogg", "m4a", "aac"] }],
+    });
+    if (typeof picked === "string") {
+      setVocalPath(picked);
+      await runInspectQc(picked);
+    }
+  };
+
+  const runSurgicalPatch = async () => {
+    if (!vocalPath.trim()) {
+      onToast("请先选择需要精修的人声文件", true);
+      return;
+    }
+    const outPath = await save({
+      defaultPath: "vocal_patched.wav",
+      filters: [{ name: "WAV 24-bit", extensions: ["wav"] }],
+    });
+    if (!outPath) return;
+
+    setPatchBusy(true);
+    try {
+      const res = await invoke<SurgicalPatchResult>("patch_vocal_window", {
+        audioPath: vocalPath,
+        outputPath: outPath,
+        request: patchReq,
+        voiceCapsulePath: capsulePath.trim() ? capsulePath.trim() : null,
+      });
+      setPatchResult(res);
+      setQcReport(res.after);
+      onToast(
+        `局部精修已导出：健康度 ${res.before.health_score.toFixed(1)} → ${res.after.health_score.toFixed(1)}`
+      );
+    } catch (e) {
+      onToast(`局部精修失败: ${e}`, true);
+    } finally {
+      setPatchBusy(false);
+    }
+  };
+
+  const pickCurateFiles = async (directory: boolean) => {
+    const picked = await open({
+      directory,
+      multiple: !directory,
+      filters: directory
+        ? undefined
+        : [{ name: "Audio", extensions: ["wav", "flac", "mp3", "ogg", "m4a", "aac"] }],
+    });
+    if (!picked) return;
+    const list = Array.isArray(picked) ? picked : [picked];
+    setCurateInputs((prev) => Array.from(new Set([...prev, ...list])));
+  };
+
+  const runCurate = async () => {
+    if (curateInputs.length === 0 || !curateOutDir.trim()) {
+      onToast("请先添加原始音源并选择输出目录", true);
+      return;
+    }
+    setCurateBusy(true);
+    try {
+      const res = await invoke<DatasetCurationOutcome>("curate_voice_dataset", {
+        inputPaths: curateInputs,
+        outputDir: curateOutDir,
+        voiceName: curateVoiceName.trim() || "VoiceStar",
+        config: curateCfg,
+        forgeVvoice,
+      });
+      setCurateOutcome(res);
+      onToast(
+        `声纹提纯完成：保留 ${res.curation.accepted_slices}/${res.curation.candidate_slices} 段 (${res.curation.accepted_duration_sec.toFixed(1)}s)`
+      );
+    } catch (e) {
+      onToast(`提纯失败: ${e}`, true);
+    } finally {
+      setCurateBusy(false);
+    }
+  };
+
+  const runHunt = async () => {
+    if (!huntPrompt.trim()) return;
+    setHuntBusy(true);
+    try {
+      const plan = await invoke<VoiceHuntPlan>("hunt_voice_for_prompt", {
+        request: {
+          prompt: huntPrompt.trim(),
+          character_override: null,
+          song_override: null,
+          reference_clip_path: huntRefPath.trim() ? huntRefPath.trim() : null,
+          allow_online_lookup: allowOnline,
+        },
+      });
+      setHuntPlan(plan);
+      onToast(`寻声瀑布流完成：${HUNT_TIER_LABEL[plan.selected_tier]}`);
+    } catch (e) {
+      onToast(`寻声失败: ${e}`, true);
+    } finally {
+      setHuntBusy(false);
+    }
+  };
+
+  const registerVaultAsset = async () => {
+    if (!regName.trim() || !regModelPath.trim()) {
+      onToast("请填写角色名并选择模型文件路径", true);
+      return;
+    }
+    try {
+      const aliases = regAliases
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await invoke<CharacterAssetCard>("register_character_asset", {
+        input: {
+          character_name: regName.trim(),
+          aliases,
+          model_tier: regTier,
+          model_path: regModelPath.trim(),
+          index_path: null,
+          sample_preview_path: null,
+          source_origin: "desktop-manual-register",
+        },
+      });
+      setRegName("");
+      setRegAliases("");
+      setRegModelPath("");
+      refreshVault();
+      onToast("角色音模已入库，后续 L1 寻声将自动秒命中");
+    } catch (e) {
+      onToast(`入库失败: ${e}`, true);
+    }
+  };
+
+  return (
+    <aside className="tm-drawer">
+      <div className="tm-header">
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Layers size={15} color="#7dffb0" />
+          <strong style={{ fontSize: 13 }}>Veora 三态闭环工作站</strong>
+          <span className="tm-badge neon">M1 · M2 · M3</span>
+        </div>
+        <button onClick={onClose} aria-label="关闭三态工作站">
+          <X size={13} /> 关闭
+        </button>
+      </div>
+
+      <div className="tm-tabs">
+        <button className={tab === "qc_patch" ? "active" : ""} onClick={() => setTab("qc_patch")}>
+          <Activity size={12} /> 1. 破音巡检与精修
+        </button>
+        <button className={tab === "curate" ? "active" : ""} onClick={() => setTab("curate")}>
+          <Database size={12} /> 2. 喂料声纹提纯
+        </button>
+        <button className={tab === "hunter" ? "active" : ""} onClick={() => setTab("hunter")}>
+          <Search size={12} /> 3. AI 一句话寻声
+        </button>
+      </div>
+
+      <div className="tm-body">
+        {tab === "qc_patch" && (
+          <>
+            <div className="tm-card">
+              <div className="lab-section-title">
+                <span>Mode 1 · 干声破音巡检与标红定位</span>
+                <span className="mono">{qcReport ? `${qcReport.duration_sec.toFixed(1)}s` : "待载入"}</span>
+              </div>
+              <div className="tm-row">
+                <button className="cta-cyan" onClick={pickVocalForQc} disabled={qcBusy}>
+                  <FolderOpen size={12} /> {qcBusy ? "巡检中..." : "选择人声轨并巡检"}
+                </button>
+                {vocalPath && (
+                  <button onClick={() => runInspectQc()} disabled={qcBusy}>
+                    重新巡检
+                  </button>
+                )}
+              </div>
+              {vocalPath && (
+                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
+                  {vocalPath}
+                </div>
+              )}
+
+              {qcReport && (
+                <>
+                  <div className="meter-grid">
+                    <div className="meter-box">
+                      <div className="lbl">人声健康度</div>
+                      <div className="val mono" style={{ color: qcReport.health_score >= 90 ? "#7dffb0" : "#ff9c9c" }}>
+                        {qcReport.health_score.toFixed(1)}
+                      </div>
+                    </div>
+                    <div className="meter-box">
+                      <div className="lbl">峰值电平</div>
+                      <div className="val mono">{qcReport.peak_dbfs.toFixed(2)} dB</div>
+                    </div>
+                    <div className="meter-box">
+                      <div className="lbl">检出缺陷</div>
+                      <div className="val mono" style={{ color: qcReport.defects.length > 0 ? "#ef5b5b" : "#7dffb0" }}>
+                        {qcReport.defects.length} 处
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="tm-timeline" title="点击红色/橙色异常区间定位局部精修窗口">
+                    {qcReport.defects.map((d) => {
+                      const dur = Math.max(0.01, qcReport.duration_sec);
+                      const leftPct = (d.start_sec / dur) * 100;
+                      const widthPct = Math.max(1.2, ((d.end_sec - d.start_sec) / dur) * 100);
+                      return (
+                        <button
+                          key={d.id}
+                          className={`tm-defect-marker ${d.kind} ${selectedDefectId === d.id ? "selected" : ""}`}
+                          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                          title={`#${d.id} ${DEFECT_LABEL[d.kind]} (${fmtSec(d.start_sec)} - ${fmtSec(d.end_sec)})`}
+                          onClick={() => selectDefect(d)}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {qcReport.defects.length > 0 ? (
+                    <div className="tm-list">
+                      {qcReport.defects.map((d) => (
+                        <div
+                          key={d.id}
+                          className={`tm-list-item ${selectedDefectId === d.id ? "selected" : ""}`}
+                          onClick={() => selectDefect(d)}
+                          style={{ cursor: "pointer" }}
+                        >
+                          <div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <span className="tm-badge danger">{DEFECT_LABEL[d.kind]}</span>
+                              <span className="mono" style={{ fontSize: 11 }}>
+                                {fmtSec(d.start_sec)} → {fmtSec(d.end_sec)}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--ink-secondary)", marginTop: 3 }}>
+                              {d.summary}
+                            </div>
+                          </div>
+                          <span className="mono" style={{ fontSize: 11, color: "#ff9c9c" }}>
+                            sev {(d.severity * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: "#7dffb0" }}>
+                      未检出八度破音、削波爆音、刺耳齿音或断声撕裂，可直接母带导出。
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="tm-card">
+              <div className="lab-section-title">
+                <span>手术级局部窗口精修（Hann 交叉淡入淡出 · 窗口外逐比特零损伤）</span>
+              </div>
+              <div className="tm-grid-2">
+                <label style={{ fontSize: 11 }}>
+                  起点 (s)
+                  <input
+                    type="number"
+                    step={0.05}
+                    value={patchReq.start_sec}
+                    onChange={(e) => setPatchReq({ ...patchReq, start_sec: Number(e.target.value) })}
+                    style={{ width: "100%", marginTop: 3, padding: "4px 6px" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  终点 (s)
+                  <input
+                    type="number"
+                    step={0.05}
+                    value={patchReq.end_sec}
+                    onChange={(e) => setPatchReq({ ...patchReq, end_sec: Number(e.target.value) })}
+                    style={{ width: "100%", marginTop: 3, padding: "4px 6px" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  去削波强度 ({patchReq.declip_strength.toFixed(2)})
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={patchReq.declip_strength}
+                    onChange={(e) => setPatchReq({ ...patchReq, declip_strength: Number(e.target.value) })}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  去齿音强度 ({patchReq.deess_amount.toFixed(2)})
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={patchReq.deess_amount}
+                    onChange={(e) => setPatchReq({ ...patchReq, deess_amount: Number(e.target.value) })}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  局部移调 ({patchReq.pitch_shift_semitones.toFixed(1)} st)
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={patchReq.pitch_shift_semitones}
+                    onChange={(e) =>
+                      setPatchReq({ ...patchReq, pitch_shift_semitones: Number(e.target.value) })
+                    }
+                    style={{ width: "100%" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  局部增益 ({patchReq.gain_db.toFixed(1)} dB)
+                  <input
+                    type="range"
+                    min={-12}
+                    max={6}
+                    step={0.5}
+                    value={patchReq.gain_db}
+                    onChange={(e) => setPatchReq({ ...patchReq, gain_db: Number(e.target.value) })}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+              </div>
+
+              <div className="tm-row">
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11 }}>
+                  <input
+                    type="checkbox"
+                    checked={patchReq.resynth_with_voice}
+                    onChange={(e) => setPatchReq({ ...patchReq, resynth_with_voice: e.target.checked })}
+                  />
+                  启用 ±1.5s 音色胶囊局部重绘
+                </label>
+                <button
+                  onClick={async () => {
+                    const p = await open({
+                      multiple: false,
+                      filters: [{ name: "Veora Voice DNA", extensions: ["vvoice"] }],
+                    });
+                    if (typeof p === "string") setCapsulePath(p);
+                  }}
+                >
+                  选择 .vvoice
+                </button>
+              </div>
+
+              <button className="cta-amber" onClick={runSurgicalPatch} disabled={patchBusy || !vocalPath}>
+                <Wrench size={12} /> {patchBusy ? "正在手术级局部精修..." : "执行局部精修并导出 24-bit WAV"}
+              </button>
+
+              {patchResult && patchResult.warnings.length > 0 && (
+                <div className="tm-warning-box">
+                  {patchResult.warnings.map((w, i) => (
+                    <div key={i} style={{ display: "flex", gap: 6 }}>
+                      <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === "curate" && (
+          <>
+            <div className="tm-card">
+              <div className="lab-section-title">
+                <span>Mode 2 · 人工批量喂料与 67 维声纹聚类提纯</span>
+                <span className="mono">{curateInputs.length} 源</span>
+              </div>
+              <div className="tm-row">
+                <button onClick={() => pickCurateFiles(false)}>
+                  <Plus size={12} /> 添加音频文件
+                </button>
+                <button onClick={() => pickCurateFiles(true)}>
+                  <FolderOpen size={12} /> 添加文件夹
+                </button>
+                {curateInputs.length > 0 && (
+                  <button onClick={() => setCurateInputs([])}>清空</button>
+                )}
+              </div>
+
+              {curateInputs.length > 0 && (
+                <div className="tm-list" style={{ maxHeight: 96 }}>
+                  {curateInputs.map((p) => (
+                    <div key={p} className="tm-list-item mono" style={{ fontSize: 10.5 }}>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="tm-grid-2">
+                <label style={{ fontSize: 11 }}>
+                  目标音色名称
+                  <input
+                    type="text"
+                    value={curateVoiceName}
+                    onChange={(e) => setCurateVoiceName(e.target.value)}
+                    style={{ width: "100%", marginTop: 3, padding: "4px 6px" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  输出目录
+                  <div style={{ display: "flex", gap: 4, marginTop: 3 }}>
+                    <input
+                      type="text"
+                      value={curateOutDir}
+                      onChange={(e) => setCurateOutDir(e.target.value)}
+                      placeholder="/path/to/curated"
+                      style={{ flex: 1, padding: "4px 6px" }}
+                    />
+                    <button
+                      onClick={async () => {
+                        const dir = await open({ directory: true, multiple: false });
+                        if (typeof dir === "string") setCurateOutDir(dir);
+                      }}
+                    >
+                      选择
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <div className="tm-grid-2">
+                <label style={{ fontSize: 11 }}>
+                  主说话人相似度阈值 ({(curateCfg.min_speaker_similarity * 100).toFixed(0)}%)
+                  <input
+                    type="range"
+                    min={0.55}
+                    max={0.95}
+                    step={0.01}
+                    value={curateCfg.min_speaker_similarity}
+                    onChange={(e) =>
+                      setCurateCfg({ ...curateCfg, min_speaker_similarity: Number(e.target.value) })
+                    }
+                    style={{ width: "100%" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  最低信噪比 ({curateCfg.min_snr_db.toFixed(0)} dB)
+                  <input
+                    type="range"
+                    min={4}
+                    max={24}
+                    step={1}
+                    value={curateCfg.min_snr_db}
+                    onChange={(e) => setCurateCfg({ ...curateCfg, min_snr_db: Number(e.target.value) })}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+              </div>
+
+              <div className="tm-row" style={{ fontSize: 11 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={curateCfg.separate_vocals}
+                    onChange={(e) => setCurateCfg({ ...curateCfg, separate_vocals: e.target.checked })}
+                  />
+                  预分离伴奏 (DSP)
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={curateCfg.dereverb_lead}
+                    onChange={(e) => setCurateCfg({ ...curateCfg, dereverb_lead: e.target.checked })}
+                  />
+                  预去混响 (DSP)
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={forgeVvoice}
+                    onChange={(e) => setForgeVvoice(e.target.checked)}
+                  />
+                  顺带蒸馏 .vvoice 试听胶囊
+                </label>
+              </div>
+
+              <button className="cta-cyan" onClick={runCurate} disabled={curateBusy}>
+                <Sparkles size={12} /> {curateBusy ? "正在切分与声纹聚类提纯..." : "开始全自动声纹提纯并导出切片"}
+              </button>
+            </div>
+
+            {curateOutcome && (
+              <div className="tm-card">
+                <div className="lab-section-title">
+                  <span>提纯战报 · {curateOutcome.voice_name}</span>
+                  <span className="tm-badge neon">
+                    {curateOutcome.curation.accepted_slices}/{curateOutcome.curation.candidate_slices} 保留
+                  </span>
+                </div>
+                <div className="meter-grid">
+                  <div className="meter-box">
+                    <div className="lbl">有效干声时长</div>
+                    <div className="val mono">{curateOutcome.curation.accepted_duration_sec.toFixed(1)}s</div>
+                  </div>
+                  <div className="meter-box">
+                    <div className="lbl">平均 SNR</div>
+                    <div className="val mono">{curateOutcome.curation.mean_snr_db.toFixed(1)} dB</div>
+                  </div>
+                  <div className="meter-box">
+                    <div className="lbl">声纹纯度</div>
+                    <div className="val mono">
+                      {(curateOutcome.curation.mean_speaker_similarity * 100).toFixed(1)}%
+                    </div>
+                  </div>
+                </div>
+                <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                  剔除明细：过短 {curateOutcome.curation.rejection_breakdown.too_short} · 低信噪比{" "}
+                  {curateOutcome.curation.rejection_breakdown.low_snr} · 无人声{" "}
+                  {curateOutcome.curation.rejection_breakdown.low_voicing} · 削波{" "}
+                  {curateOutcome.curation.rejection_breakdown.hard_clipped} · 杂音/旁白说话人{" "}
+                  {curateOutcome.curation.rejection_breakdown.off_speaker_outlier}
+                </div>
+                {curateOutcome.vvoice_capsule_path && hasActiveScene && onImportVvoice && (
+                  <button
+                    className="cta-amber"
+                    onClick={() => onImportVvoice(curateOutcome.vvoice_capsule_path!)}
+                  >
+                    将刚蒸馏的 .vvoice 胶囊直接点亮到当前声场
+                  </button>
+                )}
+                {curateOutcome.curation.warnings.length > 0 && (
+                  <div className="tm-warning-box">
+                    {curateOutcome.curation.warnings.map((w, i) => (
+                      <div key={i} style={{ display: "flex", gap: 6 }}>
+                        <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === "hunter" && (
+          <>
+            <div className="tm-card">
+              <div className="lab-section-title">
+                <span>Mode 3 · 一句话全自动 AI 三级寻声瀑布流</span>
+                <span className="tm-badge">L1 → L2 → L3</span>
+              </div>
+              <div className="tm-row">
+                <input
+                  type="text"
+                  value={huntPrompt}
+                  onChange={(e) => setHuntPrompt(e.target.value)}
+                  placeholder="例如：让弦卷心唱《Idol》升2半音"
+                  style={{ flex: 1, padding: "6px 8px" }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") runHunt();
+                  }}
+                />
+                <button className="cta-cyan" onClick={runHunt} disabled={huntBusy}>
+                  <Search size={12} /> {huntBusy ? "寻声中..." : "启动寻声"}
+                </button>
+              </div>
+              <div className="tm-row" style={{ fontSize: 11 }}>
+                <button
+                  onClick={async () => {
+                    const p = await open({
+                      multiple: false,
+                      filters: [{ name: "Audio", extensions: ["wav", "flac", "mp3", "ogg", "m4a"] }],
+                    });
+                    if (typeof p === "string") setHuntRefPath(p);
+                  }}
+                >
+                  可选：挂载 15-30s 参考干声（触发 L2 秒出试听）
+                </button>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={allowOnline}
+                    onChange={(e) => setAllowOnline(e.target.checked)}
+                  />
+                  联网检索社区音模 (HuggingFace)
+                </label>
+              </div>
+              {huntRefPath && (
+                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                  参考干声: {huntRefPath}
+                </div>
+              )}
+            </div>
+
+            {huntPlan && (
+              <div className="tm-card">
+                <div className="lab-section-title">
+                  <span>
+                    角色：{huntPlan.intent.character_query || "未识别"} · 曲目：
+                    {huntPlan.intent.song_query || "未指定"}
+                    {huntPlan.intent.transpose_hint != null
+                      ? ` (${huntPlan.intent.transpose_hint > 0 ? "+" : ""}${huntPlan.intent.transpose_hint}st)`
+                      : ""}
+                  </span>
+                  <span className="tm-badge neon">{HUNT_TIER_LABEL[huntPlan.selected_tier]}</span>
+                </div>
+
+                {huntPlan.local_candidates.length > 0 && (
+                  <div className="tm-list">
+                    {huntPlan.local_candidates.map((c, idx) => (
+                      <div key={idx} className="tm-list-item">
+                        <div>
+                          <strong>{c.character_name}</strong>{" "}
+                          <span className="tm-badge">{c.model_tier}</span>
+                          <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                            {c.model_path}
+                          </div>
+                        </div>
+                        <span className="mono">{(c.match_score * 100).toFixed(0)}%</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                  {huntPlan.execution_steps.map((step, i) => (
+                    <div key={i} style={{ color: "var(--ink-primary)" }}>
+                      {i + 1}. {step}
+                    </div>
+                  ))}
+                </div>
+
+                {huntPlan.warnings.length > 0 && (
+                  <div className="tm-warning-box">
+                    {huntPlan.warnings.map((w, i) => (
+                      <div key={i} style={{ display: "flex", gap: 6 }}>
+                        <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="tm-card">
+              <div className="lab-section-title">
+                <span>本地角色音模资产库 (CharacterAssetVault)</span>
+                <span className="mono">{vaultAssets.length} 个角色</span>
+              </div>
+              {vaultAssets.length > 0 ? (
+                <div className="tm-list" style={{ maxHeight: 140 }}>
+                  {vaultAssets.map((a) => (
+                    <div key={a.asset_id} className="tm-list-item">
+                      <div>
+                        <strong>{a.character_name}</strong>{" "}
+                        <span className="tm-badge">{a.model_tier}</span>
+                        <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+                          {a.model_path}
+                        </div>
+                      </div>
+                      <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                        {a.aliases.join(" / ")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                  资产库尚空。登记本地 `.pth` / `.safetensors` / `.vvoice` 后，L1 寻声可毫秒级复用。
+                </div>
+              )}
+
+              <div className="tm-grid-2">
+                <input
+                  type="text"
+                  placeholder="角色名（如：弦卷心）"
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  style={{ padding: "4px 6px" }}
+                />
+                <input
+                  type="text"
+                  placeholder="别名（逗号分隔，如 Kokoro, 心心）"
+                  value={regAliases}
+                  onChange={(e) => setRegAliases(e.target.value)}
+                  style={{ padding: "4px 6px" }}
+                />
+              </div>
+              <div className="tm-row">
+                <select
+                  value={regTier}
+                  onChange={(e) => setRegTier(e.target.value as ModelTier)}
+                  style={{ padding: "4px 6px" }}
+                >
+                  <option value="studio_rvc_v2">Studio RVC v2 (.pth)</option>
+                  <option value="safetensors">Safetensors</option>
+                  <option value="preview_vvoice">Preview .vvoice</option>
+                </select>
+                <input
+                  type="text"
+                  placeholder="模型路径"
+                  value={regModelPath}
+                  onChange={(e) => setRegModelPath(e.target.value)}
+                  style={{ flex: 1, padding: "4px 6px" }}
+                />
+                <button
+                  onClick={async () => {
+                    const p = await open({
+                      multiple: false,
+                      filters: [{ name: "Voice Model", extensions: ["pth", "safetensors", "vvoice"] }],
+                    });
+                    if (typeof p === "string") setRegModelPath(p);
+                  }}
+                >
+                  浏览
+                </button>
+                <button className="cta-cyan" onClick={registerVaultAsset}>
+                  入库
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}
