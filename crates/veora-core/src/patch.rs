@@ -101,15 +101,14 @@ pub fn surgical_patch_vocal_buffer(
 /// Inspect a vocal buffer and apply a surgical localized patch, optionally dispatching the `±1.5 s`
 /// crack context window to the configured studio neural node (`RVC v2 48k` / `Seed-VC`) with
 /// GCC-PHAT sub-sample alignment and seamless Hann crossfade splicing (bit-exact outside window).
-pub fn surgical_patch_vocal_buffer_with_node(
-    vocal: &AudioBuffer,
+fn apply_surgical_patch_in_place(
+    working: &mut AudioBuffer,
     req: &SurgicalPatchRequest,
     capsule: Option<&VoiceDnaCapsule>,
     data_dir: Option<&Path>,
-) -> Result<(AudioBuffer, SurgicalPatchResult), CoreError> {
-    let before = inspect_vocal_quality(vocal);
-    let total = vocal.num_frames();
-    let sr = vocal.sample_rate.max(1);
+) -> Result<(f32, f32, bool, String, Vec<String>), CoreError> {
+    let total = working.num_frames();
+    let sr = working.sample_rate.max(1);
     let duration = total as f32 / sr as f32;
     let safe_start = if req.start_sec.is_finite() { req.start_sec } else { 0.0 };
     let safe_end = if req.end_sec.is_finite() { req.end_sec } else { safe_start };
@@ -120,7 +119,6 @@ pub fn surgical_patch_vocal_buffer_with_node(
     let safe_protect = if req.protect.is_finite() { req.protect } else { 0.35 };
     let safe_formant = if req.formant_shift.is_finite() { req.formant_shift } else { 1.0 };
 
-    let mut working = vocal.clone();
     let mut used_voice_resynth = false;
     let mut backend_used = "pure-dsp".to_string();
     let mut warnings = Vec::new();
@@ -303,7 +301,7 @@ pub fn surgical_patch_vocal_buffer_with_node(
                     .map(|ch| ch[rel_start..rel_end].to_vec())
                     .collect();
                 let sub_buf = AudioBuffer::from_planar(sr, sub_channels)?;
-                splice_patched_window_in_place(&mut working, &sub_buf, patch_start, xf_frames)?;
+                splice_patched_window_in_place(working, &sub_buf, patch_start, xf_frames)?;
                 used_voice_resynth = true;
                 remaining_pitch = 0.0;
             }
@@ -319,14 +317,33 @@ pub fn surgical_patch_vocal_buffer_with_node(
         declip_strength: req.declip_strength,
         gain_db: req.gain_db,
     };
-    apply_local_dsp_patch_in_place(&mut working, &dsp_params)?;
+    apply_local_dsp_patch_in_place(working, &dsp_params)?;
 
+    Ok((
+        start_sec,
+        end_sec,
+        used_voice_resynth,
+        backend_used,
+        warnings,
+    ))
+}
+
+pub fn surgical_patch_vocal_buffer_with_node(
+    vocal: &AudioBuffer,
+    req: &SurgicalPatchRequest,
+    capsule: Option<&VoiceDnaCapsule>,
+    data_dir: Option<&Path>,
+) -> Result<(AudioBuffer, SurgicalPatchResult), CoreError> {
+    let before = inspect_vocal_quality(vocal);
+    let mut working = vocal.clone();
+    let (patched_start_sec, patched_end_sec, used_voice_resynth, backend_used, warnings) =
+        apply_surgical_patch_in_place(&mut working, req, capsule, data_dir)?;
     let after = inspect_vocal_quality(&working);
     Ok((
         working,
         SurgicalPatchResult {
-            patched_start_sec: start_sec,
-            patched_end_sec: end_sec,
+            patched_start_sec,
+            patched_end_sec,
             used_voice_resynth,
             backend_used,
             before,
@@ -496,10 +513,9 @@ pub fn batch_auto_patch_vocal_buffer_with_node(
             neural_index_path: req.neural_index_path.clone(),
             neural_reference_clip_path: req.neural_reference_clip_path.clone(),
         };
-        let (next_buf, res) =
-            surgical_patch_vocal_buffer_with_node(&working, &single_req, capsule, data_dir)?;
-        working = next_buf;
-        for w in res.warnings {
+        let (patched_start_sec, patched_end_sec, _used_resynth, backend_used, item_warnings) =
+            apply_surgical_patch_in_place(&mut working, &single_req, capsule, data_dir)?;
+        for w in item_warnings {
             if !warnings.contains(&w) {
                 warnings.push(w);
             }
@@ -508,9 +524,9 @@ pub fn batch_auto_patch_vocal_buffer_with_node(
             defect_id: defect.id,
             kind: format!("{:?}", defect.kind),
             severity: defect.severity,
-            start_sec: res.patched_start_sec,
-            end_sec: res.patched_end_sec,
-            backend_used: res.backend_used,
+            start_sec: patched_start_sec,
+            end_sec: patched_end_sec,
+            backend_used,
         });
     }
 
@@ -962,5 +978,51 @@ mod tests {
         .unwrap();
         assert_eq!(res_none.defects_patched, 0);
         assert_eq!(patched_none.channels[0][0].to_bits(), buf.channels[0][0].to_bits());
+    }
+
+    #[test]
+    fn red_team_batch_auto_patch_handles_nan_poisoned_and_non_finite_request_in_place() {
+        let sr = 48_000u32;
+        let n = (2.0 * sr as f32) as usize;
+        let mut samples: Vec<f32> = (0..n)
+            .map(|i| 0.30 * (2.0 * PI * 261.63 * i as f32 / sr as f32).sin())
+            .collect();
+        // Inject two hard-clip zones plus NaN/Inf poison
+        for x in &mut samples[18_000..24_000] {
+            *x = (*x * 6.0).clamp(-1.0, 1.0);
+        }
+        for x in &mut samples[60_000..66_000] {
+            *x = (*x * 6.0).clamp(-1.0, 1.0);
+        }
+        samples[20_000] = f32::NAN;
+        samples[62_000] = f32::INFINITY;
+
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+        let (patched, res) = batch_auto_patch_vocal_buffer_with_node(
+            &buf,
+            &BatchAutoPatchRequest {
+                min_severity: f32::NAN,
+                max_defects: 0, // clamped to 1
+                crossfade_ms: f32::INFINITY,
+                resynth_with_voice: false,
+                protect: f32::NAN,
+                formant_shift: f32::NEG_INFINITY,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(res.defects_targeted <= 1);
+        assert!(res.after.health_score.is_finite());
+        // Patched windows must have no NaN/Inf remaining
+        for item in &res.items {
+            let s = ((item.start_sec * sr as f32) as usize).min(patched.num_frames());
+            let e = ((item.end_sec * sr as f32) as usize).min(patched.num_frames());
+            for ch in &patched.channels {
+                assert!(ch[s..e].iter().all(|v| v.is_finite()));
+            }
+        }
     }
 }

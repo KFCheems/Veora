@@ -486,18 +486,27 @@ fn run_patch(args: &[String]) {
         print_usage();
         std::process::exit(1);
     });
-    let start_sec: f32 = parse_arg(args, "--start")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
-            eprintln!("Missing or invalid --start <sec>");
-            std::process::exit(1);
-        });
-    let end_sec: f32 = parse_arg(args, "--end")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
-            eprintln!("Missing or invalid --end <sec>");
-            std::process::exit(1);
-        });
+    let auto_all = args.iter().any(|a| a == "--auto-all");
+    let start_sec: f32 = if auto_all {
+        0.0
+    } else {
+        parse_arg(args, "--start")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| {
+                eprintln!("Missing or invalid --start <sec>");
+                std::process::exit(1);
+            })
+    };
+    let end_sec: f32 = if auto_all {
+        0.0
+    } else {
+        parse_arg(args, "--end")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| {
+                eprintln!("Missing or invalid --end <sec>");
+                std::process::exit(1);
+            })
+    };
     let output_path = parse_arg(args, "--output").unwrap_or_else(|| {
         eprintln!("Missing --output <out.wav>");
         std::process::exit(1);
@@ -552,7 +561,7 @@ fn run_patch(args: &[String]) {
     };
 
     let data_dir = default_data_dir();
-    if args.iter().any(|a| a == "--auto-all") {
+    if auto_all {
         let batch_req = BatchAutoPatchRequest {
             min_severity: parse_arg(args, "--min-severity")
                 .and_then(|s| s.parse().ok())

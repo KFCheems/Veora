@@ -881,6 +881,32 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
+struct PartFileGuard(Option<PathBuf>);
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn is_exact_loopback_http(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    for prefix in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_community_base_url(base_url: &str) -> bool {
+    base_url.starts_with("https://") || is_exact_loopback_http(base_url)
+}
+
 fn stream_download_with_sha256(
     url: &str,
     dest_path: &Path,
@@ -896,12 +922,22 @@ fn stream_download_with_sha256(
         dest_path.extension().and_then(|e| e.to_str()).unwrap_or("bin"),
         Uuid::new_v4()
     ));
+    let mut part_guard = PartFileGuard(Some(part_path.clone()));
+    let proto = if is_exact_loopback_http(url) {
+        "=http,https"
+    } else {
+        "=https"
+    };
 
     let mut child = Command::new("curl")
         .arg("--fail")
         .arg("--silent")
         .arg("--show-error")
         .arg("--location")
+        .arg("--proto")
+        .arg(proto)
+        .arg("--proto-redir")
+        .arg(proto)
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("--max-filesize")
@@ -934,7 +970,6 @@ fn stream_download_with_sha256(
             let _ = child.kill();
             let _ = child.wait();
             drop(out_file);
-            let _ = fs::remove_file(&part_path);
             return Err(CoreError::Other(format!(
                 "Community model download exceeded hard size limit of {} bytes for '{url}'",
                 max_bytes
@@ -948,7 +983,6 @@ fn stream_download_with_sha256(
 
     let output = child.wait_with_output()?;
     if !output.status.success() {
-        let _ = fs::remove_file(&part_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CoreError::Other(format!(
             "curl download failed for '{url}' ({}): {}",
@@ -957,7 +991,6 @@ fn stream_download_with_sha256(
         )));
     }
     if total == 0 {
-        let _ = fs::remove_file(&part_path);
         return Err(CoreError::Other(format!(
             "Downloaded file from '{url}' is empty (0 bytes)"
         )));
@@ -965,6 +998,7 @@ fn stream_download_with_sha256(
 
     let digest = hex_encode_lower(&hasher.finalize());
     fs::rename(&part_path, dest_path)?;
+    part_guard.0 = None;
     Ok((total, digest))
 }
 
@@ -983,15 +1017,20 @@ pub fn download_community_rvc_model(
         .filter(|s| !s.is_empty())
         .unwrap_or("https://huggingface.co")
         .trim_end_matches('/');
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")) {
+    if !is_safe_community_base_url(base_url) {
         return Err(CoreError::Other(format!(
-            "Refusing insecure community download base_url '{base_url}' (must be https:// or loopback)"
+            "Refusing insecure community download base_url '{base_url}' (must be https:// or exact loopback)"
         )));
     }
 
     let max_mb = req.max_file_size_mb.clamp(1, 1024);
     let max_bytes = max_mb.saturating_mul(1024 * 1024);
     let timeout_secs = req.timeout_secs.clamp(5, 600);
+    let proto = if is_exact_loopback_http(base_url) {
+        "=http,https"
+    } else {
+        "=https"
+    };
 
     // 1. Fetch model repo manifest JSON (bounded 1 MiB)
     let api_url = format!("{base_url}/api/models/{repo_id}");
@@ -1000,6 +1039,10 @@ pub fn download_community_rvc_model(
         .arg("--silent")
         .arg("--show-error")
         .arg("--location")
+        .arg("--proto")
+        .arg(proto)
+        .arg("--proto-redir")
+        .arg(proto)
         .arg("--max-time")
         .arg(timeout_secs.min(30).to_string())
         .arg("--max-filesize")
@@ -3311,6 +3354,48 @@ exit /b 0\r\n",
         )
         .expect_err("non-HTTPS non-loopback base_url must be rejected");
         assert!(err.to_string().contains("insecure"));
+        // Red-team: spoofed loopback-prefix hostnames must also be rejected
+        assert!(!is_safe_community_base_url("http://localhost.evil.com"));
+        assert!(!is_safe_community_base_url("http://127.0.0.1.evil.com"));
+        assert!(is_safe_community_base_url("http://127.0.0.1:8080"));
+        assert!(is_safe_community_base_url("https://huggingface.co"));
+
+        // Red-team: oversized streaming download must abort cleanly and leave zero .part files
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let payload = vec![0xABu8; 4096];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+        fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("oversized.pth");
+        let over_err = stream_download_with_sha256(
+            &format!("http://{addr}/oversized.pth"),
+            &dest,
+            512,
+            10,
+        )
+        .expect_err("payload > max_bytes must fail");
+        let _ = server.join();
+        assert!(!over_err.to_string().is_empty());
+        assert!(!dest.exists());
+        let leftover_parts: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+            .collect();
+        assert!(leftover_parts.is_empty(), "RAII PartFileGuard must clean up .part files");
         let _ = fs::remove_dir_all(&tmp);
     }
 
