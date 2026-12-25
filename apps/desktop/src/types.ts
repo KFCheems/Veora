@@ -788,6 +788,17 @@ export interface AutonomousCoverRequest {
   run_post_qc: boolean;
 }
 
+export interface PublicSourcingOutcome {
+  output_dir: string;
+  ytdlp_binary: string;
+  queries_attempted: number;
+  downloaded_files: string[];
+  total_duration_sec: number;
+  total_bytes: number;
+  stopped_reason: string;
+  warnings: string[];
+}
+
 export interface AutonomousCoverOutcome {
   plan: VoiceHuntPlan;
   executed_tier: HuntTier;
@@ -798,6 +809,7 @@ export interface AutonomousCoverOutcome {
   converted_vocal_path: string | null;
   master_mix_path: string | null;
   qc_report: VocalQualityReport | null;
+  sourcing_outcome: PublicSourcingOutcome | null;
   curation_outcome: DatasetCurationOutcome | null;
   train_job: NeuralTrainJobStatus | null;
   registered_asset: CharacterAssetCard | null;

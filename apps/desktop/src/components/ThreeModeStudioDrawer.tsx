@@ -141,6 +141,7 @@ export function ThreeModeStudioDrawer({
   const [autoSongPath, setAutoSongPath] = useState("");
   const [autoOutDir, setAutoOutDir] = useState("");
   const [autoRawSources, setAutoRawSources] = useState<string[]>([]);
+  const [allowPublicSourcing, setAllowPublicSourcing] = useState(false);
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoOutcome, setAutoOutcome] = useState<AutonomousCoverOutcome | null>(null);
@@ -582,6 +583,7 @@ export function ThreeModeStudioDrawer({
           reference_clip_path: huntRefPath.trim() ? huntRefPath.trim() : null,
           raw_source_paths: autoRawSources,
           allow_online_lookup: allowOnline,
+          allow_public_sourcing: allowPublicSourcing,
           allow_auto_train: allowAutoTrain,
           train_epochs: 200,
           run_post_qc: true,
@@ -1370,6 +1372,14 @@ export function ThreeModeStudioDrawer({
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <input
                       type="checkbox"
+                      checked={allowPublicSourcing}
+                      onChange={(e) => setAllowPublicSourcing(e.target.checked)}
+                    />
+                    L3 全网自动拉源 (yt-dlp)
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <input
+                      type="checkbox"
                       checked={allowAutoTrain}
                       onChange={(e) => setAllowAutoTrain(e.target.checked)}
                     />
@@ -1401,6 +1411,12 @@ export function ThreeModeStudioDrawer({
                     </div>
                   ))}
                 </div>
+                {autoOutcome.sourcing_outcome && (
+                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>
+                    L3 自动拉源: {autoOutcome.sourcing_outcome.downloaded_files.length} 文件 ·{" "}
+                    {autoOutcome.sourcing_outcome.total_duration_sec.toFixed(1)} s ({autoOutcome.sourcing_outcome.stopped_reason})
+                  </div>
+                )}
                 {autoOutcome.master_mix_path && (
                   <div className="mono" style={{ fontSize: 10.5, color: "#7dffb0" }}>
                     成品母带: {autoOutcome.master_mix_path}

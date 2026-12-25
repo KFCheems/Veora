@@ -778,6 +778,351 @@ fn default_true() -> bool {
     true
 }
 
+fn default_max_items_per_query() -> u32 {
+    2
+}
+
+fn default_max_total_files() -> usize {
+    6
+}
+
+fn default_target_duration_secs() -> f32 {
+    900.0
+}
+
+fn default_max_single_item_secs() -> u32 {
+    600
+}
+
+fn default_max_disk_mb() -> u64 {
+    256
+}
+
+fn default_per_query_timeout_secs() -> u64 {
+    120
+}
+
+/// Resource-bounded configuration for L3 public vocal/character-song audio sourcing via `yt-dlp`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicSourcingConfig {
+    /// Explicit executable path/name (falls back to `VEORA_YTDLP_BIN` env var or `"yt-dlp"`).
+    #[serde(default)]
+    pub ytdlp_bin: Option<String>,
+    /// Maximum items fetched per search query (clamped 1..=5, default 2).
+    #[serde(default = "default_max_items_per_query")]
+    pub max_items_per_query: u32,
+    /// Hard cap on total downloaded audio files across all queries (clamped 1..=12, default 6).
+    #[serde(default = "default_max_total_files")]
+    pub max_total_files: usize,
+    /// Hard cumulative audio duration budget in seconds (clamped 10..=3600, default 900 s = 15 min).
+    #[serde(default = "default_target_duration_secs")]
+    pub target_duration_secs: f32,
+    /// Max single-video duration filter passed to `yt-dlp --match-filter` (clamped 30..=1800, default 600 s).
+    #[serde(default = "default_max_single_item_secs")]
+    pub max_single_item_secs: u32,
+    /// Hard disk quota in MiB for the sourcing directory (clamped 5..=2048, default 256 MiB).
+    #[serde(default = "default_max_disk_mb")]
+    pub max_disk_mb: u64,
+    /// Per-query subprocess timeout in seconds (clamped 5..=600, default 120 s).
+    #[serde(default = "default_per_query_timeout_secs")]
+    pub per_query_timeout_secs: u64,
+}
+
+impl Default for PublicSourcingConfig {
+    fn default() -> Self {
+        Self {
+            ytdlp_bin: None,
+            max_items_per_query: default_max_items_per_query(),
+            max_total_files: default_max_total_files(),
+            target_duration_secs: default_target_duration_secs(),
+            max_single_item_secs: default_max_single_item_secs(),
+            max_disk_mb: default_max_disk_mb(),
+            per_query_timeout_secs: default_per_query_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicSourcingOutcome {
+    pub output_dir: String,
+    pub ytdlp_binary: String,
+    pub queries_attempted: usize,
+    pub downloaded_files: Vec<String>,
+    pub total_duration_sec: f32,
+    pub total_bytes: u64,
+    pub stopped_reason: String,
+    pub warnings: Vec<String>,
+}
+
+fn sanitize_sourcing_query(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .trim_start_matches('-')
+        .trim()
+        .to_string();
+    cleaned.chars().take(160).collect()
+}
+
+fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "wav" | "flac" | "mp3" | "ogg" | "m4a" | "opus"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn probe_audio_duration_secs(path: &Path) -> f32 {
+    // Fast-path RIFF/WAVE header inspection to avoid full decode when checking budget.
+    if let Ok(bytes) = fs::read(path) {
+        if bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            let mut pos = 12usize;
+            let mut byte_rate = 0u32;
+            let mut data_size = 0u32;
+            while pos + 8 <= bytes.len() {
+                let id = &bytes[pos..pos + 4];
+                let size = u32::from_le_bytes([
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]);
+                let payload_start = pos + 8;
+                if id == b"fmt " && payload_start + 12 <= bytes.len() {
+                    byte_rate = u32::from_le_bytes([
+                        bytes[payload_start + 8],
+                        bytes[payload_start + 9],
+                        bytes[payload_start + 10],
+                        bytes[payload_start + 11],
+                    ]);
+                } else if id == b"data" {
+                    data_size = size;
+                    break;
+                }
+                let advance = (size as usize).saturating_add(size as usize & 1);
+                pos = payload_start.saturating_add(advance);
+            }
+            if byte_rate > 0 && data_size > 0 {
+                return data_size as f32 / byte_rate as f32;
+            }
+        }
+    }
+    decode_audio_file(path)
+        .map(|b| b.duration_seconds() as f32)
+        .unwrap_or(0.0)
+}
+
+fn scan_sourced_audio_dir(dir: &Path) -> (Vec<String>, f32, u64) {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.is_file() && is_supported_audio_file(p))
+        .collect();
+    files.sort();
+    let mut total_dur = 0.0_f32;
+    let mut total_bytes = 0_u64;
+    let mut paths = Vec::with_capacity(files.len());
+    for p in files {
+        if let Ok(meta) = fs::metadata(&p) {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+        total_dur += probe_audio_duration_secs(&p);
+        paths.push(p.to_string_lossy().into_owned());
+    }
+    (paths, total_dur, total_bytes)
+}
+
+/// Execute L3 public audio sourcing using `yt-dlp` with strict shell-free argv isolation,
+/// per-query timeout, and hard duration / file-count / disk-quota budgets.
+pub fn download_public_sourcing_audio(
+    sourcing_plan: &[SourcingQuerySpec],
+    output_dir: &Path,
+    cfg: &PublicSourcingConfig,
+) -> Result<PublicSourcingOutcome, CoreError> {
+    if sourcing_plan.is_empty() {
+        return Err(CoreError::Other(
+            "L3 sourcing plan is empty; cannot download public audio".to_string(),
+        ));
+    }
+    fs::create_dir_all(output_dir)?;
+
+    let ytdlp_bin = cfg
+        .ytdlp_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("VEORA_YTDLP_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "yt-dlp".to_string());
+
+    let max_items = cfg.max_items_per_query.clamp(1, 5);
+    let max_total_files = cfg.max_total_files.clamp(1, 12);
+    let target_dur = if cfg.target_duration_secs.is_finite() {
+        cfg.target_duration_secs.clamp(10.0, 3600.0)
+    } else {
+        default_target_duration_secs()
+    };
+    let max_single_secs = cfg.max_single_item_secs.clamp(30, 1800);
+    let max_disk_mb = cfg.max_disk_mb.clamp(5, 2048);
+    let max_disk_bytes = max_disk_mb.saturating_mul(1024 * 1024);
+    let timeout = Duration::from_secs(cfg.per_query_timeout_secs.clamp(5, 600));
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut queries_attempted: usize = 0;
+    let mut stopped_reason = "all_queries_exhausted".to_string();
+
+    for (idx, spec) in sourcing_plan.iter().enumerate() {
+        let (existing_files, existing_dur, existing_bytes) = scan_sourced_audio_dir(output_dir);
+        if existing_dur >= target_dur {
+            stopped_reason = "duration_budget_reached".to_string();
+            break;
+        }
+        if existing_files.len() >= max_total_files {
+            stopped_reason = "file_count_budget_reached".to_string();
+            break;
+        }
+        if existing_bytes >= max_disk_bytes {
+            stopped_reason = "disk_quota_reached".to_string();
+            break;
+        }
+
+        let clean_query = sanitize_sourcing_query(&spec.query);
+        if clean_query.is_empty() {
+            warnings.push(format!("Skipped empty/invalid sourcing query at index {idx}."));
+            continue;
+        }
+        queries_attempted += 1;
+
+        let remaining_slots = max_total_files.saturating_sub(existing_files.len()) as u32;
+        let query_items = max_items.min(remaining_slots.max(1));
+        let out_template = output_dir
+            .join(format!("q{:02}_%(autonumber)02d_%(id)s.%(ext)s", idx + 1))
+            .to_string_lossy()
+            .into_owned();
+        let search_expr = format!("ytsearch{query_items}:{clean_query}");
+        let match_filter = format!("duration <= {max_single_secs} & !is_live");
+        let max_filesize = format!("{max_disk_mb}M");
+
+        let mut cmd = Command::new(&ytdlp_bin);
+        cmd.arg("--no-playlist")
+            .arg("--ignore-errors")
+            .arg("--no-warnings")
+            .arg("--extract-audio")
+            .arg("--audio-format")
+            .arg("wav")
+            .arg("--audio-quality")
+            .arg("0")
+            .arg("--match-filter")
+            .arg(&match_filter)
+            .arg("--max-filesize")
+            .arg(&max_filesize)
+            .arg("--output")
+            .arg(&out_template)
+            .arg("--")
+            .arg(&search_expr)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoreError::Other(format!(
+                    "yt-dlp executable '{ytdlp_bin}' not found; install yt-dlp or set VEORA_YTDLP_BIN to enable L3 public audio sourcing"
+                )));
+            }
+            Err(e) => {
+                return Err(CoreError::Other(format!(
+                    "Failed to launch yt-dlp '{ytdlp_bin}': {e}"
+                )));
+            }
+        };
+
+        let started = Instant::now();
+        let mut timed_out = false;
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        timed_out = true;
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    warnings.push(format!("Query {} wait error: {e}", idx + 1));
+                    break None;
+                }
+            }
+        };
+
+        if timed_out {
+            warnings.push(format!(
+                "L3 sourcing query '{}' timed out after {} s and was terminated.",
+                clean_query,
+                timeout.as_secs()
+            ));
+        } else if let Some(status) = exit_status {
+            if !status.success() {
+                warnings.push(format!(
+                    "yt-dlp exited with status {} on query '{}' (partial files kept if valid).",
+                    status, clean_query
+                ));
+            }
+        }
+
+        let (cur_files, cur_dur, cur_bytes) = scan_sourced_audio_dir(output_dir);
+        if cur_dur >= target_dur {
+            stopped_reason = "duration_budget_reached".to_string();
+            break;
+        }
+        if cur_files.len() >= max_total_files {
+            stopped_reason = "file_count_budget_reached".to_string();
+            break;
+        }
+        if cur_bytes >= max_disk_bytes {
+            stopped_reason = "disk_quota_reached".to_string();
+            break;
+        }
+    }
+
+    let (downloaded_files, total_duration_sec, total_bytes) = scan_sourced_audio_dir(output_dir);
+    if downloaded_files.is_empty() {
+        warnings.push(
+            "L3 public sourcing completed with 0 downloaded audio files; verify network access or provide local raw_source_paths."
+                .to_string(),
+        );
+    }
+
+    Ok(PublicSourcingOutcome {
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        ytdlp_binary: ytdlp_bin,
+        queries_attempted,
+        downloaded_files,
+        total_duration_sec,
+        total_bytes,
+        stopped_reason,
+        warnings,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousCoverRequest {
     pub prompt: String,
@@ -797,7 +1142,13 @@ pub struct AutonomousCoverRequest {
     pub raw_source_paths: Vec<String>,
     #[serde(default)]
     pub allow_online_lookup: bool,
-    /// Allow L3 to submit and wait for remote GPU `/v1/train` when `raw_source_paths` are provided.
+    /// Allow L3 to automatically download public solo vocals/character songs via `yt-dlp` when no local model or raw_source_paths exist.
+    #[serde(default)]
+    pub allow_public_sourcing: bool,
+    /// Optional resource/duration budget configuration for L3 `yt-dlp` public sourcing.
+    #[serde(default)]
+    pub sourcing_config: Option<PublicSourcingConfig>,
+    /// Allow L3 to submit and wait for remote GPU `/v1/train` when raw sources (local or L3-sourced) are available.
     #[serde(default)]
     pub allow_auto_train: bool,
     #[serde(default)]
@@ -822,6 +1173,7 @@ pub struct AutonomousCoverOutcome {
     pub converted_vocal_path: Option<String>,
     pub master_mix_path: Option<String>,
     pub qc_report: Option<VocalQualityReport>,
+    pub sourcing_outcome: Option<PublicSourcingOutcome>,
     pub curation_outcome: Option<DatasetCurationOutcome>,
     pub train_job: Option<NeuralTrainJobStatus>,
     pub registered_asset: Option<CharacterAssetCard>,
@@ -965,6 +1317,7 @@ pub fn execute_autonomous_cover(
     let mut model_path: Option<String> = None;
     let mut index_path: Option<String> = None;
     let mut reference_clip: Option<String> = None;
+    let mut sourcing_outcome: Option<PublicSourcingOutcome> = None;
     let mut curation_outcome: Option<DatasetCurationOutcome> = None;
     let mut train_job: Option<NeuralTrainJobStatus> = None;
     let mut registered_asset: Option<CharacterAssetCard> = None;
@@ -984,7 +1337,7 @@ pub fn execute_autonomous_cover(
             detail: format!("L1 Studio RVC v2 hit: {}", studio.model_path),
             elapsed_ms: 0,
         });
-    } else if !req.raw_source_paths.is_empty() && req.allow_auto_train {
+    } else if (!req.raw_source_paths.is_empty() || req.allow_public_sourcing) && req.allow_auto_train {
         executed_tier = HuntTier::L3AutonomousSourcingAndTrain;
         let voice_name = if plan.intent.character_query.trim().is_empty() {
             "AutonomousVoice".to_string()
@@ -994,9 +1347,53 @@ pub fn execute_autonomous_cover(
         let safe_slug = sanitize_slug(&voice_name);
         let curated_dir = out_dir.join(format!("curated_{safe_slug}"));
 
-        // L3.2: 67-D speaker-purity curation
+        // L3.1: Optional controlled public audio sourcing via yt-dlp when no local raw_source_paths exist
+        let mut raw_paths: Vec<PathBuf> = req.raw_source_paths.iter().map(PathBuf::from).collect();
+        if raw_paths.is_empty() && req.allow_public_sourcing {
+            let t_src = Instant::now();
+            let sourced_dir = out_dir.join(format!("sourced_{safe_slug}"));
+            let src_cfg = req.sourcing_config.clone().unwrap_or_default();
+            match download_public_sourcing_audio(&plan.sourcing_plan, &sourced_dir, &src_cfg) {
+                Ok(outcome) => {
+                    warnings.extend(outcome.warnings.clone());
+                    let count = outcome.downloaded_files.len();
+                    let dur_s = outcome.total_duration_sec;
+                    let stopped = outcome.stopped_reason.clone();
+                    raw_paths = outcome.downloaded_files.iter().map(PathBuf::from).collect();
+                    steps.push(AutonomousStepReport {
+                        stage: "l3_public_sourcing".to_string(),
+                        status: if count > 0 {
+                            AutonomousStageStatus::Completed
+                        } else {
+                            AutonomousStageStatus::Blocked
+                        },
+                        detail: format!(
+                            "sourced {count} file(s) ({dur_s:.1} s, reason={stopped}) -> {}",
+                            outcome.output_dir
+                        ),
+                        elapsed_ms: t_src.elapsed().as_millis() as u64,
+                    });
+                    sourcing_outcome = Some(outcome);
+                }
+                Err(e) => {
+                    let msg = format!("L3 public sourcing failed: {e}");
+                    if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                        return Err(CoreError::Other(msg));
+                    }
+                    warnings.push(msg.clone());
+                    steps.push(AutonomousStepReport {
+                        stage: "l3_public_sourcing".to_string(),
+                        status: AutonomousStageStatus::Blocked,
+                        detail: msg,
+                        elapsed_ms: t_src.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+        }
+
+        // L3.2: 67-D speaker-purity curation (proceed only when we have raw audio files)
+        if !raw_paths.is_empty() {
         let t_curate = Instant::now();
-        let raw_paths: Vec<PathBuf> = req.raw_source_paths.iter().map(PathBuf::from).collect();
         let curate_cfg = CurationConfig {
             separate_vocals: false,
             dereverb_lead: false,
@@ -1114,6 +1511,7 @@ pub fn execute_autonomous_cover(
             registered_asset = Some(card);
             train_job = Some(job);
         }
+        }
     }
 
     // Fallback to L2 Seed-VC zero-shot if L1/L3 didn't yield an RVC v2 checkpoint and a reference clip exists
@@ -1172,6 +1570,7 @@ pub fn execute_autonomous_cover(
             converted_vocal_path: None,
             master_mix_path: None,
             qc_report: None,
+            sourcing_outcome,
             curation_outcome,
             train_job,
             registered_asset,
@@ -1264,6 +1663,7 @@ pub fn execute_autonomous_cover(
             converted_vocal_path: None,
             master_mix_path: None,
             qc_report: None,
+            sourcing_outcome,
             curation_outcome,
             train_job,
             registered_asset,
@@ -1374,6 +1774,7 @@ pub fn execute_autonomous_cover(
         converted_vocal_path: Some(converted_vocal_path),
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         qc_report,
+        sourcing_outcome,
         curation_outcome,
         train_job,
         registered_asset,
@@ -1691,7 +2092,9 @@ mod tests {
                 reference_clip_path: None,
                 raw_source_paths: vec![],
                 allow_online_lookup: false,
-                allow_auto_train: false,
+                allow_public_sourcing: false,
+                sourcing_config: None,
+            allow_auto_train: false,
                 train_epochs: None,
                 train_poll_interval_ms: None,
                 train_max_wait_secs: None,
@@ -1726,7 +2129,9 @@ mod tests {
                 reference_clip_path: Some(ref_wav.to_string_lossy().into_owned()),
                 raw_source_paths: vec![],
                 allow_online_lookup: false,
-                allow_auto_train: false,
+                allow_public_sourcing: false,
+                sourcing_config: None,
+            allow_auto_train: false,
                 train_epochs: None,
                 train_poll_interval_ms: None,
                 train_max_wait_secs: None,
@@ -1783,7 +2188,9 @@ mod tests {
                 reference_clip_path: None,
                 raw_source_paths: vec![raw_vocal.to_string_lossy().into_owned()],
                 allow_online_lookup: false,
-                allow_auto_train: true,
+                allow_public_sourcing: false,
+                sourcing_config: None,
+            allow_auto_train: true,
                 train_epochs: Some(200),
                 train_poll_interval_ms: Some(15),
                 train_max_wait_secs: Some(10),
@@ -1844,7 +2251,9 @@ mod tests {
                 reference_clip_path: None,
                 raw_source_paths: vec![],
                 allow_online_lookup: false,
-                allow_auto_train: false,
+                allow_public_sourcing: false,
+                sourcing_config: None,
+            allow_auto_train: false,
                 train_epochs: None,
                 train_poll_interval_ms: None,
                 train_max_wait_secs: None,
@@ -1970,7 +2379,9 @@ mod tests {
                 reference_clip_path: None,
                 raw_source_paths: vec![raw_vocal.to_string_lossy().into_owned()],
                 allow_online_lookup: false,
-                allow_auto_train: true,
+                allow_public_sourcing: false,
+                sourcing_config: None,
+            allow_auto_train: true,
                 train_epochs: Some(100),
                 train_poll_interval_ms: Some(10),
                 train_max_wait_secs: Some(10),
@@ -1987,6 +2398,204 @@ mod tests {
         assert!(err.to_string().contains("CUDA OOM"));
         // Vault must NOT be polluted by a failed training job
         assert!(CharacterAssetVault::load(&tmp).unwrap().assets.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn write_mock_ytdlp_script(dir: &Path, sample_wav: &Path, log_file: &Path) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("mock_ytdlp.sh");
+            let body = format!(
+                "#!/bin/sh\n\
+echo \"$*\" >> \"{log}\"\n\
+OUT=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"--output\" ]; then\n\
+    shift\n\
+    OUT=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+DIR=$(dirname \"$OUT\")\n\
+N=$(ls -1 \"$DIR\"/*.wav 2>/dev/null | wc -l | tr -d ' ')\n\
+cp \"{wav}\" \"$DIR/sourced_$((N + 1)).wav\"\n",
+                log = log_file.display(),
+                wav = sample_wav.display()
+            );
+            fs::write(&script, body).unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+            script
+        }
+        #[cfg(windows)]
+        {
+            let script = dir.join("mock_ytdlp.cmd");
+            let body = format!(
+                "@echo off\r\n\
+echo %* >> \"{log}\"\r\n\
+setlocal enabledelayedexpansion\r\n\
+set OUT=\r\n\
+:loop\r\n\
+if \"%~1\"==\"\" goto done\r\n\
+if \"%~1\"==\"--output\" (\r\n\
+  set OUT=%~2\r\n\
+  shift\r\n\
+)\r\n\
+shift\r\n\
+goto loop\r\n\
+:done\r\n\
+for %%I in (\"%OUT%\") do set DIR=%%~dpI\r\n\
+copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
+                log = log_file.display(),
+                wav = sample_wav.display()
+            );
+            fs::write(&script, body).unwrap();
+            script
+        }
+    }
+
+    #[test]
+    fn l3_public_sourcing_enforces_duration_budget_and_sanitizes_flag_injection() {
+        let tmp = std::env::temp_dir().join(format!("veora_l3_src_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let sr = INTERNAL_SAMPLE_RATE;
+        // 12-second clean sine vocal fixture so a 10-second duration budget stops after 1st query!
+        let frames = sr as usize * 12;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 260.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+        let fixture_wav = tmp.join("fixture_12s.wav");
+        export_wav(&buf, &fixture_wav, WavBitDepth::Int24, sr).unwrap();
+
+        let log_file = tmp.join("argv.log");
+        let mock_bin = write_mock_ytdlp_script(&tmp, &fixture_wav, &log_file);
+
+        let plan = vec![
+            SourcingQuerySpec {
+                channel: "youtube".to_string(),
+                query: "--exec rm -rf / TestCharacter solo acapella\n--bad-flag".to_string(),
+                target_minutes: 10,
+                suggested_command: String::new(),
+            },
+            SourcingQuerySpec {
+                channel: "bilibili".to_string(),
+                query: "TestCharacter voice lines".to_string(),
+                target_minutes: 10,
+                suggested_command: String::new(),
+            },
+        ];
+
+        let out_dir = tmp.join("downloads");
+        let cfg = PublicSourcingConfig {
+            ytdlp_bin: Some(mock_bin.to_string_lossy().into_owned()),
+            max_items_per_query: 2,
+            max_total_files: 6,
+            target_duration_secs: 10.0,
+            max_single_item_secs: 300,
+            max_disk_mb: 64,
+            per_query_timeout_secs: 30,
+        };
+
+        let outcome = download_public_sourcing_audio(&plan, &out_dir, &cfg).unwrap();
+        assert_eq!(outcome.queries_attempted, 1, "must stop immediately after duration budget reached");
+        assert_eq!(outcome.stopped_reason, "duration_budget_reached");
+        assert_eq!(outcome.downloaded_files.len(), 1);
+        assert!(outcome.total_duration_sec >= 11.5);
+        assert!(outcome.total_bytes > 1_000_000);
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("-- ytsearch2:exec rm -rf / TestCharacter solo acapella--bad-flag"));
+        assert!(!logged.contains("ytsearch2:--exec"), "leading dashes must be stripped");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn autonomous_cover_l3_public_sourcing_closes_full_zero_asset_loop() {
+        let tmp = std::env::temp_dir().join(format!("veora_l3_full_zero_{}", Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let out_dir = tmp.join("out");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let sr = INTERNAL_SAMPLE_RATE;
+        // 4.5s clean voiced harmonic fixture (passes 67-D purity SNR + voicing + duration checks)
+        let frames = (sr as f32 * 4.5) as usize;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let env = if t < 0.05 { t / 0.05 } else if t > 4.45 { (4.5 - t) / 0.05 } else { 1.0 };
+                env * (0.35 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 480.0 * t).sin())
+            })
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+        let song_wav = tmp.join("song.wav");
+        let sourced_fixture = tmp.join("public_solo.wav");
+        export_wav(&buf, &song_wav, WavBitDepth::Int24, sr).unwrap();
+        export_wav(&buf, &sourced_fixture, WavBitDepth::Int24, sr).unwrap();
+
+        let log_file = tmp.join("ytdlp.log");
+        let mock_ytdlp = write_mock_ytdlp_script(&tmp, &sourced_fixture, &log_file);
+
+        // Reuse existing mock studio neural node server helper
+        let pth = tmp.join("trained_zero.pth");
+        let idx = tmp.join("trained_zero.index");
+        fs::write(&pth, b"RVC_V2_MOCK_PTH").unwrap();
+        fs::write(&idx, b"FAISS_MOCK_IDX").unwrap();
+        let (url, _srv_handle) = spawn_mock_studio_node(pth, idx);
+        NeuralNodeConfig {
+            endpoint_url: url,
+            api_token: None,
+            timeout_secs: 10,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        }
+        .save(&data_dir)
+        .unwrap();
+
+        // ZERO local vault assets, ZERO raw_source_paths -> full autonomous L3 public sourcing!
+        let outcome = execute_autonomous_cover(
+            &AutonomousCoverRequest {
+                prompt: "让零素材新星唱《星海》".to_string(),
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                output_dir: out_dir.to_string_lossy().into_owned(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                raw_source_paths: Vec::new(),
+                allow_online_lookup: false,
+                allow_public_sourcing: true,
+                sourcing_config: Some(PublicSourcingConfig {
+                    ytdlp_bin: Some(mock_ytdlp.to_string_lossy().into_owned()),
+                    max_items_per_query: 1,
+                    max_total_files: 1,
+                    target_duration_secs: 10.0,
+                    max_single_item_secs: 300,
+                    max_disk_mb: 64,
+                    per_query_timeout_secs: 30,
+                }),
+                allow_auto_train: true,
+                train_epochs: Some(50),
+                train_poll_interval_ms: Some(10),
+                train_max_wait_secs: Some(10),
+                run_post_qc: true,
+            },
+            &data_dir,
+        )
+        .unwrap();
+
+        assert!(outcome.completed);
+        assert_eq!(outcome.executed_tier, HuntTier::L3AutonomousSourcingAndTrain);
+        let src_out = outcome.sourcing_outcome.as_ref().expect("sourcing_outcome present");
+        assert_eq!(src_out.downloaded_files.len(), 1);
+        assert!(outcome.curation_outcome.is_some());
+        assert!(outcome.train_job.is_some());
+        assert!(outcome.registered_asset.is_some());
+        assert!(outcome.master_mix_path.as_ref().is_some_and(|p| Path::new(p).is_file()));
+        assert!(outcome.steps.iter().any(|s| s.stage == "l3_public_sourcing" && s.status == AutonomousStageStatus::Completed));
 
         let _ = fs::remove_dir_all(&tmp);
     }

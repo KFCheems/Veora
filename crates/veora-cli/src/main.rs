@@ -9,7 +9,7 @@ use veora_core::{
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, ExportRequest, FallbackPolicy, NeuralNodeConfig,
     NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
-    AutonomousCoverRequest, TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
+    AutonomousCoverRequest, PublicSourcingConfig, TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -668,6 +668,19 @@ fn run_hunt(args: &[String]) {
         let output_dir = parse_arg(args, "--output-dir")
             .unwrap_or_else(|| "./autonomous_cover_out".to_string());
         let raw_source_paths = parse_all_args(args, "--raw-source");
+        let allow_public_sourcing = args.iter().any(|a| a == "--public-sourcing");
+        let sourcing_config = if allow_public_sourcing {
+            let mut sc = PublicSourcingConfig::default();
+            if let Some(bin) = parse_arg(args, "--ytdlp-bin") {
+                sc.ytdlp_bin = Some(bin);
+            }
+            if let Some(mins) = parse_arg(args, "--sourcing-max-min").and_then(|v| v.parse::<u32>().ok()) {
+                sc.target_duration_secs = (mins as f32) * 60.0;
+            }
+            Some(sc)
+        } else {
+            None
+        };
         let allow_auto_train = args.iter().any(|a| a == "--auto-train");
         let train_epochs = parse_arg(args, "--epochs").and_then(|v| v.parse::<u32>().ok());
         let run_post_qc = !args.iter().any(|a| a == "--no-qc");
@@ -680,6 +693,8 @@ fn run_hunt(args: &[String]) {
             reference_clip_path: req.reference_clip_path,
             raw_source_paths,
             allow_online_lookup: req.allow_online_lookup,
+            allow_public_sourcing,
+            sourcing_config,
             allow_auto_train,
             train_epochs,
             train_poll_interval_ms: None,
@@ -713,6 +728,15 @@ fn run_hunt(args: &[String]) {
                 step.stage,
                 step.elapsed_ms,
                 step.detail
+            );
+        }
+        if let Some(src) = &outcome.sourcing_outcome {
+            println!(
+                "  Sourced Audio: {} file(s), {:.1} s ({}) -> {}",
+                src.downloaded_files.len(),
+                src.total_duration_sec,
+                src.stopped_reason,
+                src.output_dir
             );
         }
         if let Some(master) = &outcome.master_mix_path {

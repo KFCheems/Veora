@@ -1064,12 +1064,14 @@ mod tests {
             "reference_clip_path": null,
             "raw_source_paths": [],
             "allow_online_lookup": false,
+            "allow_public_sourcing": true,
             "allow_auto_train": true,
             "train_epochs": 200,
             "run_post_qc": true
         }"#;
         let auto_req: AutonomousCoverRequest = serde_json::from_str(auto_json).unwrap();
         assert_eq!(auto_req.song_audio_path, "/tmp/idol.wav");
+        assert!(auto_req.allow_public_sourcing);
         assert!(auto_req.allow_auto_train);
         assert!(auto_req.run_post_qc);
     }
