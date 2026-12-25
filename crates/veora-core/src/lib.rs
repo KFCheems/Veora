@@ -31,9 +31,10 @@ pub use db::StateDb;
 pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
 pub use hunter::{
-    hunt_voice_waterfall, parse_cover_intent, CharacterAssetCard, CharacterAssetVault,
-    CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate, ModelTier,
-    RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
+    execute_autonomous_cover, hunt_voice_waterfall, parse_cover_intent, AutonomousCoverOutcome,
+    AutonomousCoverRequest, AutonomousStageStatus, AutonomousStepReport, CharacterAssetCard,
+    CharacterAssetVault, CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate,
+    ModelTier, RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

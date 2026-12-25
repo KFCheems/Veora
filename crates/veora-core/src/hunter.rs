@@ -17,11 +17,25 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use veora_dsp::{
+    decode_audio_file, export_wav, inspect_vocal_quality, render_master_offline, resample_buffer,
+    separate_stems_dsp, AudioBuffer, CurationConfig, MixRackParams, VocalQualityReport,
+    WavBitDepth, INTERNAL_SAMPLE_RATE,
+};
 
+use crate::dataset::{curate_dataset_files, DatasetCurationOutcome};
+use crate::neural_bridge::{
+    poll_neural_train, probe_neural_node, register_trained_voice_to_vault, request_neural_convert,
+    request_neural_separate, submit_neural_train, FallbackPolicy, NeuralConvertRequest,
+    NeuralEngineKind, NeuralNodeConfig, NeuralSeparateRequest, NeuralTrainJobStatus,
+    NeuralTrainRequest, TrainJobState,
+};
 use crate::CoreError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -741,6 +755,614 @@ pub fn hunt_voice_waterfall(
     })
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomousStageStatus {
+    Completed,
+    Skipped,
+    Degraded,
+    Blocked,
+    PendingExternalAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousStepReport {
+    pub stage: String,
+    pub status: AutonomousStageStatus,
+    pub detail: String,
+    pub elapsed_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousCoverRequest {
+    pub prompt: String,
+    /// Path to the source song (WAV/FLAC/MP3/OGG/M4A) to separate & cover.
+    pub song_audio_path: String,
+    /// Output directory for separated stems, converted vocal, master mix, and optional curated dataset.
+    pub output_dir: String,
+    #[serde(default)]
+    pub character_override: Option<String>,
+    #[serde(default)]
+    pub song_override: Option<String>,
+    /// Optional 15–30 s clean reference clip enabling L2 Seed-VC zero-shot audition when L1 misses.
+    #[serde(default)]
+    pub reference_clip_path: Option<String>,
+    /// Optional raw vocal files/directories enabling L3 auto-curate -> `/v1/train` -> vault -> cover.
+    #[serde(default)]
+    pub raw_source_paths: Vec<String>,
+    #[serde(default)]
+    pub allow_online_lookup: bool,
+    /// Allow L3 to submit and wait for remote GPU `/v1/train` when `raw_source_paths` are provided.
+    #[serde(default)]
+    pub allow_auto_train: bool,
+    #[serde(default)]
+    pub train_epochs: Option<u32>,
+    #[serde(default)]
+    pub train_poll_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub train_max_wait_secs: Option<u64>,
+    /// Automatically run `veora-dsp::qc` on the converted vocal stem so cracks are flagged immediately.
+    #[serde(default = "default_true")]
+    pub run_post_qc: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousCoverOutcome {
+    pub plan: VoiceHuntPlan,
+    pub executed_tier: HuntTier,
+    pub completed: bool,
+    pub backend_used: String,
+    pub vocal_stem_path: Option<String>,
+    pub backing_stem_path: Option<String>,
+    pub converted_vocal_path: Option<String>,
+    pub master_mix_path: Option<String>,
+    pub qc_report: Option<VocalQualityReport>,
+    pub curation_outcome: Option<DatasetCurationOutcome>,
+    pub train_job: Option<NeuralTrainJobStatus>,
+    pub registered_asset: Option<CharacterAssetCard>,
+    pub steps: Vec<AutonomousStepReport>,
+    pub warnings: Vec<String>,
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "target_voice".to_string()
+    } else {
+        s
+    }
+}
+
+fn decode_48k_stereo(path: &Path) -> Result<AudioBuffer, CoreError> {
+    let buf = decode_audio_file(path)?;
+    let normalized = if buf.sample_rate != INTERNAL_SAMPLE_RATE {
+        resample_buffer(&buf, INTERNAL_SAMPLE_RATE)?
+    } else {
+        buf
+    };
+    Ok(normalized.to_stereo())
+}
+
+fn pad_or_trim_stereo(buf: &AudioBuffer, target_frames: usize) -> Result<AudioBuffer, CoreError> {
+    let st = buf.to_stereo();
+    if st.num_frames() == target_frames {
+        return Ok(st);
+    }
+    let mut left = vec![0.0_f32; target_frames];
+    let mut right = vec![0.0_f32; target_frames];
+    let copy_len = st.num_frames().min(target_frames);
+    left[..copy_len].copy_from_slice(&st.channels[0][..copy_len]);
+    right[..copy_len].copy_from_slice(&st.channels[1][..copy_len]);
+    Ok(AudioBuffer::from_planar(st.sample_rate, vec![left, right])?)
+}
+
+/// Execute the Mode 3 autonomous cover orchestrator end-to-end:
+/// - **L1 Hit (Studio RVC v2)** -> BS-RoFormer separate -> RMVPE + RVC v2 48k convert -> master mix -> post-QC.
+/// - **L2 Hit (Zero-Shot Reference Clip)** -> BS-RoFormer separate -> Seed-VC zero-shot audition -> master mix -> post-QC.
+/// - **L3 Auto-Upgrade (`raw_source_paths` + `allow_auto_train`)** -> 67-D speaker-purity curation -> remote GPU `/v1/train`
+///   with live polling -> automatic `CharacterAssetVault` registration (promoting to L1) -> studio RVC v2 cover -> post-QC.
+/// - Never fabricates a DSP filter disguised as a studio neural cover; respects `StrictStudio` fail-closed policy.
+pub fn execute_autonomous_cover(
+    req: &AutonomousCoverRequest,
+    data_dir: &Path,
+) -> Result<AutonomousCoverOutcome, CoreError> {
+    let song_path = Path::new(req.song_audio_path.trim());
+    if !song_path.is_file() {
+        return Err(CoreError::Other(format!(
+            "source song audio file not found: '{}'",
+            req.song_audio_path
+        )));
+    }
+    let out_dir = Path::new(req.output_dir.trim());
+    if req.output_dir.trim().is_empty() {
+        return Err(CoreError::Other("output_dir must not be empty".to_string()));
+    }
+    fs::create_dir_all(out_dir)?;
+
+    let mut steps: Vec<AutonomousStepReport> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Stage 1: Parse intent & run 3-tier Voice Hunter Waterfall
+    let t0 = Instant::now();
+    let hunt_req = VoiceHuntRequest {
+        prompt: req.prompt.clone(),
+        character_override: req.character_override.clone(),
+        song_override: req.song_override.clone(),
+        reference_clip_path: req.reference_clip_path.clone(),
+        allow_online_lookup: req.allow_online_lookup,
+    };
+    let plan = hunt_voice_waterfall(&hunt_req, data_dir)?;
+    warnings.extend(plan.warnings.clone());
+    steps.push(AutonomousStepReport {
+        stage: "voice_hunt_waterfall".to_string(),
+        status: AutonomousStageStatus::Completed,
+        detail: format!(
+            "character='{}', song='{}', selected_tier={:?}, local_candidates={}",
+            plan.intent.character_query,
+            plan.intent.song_query,
+            plan.selected_tier,
+            plan.local_candidates.len()
+        ),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    });
+
+    // Stage 2: Single-probe neural bridge health
+    let t_probe = Instant::now();
+    let node_cfg = NeuralNodeConfig::load(data_dir)?;
+    let node_status = probe_neural_node(&node_cfg);
+    let caps = node_status.health.as_ref().map(|h| h.capabilities.clone());
+    steps.push(AutonomousStepReport {
+        stage: "neural_node_probe".to_string(),
+        status: if node_status.reachable {
+            AutonomousStageStatus::Completed
+        } else if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+            AutonomousStageStatus::Blocked
+        } else {
+            AutonomousStageStatus::Degraded
+        },
+        detail: if node_status.reachable {
+            format!(
+                "online at {} ({})",
+                node_status.configured_url,
+                node_status
+                    .health
+                    .as_ref()
+                    .map(|h| format!("{} / {:.1} GB VRAM", h.device, h.vram_gb))
+                    .unwrap_or_else(|| "ready".to_string())
+            )
+        } else {
+            format!(
+                "offline at {} ({})",
+                node_status.configured_url,
+                node_status
+                    .error
+                    .as_deref()
+                    .unwrap_or("unreachable")
+            )
+        },
+        elapsed_ms: t_probe.elapsed().as_millis() as u64,
+    });
+
+    // Stage 3: Resolve executable voice target (L1 Studio RVC -> L3 Curate+Train+Vault -> L2 Seed-VC)
+    let mut executed_tier = plan.selected_tier;
+    let mut target_engine: Option<NeuralEngineKind> = None;
+    let mut model_path: Option<String> = None;
+    let mut index_path: Option<String> = None;
+    let mut reference_clip: Option<String> = None;
+    let mut curation_outcome: Option<DatasetCurationOutcome> = None;
+    let mut train_job: Option<NeuralTrainJobStatus> = None;
+    let mut registered_asset: Option<CharacterAssetCard> = None;
+
+    if let Some(studio) = plan
+        .local_candidates
+        .iter()
+        .find(|c| c.model_tier == ModelTier::StudioRvcV2)
+    {
+        executed_tier = HuntTier::L1LocalVaultHit;
+        target_engine = Some(NeuralEngineKind::RvcV2);
+        model_path = Some(studio.model_path.clone());
+        index_path = studio.index_path.clone();
+        steps.push(AutonomousStepReport {
+            stage: "voice_resolution".to_string(),
+            status: AutonomousStageStatus::Completed,
+            detail: format!("L1 Studio RVC v2 hit: {}", studio.model_path),
+            elapsed_ms: 0,
+        });
+    } else if !req.raw_source_paths.is_empty() && req.allow_auto_train {
+        executed_tier = HuntTier::L3AutonomousSourcingAndTrain;
+        let voice_name = if plan.intent.character_query.trim().is_empty() {
+            "AutonomousVoice".to_string()
+        } else {
+            plan.intent.character_query.clone()
+        };
+        let safe_slug = sanitize_slug(&voice_name);
+        let curated_dir = out_dir.join(format!("curated_{safe_slug}"));
+
+        // L3.2: 67-D speaker-purity curation
+        let t_curate = Instant::now();
+        let raw_paths: Vec<PathBuf> = req.raw_source_paths.iter().map(PathBuf::from).collect();
+        let curate_cfg = CurationConfig {
+            separate_vocals: false,
+            dereverb_lead: false,
+            ..CurationConfig::default()
+        };
+        let curated = curate_dataset_files(&raw_paths, &curated_dir, &voice_name, &curate_cfg, false)?;
+        let accepted = curated.curation.accepted_slices;
+        let slices_dir = curated.slices_dir.clone();
+        let manifest_path = curated.manifest_path.clone();
+        steps.push(AutonomousStepReport {
+            stage: "l3_dataset_curation".to_string(),
+            status: AutonomousStageStatus::Completed,
+            detail: format!(
+                "purified {accepted}/{} slices ({:.1} s) -> {slices_dir}",
+                curated.curation.candidate_slices, curated.curation.accepted_duration_sec
+            ),
+            elapsed_ms: t_curate.elapsed().as_millis() as u64,
+        });
+        curation_outcome = Some(curated);
+
+        // L3.3: Remote GPU /v1/train -> Poll -> Auto-Register Vault
+        let can_train = node_status.reachable
+            && caps.as_ref().is_some_and(|c| c.rvc_v2_train);
+        if !can_train {
+            let msg = format!(
+                "L3 training requires an online GPU neural node with rvc_v2_train capability (configured: {}). Curated slices are ready at '{slices_dir}'.",
+                node_status.configured_url
+            );
+            if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                return Err(CoreError::Other(msg));
+            }
+            warnings.push(msg.clone());
+            steps.push(AutonomousStepReport {
+                stage: "l3_neural_train".to_string(),
+                status: AutonomousStageStatus::Blocked,
+                detail: msg,
+                elapsed_ms: 0,
+            });
+        } else {
+            let t_train = Instant::now();
+            let aliases = expand_character_aliases(&voice_name);
+            let train_req = NeuralTrainRequest {
+                voice_name: voice_name.clone(),
+                aliases: aliases.clone(),
+                dataset_dir: slices_dir,
+                manifest_path: Some(manifest_path),
+                sample_rate: INTERNAL_SAMPLE_RATE,
+                f0_method: "rmvpe".to_string(),
+                total_epochs: req.train_epochs.unwrap_or(200),
+                batch_size: 8,
+                save_every_epoch: 50,
+                build_faiss_index: true,
+            };
+            let mut job = submit_neural_train(&node_cfg, &train_req)?;
+            let poll_interval = Duration::from_millis(req.train_poll_interval_ms.unwrap_or(1500).max(5));
+            let max_wait = Duration::from_secs(req.train_max_wait_secs.unwrap_or(3600).max(1));
+            while !matches!(
+                job.state,
+                TrainJobState::Completed | TrainJobState::Failed | TrainJobState::Cancelled
+            ) {
+                if t_train.elapsed() >= max_wait {
+                    return Err(CoreError::Other(format!(
+                        "L3 training job '{}' exceeded max wait of {} s (last state: {:?})",
+                        job.job_id,
+                        max_wait.as_secs(),
+                        job.state
+                    )));
+                }
+                thread::sleep(poll_interval);
+                job = poll_neural_train(&node_cfg, &job.job_id)?;
+            }
+            if job.state != TrainJobState::Completed {
+                let err_msg = format!(
+                    "L3 training job '{}' ended in {:?}: {}",
+                    job.job_id, job.state, job.message
+                );
+                steps.push(AutonomousStepReport {
+                    stage: "l3_neural_train".to_string(),
+                    status: AutonomousStageStatus::Blocked,
+                    detail: err_msg.clone(),
+                    elapsed_ms: t_train.elapsed().as_millis() as u64,
+                });
+                return Err(CoreError::Other(err_msg));
+            }
+            let card = register_trained_voice_to_vault(data_dir, &job, aliases)?;
+            steps.push(AutonomousStepReport {
+                stage: "l3_neural_train_and_vault".to_string(),
+                status: AutonomousStageStatus::Completed,
+                detail: format!(
+                    "trained job '{}' ({}/{} epochs) and promoted '{}' to L1 CharacterAssetVault",
+                    job.job_id, job.current_epoch, job.total_epochs, card.character_name
+                ),
+                elapsed_ms: t_train.elapsed().as_millis() as u64,
+            });
+            model_path = Some(card.model_path.clone());
+            index_path = card.index_path.clone();
+            target_engine = Some(NeuralEngineKind::RvcV2);
+            registered_asset = Some(card);
+            train_job = Some(job);
+        }
+    }
+
+    // Fallback to L2 Seed-VC zero-shot if L1/L3 didn't yield an RVC v2 checkpoint and a reference clip exists
+    if target_engine.is_none() {
+        if let Some(ref clip) = req
+            .reference_clip_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !Path::new(clip).is_file() {
+                return Err(CoreError::Other(format!(
+                    "L2 reference clip not found: '{clip}'"
+                )));
+            }
+            executed_tier = HuntTier::L2ZeroShotAudition;
+            target_engine = Some(NeuralEngineKind::SeedVc);
+            reference_clip = Some((*clip).to_string());
+            steps.push(AutonomousStepReport {
+                stage: "voice_resolution".to_string(),
+                status: AutonomousStageStatus::Completed,
+                detail: format!("L2 Seed-VC zero-shot audition using reference clip '{clip}'"),
+                elapsed_ms: 0,
+            });
+        }
+    }
+
+    // If still no studio-executable voice target, stop cleanly with actionable plan (never fake audio!)
+    let Some(engine) = target_engine else {
+        let reason = if plan
+            .local_candidates
+            .iter()
+            .any(|c| c.model_tier == ModelTier::PreviewVvoice)
+        {
+            "Only a lightweight .vvoice preview capsule matched locally; studio autonomous cover refuses to masquerade .vvoice as RVC v2. Provide a 15-30s reference clip (L2 Seed-VC) or raw solo vocals with auto-train (L3)."
+        } else {
+            "No local Studio RVC v2 model, L2 reference clip, or L3 raw training audio was provided. Follow `plan.sourcing_plan` or attach raw vocals / a 15-30s reference clip."
+        };
+        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+            return Err(CoreError::Other(reason.to_string()));
+        }
+        warnings.push(reason.to_string());
+        steps.push(AutonomousStepReport {
+            stage: "voice_resolution".to_string(),
+            status: AutonomousStageStatus::PendingExternalAction,
+            detail: reason.to_string(),
+            elapsed_ms: 0,
+        });
+        return Ok(AutonomousCoverOutcome {
+            plan,
+            executed_tier,
+            completed: false,
+            backend_used: "pending_voice_asset".to_string(),
+            vocal_stem_path: None,
+            backing_stem_path: None,
+            converted_vocal_path: None,
+            master_mix_path: None,
+            qc_report: None,
+            curation_outcome,
+            train_job,
+            registered_asset,
+            steps,
+            warnings,
+        });
+    };
+
+    // Stage 4: Stem Separation (BS-RoFormer via /v1/separate or transparent DSP fallback under AllowPreviewWithWarning)
+    let t_sep = Instant::now();
+    let sep_dir = out_dir.join("stems");
+    fs::create_dir_all(&sep_dir)?;
+    let (vocal_stem_path, backing_stem_path, sep_backend) =
+        if node_status.reachable && caps.as_ref().is_some_and(|c| c.bs_roformer) {
+            let sep_resp = request_neural_separate(
+                &node_cfg,
+                &NeuralSeparateRequest {
+                    input_wav_path: song_path.to_string_lossy().into_owned(),
+                    output_dir: sep_dir.to_string_lossy().into_owned(),
+                    model: "bs-roformer".to_string(),
+                },
+            )?;
+            warnings.extend(sep_resp.warnings);
+            steps.push(AutonomousStepReport {
+                stage: "stem_separation".to_string(),
+                status: AutonomousStageStatus::Completed,
+                detail: format!("BS-RoFormer ({}) -> {}", sep_resp.model_used, sep_resp.vocal_path),
+                elapsed_ms: t_sep.elapsed().as_millis() as u64,
+            });
+            (sep_resp.vocal_path, sep_resp.backing_path, sep_resp.model_used)
+        } else if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+            return Err(CoreError::Other(format!(
+                "StrictStudio blocked stem separation: BS-RoFormer neural node at {} is offline or unsupported.",
+                node_status.configured_url
+            )));
+        } else {
+            let warn = format!(
+                "[DEGRADED PREVIEW SEPARATION] Neural BS-RoFormer node at {} unavailable; fell back to local Mid/Side DSP stem isolation (NOT studio separation quality).",
+                node_status.configured_url
+            );
+            warnings.push(warn.clone());
+            let src_buf = decode_48k_stereo(song_path)?;
+            let sep = separate_stems_dsp(&src_buf)?;
+            let v_path = sep_dir.join("vocal_preview_dsp.wav");
+            let b_path = sep_dir.join("backing_preview_dsp.wav");
+            export_wav(&sep.vocal, &v_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+            export_wav(&sep.backing, &b_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+            steps.push(AutonomousStepReport {
+                stage: "stem_separation".to_string(),
+                status: AutonomousStageStatus::Degraded,
+                detail: warn,
+                elapsed_ms: t_sep.elapsed().as_millis() as u64,
+            });
+            (
+                v_path.to_string_lossy().into_owned(),
+                b_path.to_string_lossy().into_owned(),
+                "dsp-mid-side-preview".to_string(),
+            )
+        };
+
+    // Stage 5: Studio Neural Vocal Conversion (RMVPE + RVC v2 48k or Seed-VC)
+    let t_vc = Instant::now();
+    let engine_supported = node_status.reachable
+        && caps.as_ref().is_some_and(|c| match engine {
+            NeuralEngineKind::RvcV2 => c.rvc_v2_48k,
+            NeuralEngineKind::SeedVc => c.seed_vc,
+        });
+    if !engine_supported {
+        let msg = format!(
+            "Studio neural conversion ({engine:?}) requires an online neural node at {} supporting that engine; Veora refuses to masquerade DSP filters as neural vocal conversion.",
+            node_status.configured_url
+        );
+        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+            return Err(CoreError::Other(msg));
+        }
+        warnings.push(msg.clone());
+        steps.push(AutonomousStepReport {
+            stage: "neural_voice_convert".to_string(),
+            status: AutonomousStageStatus::Blocked,
+            detail: msg,
+            elapsed_ms: t_vc.elapsed().as_millis() as u64,
+        });
+        return Ok(AutonomousCoverOutcome {
+            plan,
+            executed_tier,
+            completed: false,
+            backend_used: format!("{sep_backend} + blocked_vc"),
+            vocal_stem_path: Some(vocal_stem_path),
+            backing_stem_path: Some(backing_stem_path),
+            converted_vocal_path: None,
+            master_mix_path: None,
+            qc_report: None,
+            curation_outcome,
+            train_job,
+            registered_asset,
+            steps,
+            warnings,
+        });
+    }
+
+    let converted_out = out_dir.join("converted_vocal.wav");
+    let conv_resp = request_neural_convert(
+        &node_cfg,
+        &NeuralConvertRequest {
+            vocal_wav_path: vocal_stem_path.clone(),
+            output_wav_path: converted_out.to_string_lossy().into_owned(),
+            engine,
+            model_path,
+            index_path,
+            reference_clip_path: reference_clip,
+            f0_method: "rmvpe".to_string(),
+            transpose: plan.intent.transpose_hint.unwrap_or(0),
+            index_rate: 0.72,
+            protect: 0.35,
+            formant_shift: 0.0,
+        },
+    )?;
+    warnings.extend(conv_resp.warnings);
+    let converted_vocal_path = conv_resp.output_wav_path.clone();
+    let backend_used = format!(
+        "{sep_backend} + {} ({})",
+        conv_resp.engine_used, conv_resp.f0_method_used
+    );
+    steps.push(AutonomousStepReport {
+        stage: "neural_voice_convert".to_string(),
+        status: AutonomousStageStatus::Completed,
+        detail: format!(
+            "{} (f0={}) -> {}",
+            conv_resp.engine_used, conv_resp.f0_method_used, converted_vocal_path
+        ),
+        elapsed_ms: t_vc.elapsed().as_millis() as u64,
+    });
+
+    // Stage 6: Master Mixdown (24-bit 48 kHz WAV)
+    let t_mix = Instant::now();
+    let original_buf = decode_48k_stereo(song_path)?;
+    let dry_vocal_buf = decode_48k_stereo(Path::new(&vocal_stem_path))?;
+    let backing_buf = decode_48k_stereo(Path::new(&backing_stem_path))?;
+    let converted_buf = decode_48k_stereo(Path::new(&converted_vocal_path))?;
+    let frames = backing_buf.num_frames().max(converted_buf.num_frames());
+    let orig_aligned = pad_or_trim_stereo(&original_buf, frames)?;
+    let dry_aligned = pad_or_trim_stereo(&dry_vocal_buf, frames)?;
+    let back_aligned = pad_or_trim_stereo(&backing_buf, frames)?;
+    let conv_aligned = pad_or_trim_stereo(&converted_buf, frames)?;
+    let silence_harmony = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, frames)?;
+
+    let (master_buf, lufs) = render_master_offline(
+        &orig_aligned,
+        &conv_aligned,
+        &dry_aligned,
+        &back_aligned,
+        &silence_harmony,
+        &MixRackParams::default(),
+    )?;
+    let master_path = out_dir.join("master_cover.wav");
+    export_wav(&master_buf, &master_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+    steps.push(AutonomousStepReport {
+        stage: "master_mixdown".to_string(),
+        status: AutonomousStageStatus::Completed,
+        detail: format!(
+            "exported 24-bit/48kHz master ({:.1} LUFS) -> {}",
+            lufs,
+            master_path.display()
+        ),
+        elapsed_ms: t_mix.elapsed().as_millis() as u64,
+    });
+
+    // Stage 7: Post-QC Vocal Crack Inspection (feeds directly into Mode 1 surgical neural patch)
+    let qc_report = if req.run_post_qc {
+        let t_qc = Instant::now();
+        let report = inspect_vocal_quality(&converted_buf);
+        steps.push(AutonomousStepReport {
+            stage: "post_qc_inspection".to_string(),
+            status: AutonomousStageStatus::Completed,
+            detail: format!(
+                "health={:.1}/100, defects={} (ready for Mode 1 surgical neural patch)",
+                report.health_score,
+                report.defects.len()
+            ),
+            elapsed_ms: t_qc.elapsed().as_millis() as u64,
+        });
+        Some(report)
+    } else {
+        steps.push(AutonomousStepReport {
+            stage: "post_qc_inspection".to_string(),
+            status: AutonomousStageStatus::Skipped,
+            detail: "skipped by request".to_string(),
+            elapsed_ms: 0,
+        });
+        None
+    };
+
+    Ok(AutonomousCoverOutcome {
+        plan,
+        executed_tier,
+        completed: true,
+        backend_used,
+        vocal_stem_path: Some(vocal_stem_path),
+        backing_stem_path: Some(backing_stem_path),
+        converted_vocal_path: Some(converted_vocal_path),
+        master_mix_path: Some(master_path.to_string_lossy().into_owned()),
+        qc_report,
+        curation_outcome,
+        train_job,
+        registered_asset,
+        steps,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,6 +1453,388 @@ mod tests {
         vault.save(&tmp).unwrap();
         let reloaded = CharacterAssetVault::load(&tmp).unwrap();
         assert_eq!(reloaded.assets.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn write_test_sine_wav(path: &Path, freq_hz: f32, secs: f32) {
+        let sr = INTERNAL_SAMPLE_RATE;
+        let frames = (sr as f32 * secs) as usize;
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            // Gentle amplitude envelope + rich harmonics so speaker curation & QC pass cleanly
+            let env = if i < 2400 {
+                i as f32 / 2400.0
+            } else if i + 2400 > frames {
+                (frames - i) as f32 / 2400.0
+            } else {
+                1.0
+            };
+            let s = env
+                * (0.28 * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+                    + 0.10 * (2.0 * std::f32::consts::PI * freq_hz * 2.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * freq_hz * 3.0 * t).sin());
+            left.push(s);
+            right.push(s);
+        }
+        let buf = AudioBuffer::from_planar(sr, vec![left, right]).unwrap();
+        export_wav(&buf, path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE).unwrap();
+    }
+
+    fn spawn_mock_studio_node(
+        trained_pth: PathBuf,
+        trained_idx: PathBuf,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_clone = Arc::clone(&poll_count);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = raw.lines().next().unwrap_or("").to_string();
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+                seen_clone.lock().unwrap().push(format!("{first_line} | {body}"));
+
+                let resp_json = if first_line.starts_with("GET /health") {
+                    serde_json::json!({
+                        "status": "ok",
+                        "device": "Mock-RTX-4090",
+                        "vram_gb": 24.0,
+                        "version": "1.0.0-test",
+                        "capabilities": {
+                            "bs_roformer": true,
+                            "rmvpe": true,
+                            "rvc_v2_48k": true,
+                            "seed_vc": true,
+                            "uvr_dereverb": true,
+                            "rvc_v2_train": true
+                        }
+                    })
+                    .to_string()
+                } else if first_line.starts_with("POST /v1/separate") {
+                    let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let out_dir = PathBuf::from(req["output_dir"].as_str().unwrap());
+                    let _ = fs::create_dir_all(&out_dir);
+                    let vocal = out_dir.join("bs_roformer_vocal.wav");
+                    let backing = out_dir.join("bs_roformer_backing.wav");
+                    write_test_sine_wav(&vocal, 330.0, 1.0);
+                    write_test_sine_wav(&backing, 165.0, 1.0);
+                    serde_json::json!({
+                        "vocal_path": vocal.to_string_lossy(),
+                        "backing_path": backing.to_string_lossy(),
+                        "model_used": "bs-roformer-viperx-1297",
+                        "elapsed_ms": 12,
+                        "warnings": []
+                    })
+                    .to_string()
+                } else if first_line.starts_with("POST /v1/convert") {
+                    let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let out_wav = PathBuf::from(req["output_wav_path"].as_str().unwrap());
+                    let engine = req["engine"].as_str().unwrap_or("rvc_v2");
+                    write_test_sine_wav(&out_wav, 392.0, 1.0);
+                    serde_json::json!({
+                        "output_wav_path": out_wav.to_string_lossy(),
+                        "engine_used": format!("{engine}-studio-48k"),
+                        "f0_method_used": "rmvpe",
+                        "elapsed_ms": 18,
+                        "warnings": []
+                    })
+                    .to_string()
+                } else if first_line.starts_with("POST /v1/train") {
+                    let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let voice = req["voice_name"].as_str().unwrap_or("voice");
+                    let epochs = req["total_epochs"].as_u64().unwrap_or(200);
+                    serde_json::json!({
+                        "job_id": "job_l3_auto_01",
+                        "voice_name": voice,
+                        "state": "queued",
+                        "current_epoch": 0,
+                        "total_epochs": epochs,
+                        "progress": 0.0,
+                        "loss_g": null,
+                        "loss_d": null,
+                        "eta_secs": 2,
+                        "model_path": null,
+                        "index_path": null,
+                        "sample_preview_path": null,
+                        "message": "queued",
+                        "warnings": []
+                    })
+                    .to_string()
+                } else if first_line.starts_with("GET /v1/train/job_l3_auto_01") {
+                    let c = poll_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if c == 0 {
+                        serde_json::json!({
+                            "job_id": "job_l3_auto_01",
+                            "voice_name": "StarAria",
+                            "state": "training",
+                            "current_epoch": 100,
+                            "total_epochs": 200,
+                            "progress": 0.5,
+                            "loss_g": 12.4,
+                            "loss_d": 2.1,
+                            "eta_secs": 1,
+                            "model_path": null,
+                            "index_path": null,
+                            "sample_preview_path": null,
+                            "message": "epoch 100/200",
+                            "warnings": []
+                        })
+                        .to_string()
+                    } else {
+                        let _ = fs::write(&trained_pth, b"mock_rvc_v2_48k_weights");
+                        let _ = fs::write(&trained_idx, b"mock_faiss_index");
+                        serde_json::json!({
+                            "job_id": "job_l3_auto_01",
+                            "voice_name": "StarAria",
+                            "state": "completed",
+                            "current_epoch": 200,
+                            "total_epochs": 200,
+                            "progress": 1.0,
+                            "loss_g": 4.2,
+                            "loss_d": 1.8,
+                            "eta_secs": 0,
+                            "model_path": trained_pth.to_string_lossy(),
+                            "index_path": trained_idx.to_string_lossy(),
+                            "sample_preview_path": null,
+                            "message": "completed",
+                            "warnings": []
+                        })
+                        .to_string()
+                    }
+                } else {
+                    "{}".to_string()
+                };
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), seen_requests)
+    }
+
+    #[test]
+    fn autonomous_cover_l1_studio_rvc_and_l2_seed_vc_execute_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("veora_auto_l1_l2_{}", Uuid::new_v4()));
+        let char_dir = tmp.join("models/characters/Kokoro_Studio_TITAN_48k");
+        fs::create_dir_all(&char_dir).unwrap();
+        let pth = char_dir.join("Kokoro_Studio_TITAN_48k.pth");
+        let idx = char_dir.join("Kokoro_Studio_TITAN_48k.index");
+        fs::write(&pth, b"dummy_pth").unwrap();
+        fs::write(&idx, b"dummy_idx").unwrap();
+
+        let song_wav = tmp.join("idol_song.wav");
+        let ref_wav = tmp.join("ref_clip.wav");
+        write_test_sine_wav(&song_wav, 261.63, 1.0);
+        write_test_sine_wav(&ref_wav, 311.13, 1.0);
+
+        let (base_url, seen) = spawn_mock_studio_node(tmp.join("unused.pth"), tmp.join("unused.index"));
+        let cfg = NeuralNodeConfig {
+            endpoint_url: base_url,
+            api_token: None,
+            timeout_secs: 15,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&tmp).unwrap();
+
+        // 1) L1 Studio RVC v2 Hit
+        let out_l1 = tmp.join("out_l1");
+        let l1_res = execute_autonomous_cover(
+            &AutonomousCoverRequest {
+                prompt: "让弦卷心唱《Idol》，升2半音".into(),
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                output_dir: out_l1.to_string_lossy().into_owned(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                raw_source_paths: vec![],
+                allow_online_lookup: false,
+                allow_auto_train: false,
+                train_epochs: None,
+                train_poll_interval_ms: None,
+                train_max_wait_secs: None,
+                run_post_qc: true,
+            },
+            &tmp,
+        )
+        .unwrap();
+
+        assert!(l1_res.completed);
+        assert_eq!(l1_res.executed_tier, HuntTier::L1LocalVaultHit);
+        assert!(Path::new(l1_res.master_mix_path.as_deref().unwrap()).is_file());
+        assert!(l1_res.qc_report.is_some());
+        assert!(l1_res.warnings.is_empty());
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("POST /v1/convert") && r.contains("\"transpose\":2")),
+            "expected transpose +2 dispatched to /v1/convert"
+        );
+
+        // 2) L2 Seed-VC Zero-Shot Audition
+        let out_l2 = tmp.join("out_l2");
+        let l2_res = execute_autonomous_cover(
+            &AutonomousCoverRequest {
+                prompt: "让未知星灵唱《夜驱》".into(),
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                output_dir: out_l2.to_string_lossy().into_owned(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: Some(ref_wav.to_string_lossy().into_owned()),
+                raw_source_paths: vec![],
+                allow_online_lookup: false,
+                allow_auto_train: false,
+                train_epochs: None,
+                train_poll_interval_ms: None,
+                train_max_wait_secs: None,
+                run_post_qc: true,
+            },
+            &tmp,
+        )
+        .unwrap();
+
+        assert!(l2_res.completed);
+        assert_eq!(l2_res.executed_tier, HuntTier::L2ZeroShotAudition);
+        assert!(Path::new(l2_res.master_mix_path.as_deref().unwrap()).is_file());
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("POST /v1/convert") && r.contains("\"engine\":\"seed_vc\"")),
+            "expected seed_vc engine dispatched for L2 zero-shot audition"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn autonomous_cover_l3_curate_train_register_and_cover_closes_full_loop() {
+        let tmp = std::env::temp_dir().join(format!("veora_auto_l3_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let song_wav = tmp.join("song.wav");
+        let raw_vocal = tmp.join("raw_star_aria.wav");
+        write_test_sine_wav(&song_wav, 261.63, 1.0);
+        // 4.5s clean vocal sample so purity curation slices & accepts it cleanly
+        write_test_sine_wav(&raw_vocal, 293.66, 4.5);
+
+        let trained_pth = tmp.join("models/characters/StarAria_48k.pth");
+        let trained_idx = tmp.join("models/characters/StarAria_48k.index");
+        fs::create_dir_all(trained_pth.parent().unwrap()).unwrap();
+        let (base_url, _seen) = spawn_mock_studio_node(trained_pth.clone(), trained_idx.clone());
+        let cfg = NeuralNodeConfig {
+            endpoint_url: base_url,
+            api_token: None,
+            timeout_secs: 15,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&tmp).unwrap();
+
+        let out_l3 = tmp.join("out_l3");
+        let res = execute_autonomous_cover(
+            &AutonomousCoverRequest {
+                prompt: "让 StarAria 唱《星辰》".into(),
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                output_dir: out_l3.to_string_lossy().into_owned(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                raw_source_paths: vec![raw_vocal.to_string_lossy().into_owned()],
+                allow_online_lookup: false,
+                allow_auto_train: true,
+                train_epochs: Some(200),
+                train_poll_interval_ms: Some(15),
+                train_max_wait_secs: Some(10),
+                run_post_qc: true,
+            },
+            &tmp,
+        )
+        .unwrap();
+
+        assert!(res.completed);
+        assert_eq!(res.executed_tier, HuntTier::L3AutonomousSourcingAndTrain);
+        assert!(res.curation_outcome.is_some());
+        assert_eq!(res.train_job.as_ref().unwrap().state, TrainJobState::Completed);
+        assert!(res.registered_asset.is_some());
+        assert!(Path::new(res.master_mix_path.as_deref().unwrap()).is_file());
+
+        // Subsequent hunt for the same character MUST now hit L1 instantly!
+        let next_plan = hunt_voice_waterfall(
+            &VoiceHuntRequest {
+                prompt: "让 StarAria 唱《夜空》".into(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                allow_online_lookup: false,
+            },
+            &tmp,
+        )
+        .unwrap();
+        assert_eq!(next_plan.selected_tier, HuntTier::L1LocalVaultHit);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn autonomous_cover_strict_studio_blocks_when_node_offline() {
+        let tmp = std::env::temp_dir().join(format!("veora_auto_offline_{}", Uuid::new_v4()));
+        let char_dir = tmp.join("models/characters/Kokoro_Studio");
+        fs::create_dir_all(&char_dir).unwrap();
+        fs::write(char_dir.join("Kokoro_Studio.pth"), b"dummy").unwrap();
+        let song_wav = tmp.join("song.wav");
+        write_test_sine_wav(&song_wav, 261.63, 0.6);
+
+        let cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".to_string(),
+            api_token: None,
+            timeout_secs: 2,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&tmp).unwrap();
+
+        let err = execute_autonomous_cover(
+            &AutonomousCoverRequest {
+                prompt: "让弦卷心唱《Idol》".into(),
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                output_dir: tmp.join("out").to_string_lossy().into_owned(),
+                character_override: None,
+                song_override: None,
+                reference_clip_path: None,
+                raw_source_paths: vec![],
+                allow_online_lookup: false,
+                allow_auto_train: false,
+                train_epochs: None,
+                train_poll_interval_ms: None,
+                train_max_wait_secs: None,
+                run_post_qc: false,
+            },
+            &tmp,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("StrictStudio"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

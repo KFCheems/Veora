@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    curate_dataset_files, default_data_dir, hunt_voice_waterfall, native_simd_profile,
+    curate_dataset_files, default_data_dir, execute_autonomous_cover, hunt_voice_waterfall,
+    native_simd_profile,
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, ExportRequest, FallbackPolicy, NeuralNodeConfig,
     NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
-    TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
+    AutonomousCoverRequest, TrainJobState, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -663,6 +664,78 @@ fn run_hunt(args: &[String]) {
     };
     let as_json = args.iter().any(|a| a == "--json");
     let data_dir = default_data_dir();
+    if let Some(song_audio_path) = parse_arg(args, "--song-audio") {
+        let output_dir = parse_arg(args, "--output-dir")
+            .unwrap_or_else(|| "./autonomous_cover_out".to_string());
+        let raw_source_paths = parse_all_args(args, "--raw-source");
+        let allow_auto_train = args.iter().any(|a| a == "--auto-train");
+        let train_epochs = parse_arg(args, "--epochs").and_then(|v| v.parse::<u32>().ok());
+        let run_post_qc = !args.iter().any(|a| a == "--no-qc");
+        let auto_req = AutonomousCoverRequest {
+            prompt: req.prompt,
+            song_audio_path,
+            output_dir,
+            character_override: req.character_override,
+            song_override: req.song_override,
+            reference_clip_path: req.reference_clip_path,
+            raw_source_paths,
+            allow_online_lookup: req.allow_online_lookup,
+            allow_auto_train,
+            train_epochs,
+            train_poll_interval_ms: None,
+            train_max_wait_secs: None,
+            run_post_qc,
+        };
+        let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
+            eprintln!("Autonomous cover execution failed: {e}");
+            std::process::exit(1);
+        });
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome).expect("serialize autonomous cover outcome")
+            );
+            return;
+        }
+        println!(
+            "[Veora Autonomous Cover] Character='{}' | Song='{}' | Tier={:?} | Completed={} | Backend={}",
+            outcome.plan.intent.character_query,
+            outcome.plan.intent.song_query,
+            outcome.executed_tier,
+            outcome.completed,
+            outcome.backend_used
+        );
+        for (idx, step) in outcome.steps.iter().enumerate() {
+            println!(
+                "  {}. [{:?}] {} ({} ms) — {}",
+                idx + 1,
+                step.status,
+                step.stage,
+                step.elapsed_ms,
+                step.detail
+            );
+        }
+        if let Some(master) = &outcome.master_mix_path {
+            println!("  Master Mix: {master}");
+        }
+        if let Some(qc) = &outcome.qc_report {
+            println!(
+                "  Post-QC:    health={:.1}/100, defects={}",
+                qc.health_score,
+                qc.defects.len()
+            );
+        }
+        if let Some(asset) = &outcome.registered_asset {
+            println!(
+                "  Vault L1+:  {} ({:?}) -> {}",
+                asset.character_name, asset.model_tier, asset.model_path
+            );
+        }
+        for w in &outcome.warnings {
+            println!("  [WARN] {w}");
+        }
+        return;
+    }
     let plan = hunt_voice_waterfall(&req, &data_dir).unwrap_or_else(|e| {
         eprintln!("Voice hunt failed: {e}");
         std::process::exit(1);

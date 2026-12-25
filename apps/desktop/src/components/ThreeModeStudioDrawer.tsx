@@ -30,6 +30,7 @@ import type {
   TrainPollOutcome,
   VocalDefect,
   VocalQualityReport,
+  AutonomousCoverOutcome,
   VoiceHuntPlan,
 } from "../types";
 
@@ -120,6 +121,12 @@ export function ThreeModeStudioDrawer({
   const [allowOnline, setAllowOnline] = useState(false);
   const [huntBusy, setHuntBusy] = useState(false);
   const [huntPlan, setHuntPlan] = useState<VoiceHuntPlan | null>(null);
+  const [autoSongPath, setAutoSongPath] = useState("");
+  const [autoOutDir, setAutoOutDir] = useState("");
+  const [autoRawSources, setAutoRawSources] = useState<string[]>([]);
+  const [allowAutoTrain, setAllowAutoTrain] = useState(true);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoOutcome, setAutoOutcome] = useState<AutonomousCoverOutcome | null>(null);
   const [vaultAssets, setVaultAssets] = useState<CharacterAssetCard[]>([]);
   const [regName, setRegName] = useState("");
   const [regAliases, setRegAliases] = useState("");
@@ -369,6 +376,46 @@ export function ThreeModeStudioDrawer({
       onToast(`寻声失败: ${e}`, true);
     } finally {
       setHuntBusy(false);
+    }
+  };
+
+  const runAutonomousCover = async () => {
+    if (!huntPrompt.trim() || !autoSongPath.trim() || !autoOutDir.trim()) {
+      onToast("请填写一句话指令、原曲音频和输出目录", true);
+      return;
+    }
+    setAutoBusy(true);
+    try {
+      const outcome = await invoke<AutonomousCoverOutcome>("execute_autonomous_cover_cmd", {
+        request: {
+          prompt: huntPrompt.trim(),
+          song_audio_path: autoSongPath.trim(),
+          output_dir: autoOutDir.trim(),
+          character_override: null,
+          song_override: null,
+          reference_clip_path: huntRefPath.trim() ? huntRefPath.trim() : null,
+          raw_source_paths: autoRawSources,
+          allow_online_lookup: allowOnline,
+          allow_auto_train: allowAutoTrain,
+          train_epochs: 200,
+          run_post_qc: true,
+        },
+      });
+      setAutoOutcome(outcome);
+      setHuntPlan(outcome.plan);
+      if (outcome.registered_asset) {
+        refreshVault();
+      }
+      onToast(
+        outcome.completed
+          ? `全自动翻唱完成（${outcome.backend_used}）`
+          : "寻声执行暂挂，请查看阶段提示或补充参考干声/素材",
+        !outcome.completed
+      );
+    } catch (e) {
+      onToast(`全自动翻唱失败: ${e}`, true);
+    } finally {
+      setAutoBusy(false);
     }
   };
 
@@ -1013,7 +1060,134 @@ export function ThreeModeStudioDrawer({
                   参考干声: {huntRefPath}
                 </div>
               )}
+              <div style={{ borderTop: "1px solid var(--line-subtle)", paddingTop: 8, marginTop: 4, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="lab-section-title">
+                  <span>闭环全自动执行器（L1 直连 / L2 零样本 / L3 提纯+自训+入库+翻唱）</span>
+                </div>
+                <div className="tm-grid-2">
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <input
+                      type="text"
+                      value={autoSongPath}
+                      onChange={(e) => setAutoSongPath(e.target.value)}
+                      placeholder="原曲音频路径 (.wav/.flac/.mp3)"
+                      style={{ flex: 1, padding: "4px 6px", fontSize: 11 }}
+                    />
+                    <button
+                      onClick={async () => {
+                        const p = await open({
+                          multiple: false,
+                          filters: [{ name: "Audio", extensions: ["wav", "flac", "mp3", "ogg", "m4a"] }],
+                        });
+                        if (typeof p === "string") setAutoSongPath(p);
+                      }}
+                    >
+                      选曲
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <input
+                      type="text"
+                      value={autoOutDir}
+                      onChange={(e) => setAutoOutDir(e.target.value)}
+                      placeholder="输出目录"
+                      style={{ flex: 1, padding: "4px 6px", fontSize: 11 }}
+                    />
+                    <button
+                      onClick={async () => {
+                        const dir = await open({ directory: true, multiple: false });
+                        if (typeof dir === "string") setAutoOutDir(dir);
+                      }}
+                    >
+                      目录
+                    </button>
+                  </div>
+                </div>
+                <div className="tm-row" style={{ fontSize: 11 }}>
+                  <button
+                    onClick={async () => {
+                      const picked = await open({
+                        multiple: true,
+                        filters: [{ name: "Audio", extensions: ["wav", "flac", "mp3", "ogg", "m4a"] }],
+                      });
+                      if (Array.isArray(picked)) {
+                        setAutoRawSources(picked.filter((x): x is string => typeof x === "string"));
+                      } else if (typeof picked === "string") {
+                        setAutoRawSources([picked]);
+                      }
+                    }}
+                  >
+                    可选 L3 原始素材 ({autoRawSources.length})
+                  </button>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={allowAutoTrain}
+                      onChange={(e) => setAllowAutoTrain(e.target.checked)}
+                    />
+                    L3 自动提纯+GPU 自训+入库
+                  </label>
+                  <button className="cta-cyan" onClick={runAutonomousCover} disabled={autoBusy}>
+                    <Sparkles size={12} /> {autoBusy ? "全自动编排执行中..." : "一键全自动寻声并翻唱"}
+                  </button>
+                </div>
+              </div>
             </div>
+
+            {autoOutcome && (
+              <div className="tm-card">
+                <div className="lab-section-title">
+                  <span>全自动执行战报 · {autoOutcome.backend_used}</span>
+                  <span className={autoOutcome.completed ? "tm-badge neon" : "tm-badge"}>
+                    {autoOutcome.completed ? "闭环完成" : "待补充素材/节点"}
+                  </span>
+                </div>
+                <div className="tm-list" style={{ maxHeight: 150 }}>
+                  {autoOutcome.steps.map((s, idx) => (
+                    <div key={idx} className="tm-list-item" style={{ fontSize: 11 }}>
+                      <div>
+                        <strong>{s.stage}</strong> <span className="tm-badge">{s.status}</span>
+                        <div style={{ color: "var(--ink-secondary)", fontSize: 10.5 }}>{s.detail}</div>
+                      </div>
+                      <span className="mono">{s.elapsed_ms} ms</span>
+                    </div>
+                  ))}
+                </div>
+                {autoOutcome.master_mix_path && (
+                  <div className="mono" style={{ fontSize: 10.5, color: "#7dffb0" }}>
+                    成品母带: {autoOutcome.master_mix_path}
+                  </div>
+                )}
+                {autoOutcome.qc_report && (
+                  <div className="tm-row" style={{ fontSize: 11, justifyContent: "space-between" }}>
+                    <span>
+                      自动质检：{autoOutcome.qc_report.health_score.toFixed(1)}/100（检出 {autoOutcome.qc_report.defects.length} 处破音/瑕疵）
+                    </span>
+                    {autoOutcome.converted_vocal_path && (
+                      <button
+                        onClick={() => {
+                          setVocalPath(autoOutcome.converted_vocal_path ?? "");
+                          setQcReport(autoOutcome.qc_report);
+                          setTab("qc_patch");
+                        }}
+                      >
+                        送入 Mode 1 局部精修
+                      </button>
+                    )}
+                  </div>
+                )}
+                {autoOutcome.warnings.length > 0 && (
+                  <div className="tm-warning-box">
+                    {autoOutcome.warnings.map((w, i) => (
+                      <div key={i} style={{ display: "flex", gap: 6 }}>
+                        <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {huntPlan && (
               <div className="tm-card">

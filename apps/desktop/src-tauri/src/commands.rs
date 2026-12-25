@@ -8,7 +8,8 @@ use tauri::State;
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    curate_dataset_files, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
+    curate_dataset_files, execute_autonomous_cover, AutonomousCoverOutcome, AutonomousCoverRequest, hunt_voice_waterfall, poll_neural_train,
+    probe_neural_node,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, CacheStats, CharacterAssetCard, CharacterAssetVault,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
@@ -813,6 +814,19 @@ pub async fn hunt_voice_for_prompt(
 }
 
 #[tauri::command]
+pub async fn execute_autonomous_cover_cmd(
+    state: State<'_, AppState>,
+    request: AutonomousCoverRequest,
+) -> Result<AutonomousCoverOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        execute_autonomous_cover(&request, &data_dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn list_character_assets(state: State<'_, AppState>) -> Result<Vec<CharacterAssetCard>, String> {
     CharacterAssetVault::load(&state.orch.data_dir)
         .map(|v| v.assets)
@@ -1004,5 +1018,23 @@ mod tests {
         assert_eq!(train_req.sample_rate, 48_000);
         assert_eq!(train_req.total_epochs, 200);
         assert!(train_req.build_faiss_index);
+
+        let auto_json = r#"{
+            "prompt": "让弦卷心唱《Idol》",
+            "song_audio_path": "/tmp/idol.wav",
+            "output_dir": "/tmp/auto_out",
+            "character_override": null,
+            "song_override": null,
+            "reference_clip_path": null,
+            "raw_source_paths": [],
+            "allow_online_lookup": false,
+            "allow_auto_train": true,
+            "train_epochs": 200,
+            "run_post_qc": true
+        }"#;
+        let auto_req: AutonomousCoverRequest = serde_json::from_str(auto_json).unwrap();
+        assert_eq!(auto_req.song_audio_path, "/tmp/idol.wav");
+        assert!(auto_req.allow_auto_train);
+        assert!(auto_req.run_post_qc);
     }
 }

@@ -759,3 +759,48 @@ export interface NeuralNodeStatus {
   error: string | null;
   warnings: string[];
 }
+
+export type AutonomousStageStatus =
+  | "completed"
+  | "skipped"
+  | "degraded"
+  | "blocked"
+  | "pending_external_action";
+
+export interface AutonomousStepReport {
+  stage: string;
+  status: AutonomousStageStatus;
+  detail: string;
+  elapsed_ms: number;
+}
+
+export interface AutonomousCoverRequest {
+  prompt: string;
+  song_audio_path: string;
+  output_dir: string;
+  character_override: string | null;
+  song_override: string | null;
+  reference_clip_path: string | null;
+  raw_source_paths: string[];
+  allow_online_lookup: boolean;
+  allow_auto_train: boolean;
+  train_epochs: number | null;
+  run_post_qc: boolean;
+}
+
+export interface AutonomousCoverOutcome {
+  plan: VoiceHuntPlan;
+  executed_tier: HuntTier;
+  completed: boolean;
+  backend_used: string;
+  vocal_stem_path: string | null;
+  backing_stem_path: string | null;
+  converted_vocal_path: string | null;
+  master_mix_path: string | null;
+  qc_report: VocalQualityReport | null;
+  curation_outcome: DatasetCurationOutcome | null;
+  train_job: NeuralTrainJobStatus | null;
+  registered_asset: CharacterAssetCard | null;
+  steps: AutonomousStepReport[];
+  warnings: string[];
+}
