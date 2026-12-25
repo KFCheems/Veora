@@ -79,6 +79,26 @@ struct MixMasterManifest {
 
 type PitchComputeResult = (Vec<f32>, Vec<f32>, Option<f32>, bool);
 
+fn stage_degradation_warnings(stage: StageId, backend: &str) -> Vec<String> {
+    match stage {
+        StageId::Separate if backend.contains("hpss") || backend.contains("dsp") => vec![
+            "Pure-Rust STFT/HPSS stem separation used (preview DSP; not BS-RoFormer neural separation)."
+                .to_string(),
+        ],
+        StageId::DeReverb if backend.contains("dsp") || backend.contains("native") => vec![
+            "Pure-Rust spectral dereverb DSP used (not UVR-DeReverb neural checkpoint).".to_string(),
+        ],
+        StageId::PitchExtract if backend.contains("yin") => vec![
+            "Pure-Rust YIN-FFT pitch tracker used (not RMVPE neural F0 model).".to_string(),
+        ],
+        StageId::VoiceConvert if backend.contains("hnm") => vec![
+            "Pure-Rust HNM VoiceDnaNet preview engine used (not RVC v2 48k / Seed-VC studio neural vocoder)."
+                .to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// Pure-native SHA-256 DAG orchestrator backed by `.vblob`, SQLite WAL, `veora-dsp`, and `veora-nn`.
 pub struct PipelineOrchestrator {
     pub data_dir: PathBuf,
@@ -433,7 +453,7 @@ impl PipelineOrchestrator {
                 backend: backend.into(),
                 message: msg.into(),
                 cache_hit,
-                warnings: vec![],
+                warnings: stage_degradation_warnings(stage, backend),
             });
         };
 
@@ -900,5 +920,20 @@ impl PipelineOrchestrator {
             true_peak_dbtp: tp,
             file_size_bytes: size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_dsp_and_hnm_stages_emit_explicit_transparency_warnings() {
+        assert!(!stage_degradation_warnings(StageId::Separate, "native-dualres-hpss-wiener").is_empty());
+        assert!(!stage_degradation_warnings(StageId::DeReverb, "native-spectral-dsp").is_empty());
+        assert!(!stage_degradation_warnings(StageId::PitchExtract, "yin-fft-v1").is_empty());
+        assert!(!stage_degradation_warnings(StageId::VoiceConvert, "veora-nn-hnm").is_empty());
+        assert!(stage_degradation_warnings(StageId::VoiceConvert, "rvc-v2-titan-48k").is_empty());
+        assert!(stage_degradation_warnings(StageId::MixMaster, "native-r128-master").is_empty());
     }
 }

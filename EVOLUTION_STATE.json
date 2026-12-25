@@ -1,20 +1,23 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 3,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-25T03:38:00Z",
+  "round_count": 4,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-25T05:35:00Z",
   "baseline": {
-    "workspace_tests_passed": 33,
+    "workspace_tests_passed": 37,
     "clippy_warnings": 0,
-    "desktop_vite_build_ms": 775,
+    "unused_dep_warnings": 0,
+    "desktop_vite_build_ms": 708,
     "curate_114s_audio_ms": 411,
-    "inspect_qc_214s_audio_ms": 1200
+    "inspect_qc_214s_audio_ms": 501,
+    "surgical_patch_214s_audio_ms": 1118
   },
   "completed_milestones": [
     "R1: veora-dsp::qc + veora-core::patch (vocal crack inspector & surgical Hann-crossfade window patcher)",
     "R2: veora-dsp::purity + veora-core::dataset (batch dataset curation & 67-D medoid speaker clustering)",
-    "R3: veora-core::hunter (3-tier Voice Hunter Waterfall L1/L2/L3 + CharacterAssetVault)"
+    "R3: veora-core::hunter (3-tier Voice Hunter Waterfall L1/L2/L3 + CharacterAssetVault)",
+    "R4: Red-Team & Prune (zero unused deps, in-place zero-copy splice/patch & curation paths, NaN/Inf hardening, explicit DAG preview degradation warnings)"
   ]
 }

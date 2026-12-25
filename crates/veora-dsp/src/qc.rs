@@ -301,15 +301,24 @@ pub fn inspect_vocal_quality(vocal: &AudioBuffer) -> VocalQualityReport {
 
         for i in start..end {
             let m = mono[i];
-            sum_sq += (m as f64) * (m as f64);
-            let mut ch_max = m.abs();
+            let mut non_finite = !m.is_finite();
+            if !non_finite {
+                sum_sq += (m as f64) * (m as f64);
+            }
+            let mut ch_max = if non_finite { 1.0 } else { m.abs() };
             for ch in &vocal.channels {
-                ch_max = ch_max.max(ch[i].abs());
+                let s = ch[i];
+                if !s.is_finite() {
+                    non_finite = true;
+                    ch_max = ch_max.max(1.0);
+                } else {
+                    ch_max = ch_max.max(s.abs());
+                }
             }
             if ch_max > f_peak {
                 f_peak = ch_max;
             }
-            if ch_max >= 0.985 {
+            if non_finite || ch_max >= 0.985 {
                 clipped_samples += 1;
             }
         }
@@ -369,50 +378,53 @@ pub fn inspect_vocal_quality(vocal: &AudioBuffer) -> VocalQualityReport {
     }
 
     // 2. Sibilance spike detector (6-11 kHz energy ratio via 1024-pt Hann FFT).
-    let nfft = 1024usize;
-    let mut planner = FftPlanner::<f32>::new();
-    let fft_fwd = planner.plan_fft_forward(nfft);
-    let win: Vec<f32> = (0..nfft)
-        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (nfft - 1) as f32).cos())
-        .collect();
-    let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); nfft];
-    let bin_hz = sr as f32 / nfft as f32;
-    let sib_lo = (6_000.0 / bin_hz).round() as usize;
-    let sib_hi = ((11_000.0 / bin_hz).round() as usize).min(nfft / 2);
-    let full_lo = (120.0 / bin_hz).round().max(1.0) as usize;
-    let full_hi = ((15_000.0 / bin_hz).round() as usize).min(nfft / 2);
-
     let mut sib_hits = Vec::new();
-    for (f_idx, &rms_db) in frame_rms_db.iter().enumerate().take(num_analysis_frames) {
-        if rms_db < -18.0 {
-            continue;
-        }
-        let center = f_idx * hop + hop / 2;
-        let start = center.saturating_sub(nfft / 2);
-        for k in 0..nfft {
-            let s = mono.get(start + k).copied().unwrap_or(0.0);
-            fft_buf[k] = Complex::new(s * win[k], 0.0);
-        }
-        fft_fwd.process(&mut fft_buf);
+    if frame_rms_db.iter().take(num_analysis_frames).any(|&db| db >= -18.0) {
+        let nfft = 1024usize;
+        let mut planner = FftPlanner::<f32>::new();
+        let fft_fwd = planner.plan_fft_forward(nfft);
+        let win: Vec<f32> = (0..nfft)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (nfft - 1) as f32).cos())
+            .collect();
+        let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); nfft];
+        let bin_hz = sr as f32 / nfft as f32;
+        let sib_lo = (6_000.0 / bin_hz).round() as usize;
+        let sib_hi = ((11_000.0 / bin_hz).round() as usize).min(nfft / 2);
+        let full_lo = (120.0 / bin_hz).round().max(1.0) as usize;
+        let full_hi = ((15_000.0 / bin_hz).round() as usize).min(nfft / 2);
 
-        let mut total_e = 1.0e-12_f64;
-        let mut sib_e = 0.0_f64;
-        for (k, c) in fft_buf.iter().enumerate().take(full_hi + 1).skip(full_lo) {
-            let e = (c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64);
-            total_e += e;
-            if k >= sib_lo && k <= sib_hi {
-                sib_e += e;
+        for (f_idx, &rms_db) in frame_rms_db.iter().enumerate().take(num_analysis_frames) {
+            if rms_db < -18.0 {
+                continue;
             }
-        }
-        let ratio = (sib_e / total_e) as f32;
-        if ratio > 0.65 {
-            let sev = ((ratio - 0.65) / 0.30).clamp(0.25, 1.0);
-            sib_hits.push(FrameHit {
-                frame_idx: f_idx,
-                severity: sev,
-                metric: ratio,
-                signed_hint: 0.0,
-            });
+            let center = f_idx * hop + hop / 2;
+            let start = center.saturating_sub(nfft / 2);
+            for k in 0..nfft {
+                let raw_s = mono.get(start + k).copied().unwrap_or(0.0);
+                let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                fft_buf[k] = Complex::new(s * win[k], 0.0);
+            }
+            fft_fwd.process(&mut fft_buf);
+
+            let mut total_e = 1.0e-12_f64;
+            let mut sib_e = 0.0_f64;
+            for (k, c) in fft_buf.iter().enumerate().take(full_hi + 1).skip(full_lo) {
+                let e = (c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64);
+                total_e += e;
+                if k >= sib_lo && k <= sib_hi {
+                    sib_e += e;
+                }
+            }
+            let ratio = (sib_e / total_e) as f32;
+            if ratio.is_finite() && ratio > 0.65 {
+                let sev = ((ratio - 0.65) / 0.30).clamp(0.25, 1.0);
+                sib_hits.push(FrameHit {
+                    frame_idx: f_idx,
+                    severity: sev,
+                    metric: ratio,
+                    signed_hint: 0.0,
+                });
+            }
         }
     }
 
@@ -524,17 +536,13 @@ pub fn inspect_vocal_quality(vocal: &AudioBuffer) -> VocalQualityReport {
     }
 }
 
-/// Splice a localized replacement audio window back into `base` starting at `window_start_frame`
-/// using symmetric raised-cosine (Hann) crossfades at both boundaries.
-///
-/// Samples strictly outside `[window_start_frame, window_start_frame + replacement_window.num_frames())`
-/// remain bit-exact identical to `base`.
-pub fn splice_patched_window(
-    base: &AudioBuffer,
+/// In-place variant of `splice_patched_window` avoiding redundant full-buffer clones.
+pub fn splice_patched_window_in_place(
+    base: &mut AudioBuffer,
     replacement_window: &AudioBuffer,
     window_start_frame: usize,
     crossfade_frames: usize,
-) -> Result<AudioBuffer, DspError> {
+) -> Result<(), DspError> {
     let total = base.num_frames();
     let win_len = replacement_window.num_frames();
     if total == 0 || win_len == 0 {
@@ -544,18 +552,17 @@ pub fn splice_patched_window(
         return Err(DspError::InvalidSampleRate(replacement_window.sample_rate));
     }
 
-    let mut out = base.clone();
     let start = window_start_frame.min(total);
     let copy_len = win_len.min(total.saturating_sub(start));
     if copy_len == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
     let xf = crossfade_frames.min(copy_len / 2);
-    let ch_count = out.num_channels();
+    let ch_count = base.num_channels();
     let rep_ch_count = replacement_window.num_channels().max(1);
 
-    for (ch, dst) in out.channels.iter_mut().enumerate().take(ch_count) {
+    for (ch, dst) in base.channels.iter_mut().enumerate().take(ch_count) {
         let rep_ch = ch.min(rep_ch_count - 1);
         let src = &replacement_window.channels[rep_ch];
 
@@ -571,49 +578,84 @@ pub fn splice_patched_window(
                 1.0
             };
             let idx = start + i;
-            dst[idx] = dst[idx] * (1.0 - alpha) + src_sample * alpha;
+            let clean_src = if src_sample.is_finite() { src_sample } else { 0.0 };
+            let clean_dst = if dst[idx].is_finite() { dst[idx] } else { 0.0 };
+            dst[idx] = clean_dst * (1.0 - alpha) + clean_src * alpha;
         }
     }
 
+    Ok(())
+}
+
+/// Splice a localized replacement audio window back into `base` starting at `window_start_frame`
+/// using symmetric raised-cosine (Hann) crossfades at both boundaries.
+///
+/// Samples strictly outside `[window_start_frame, window_start_frame + replacement_window.num_frames())`
+/// remain bit-exact identical to `base`.
+pub fn splice_patched_window(
+    base: &AudioBuffer,
+    replacement_window: &AudioBuffer,
+    window_start_frame: usize,
+    crossfade_frames: usize,
+) -> Result<AudioBuffer, DspError> {
+    let mut out = base.clone();
+    splice_patched_window_in_place(&mut out, replacement_window, window_start_frame, crossfade_frames)?;
     Ok(out)
 }
 
-/// Apply surgical local DSP repair (`declip`, `deess`, `pitch_shift`, `gain_db`) strictly
-/// to `[start_sec, end_sec]` (plus symmetric crossfade wings) without touching the rest of the track.
-pub fn apply_local_dsp_patch(
-    vocal: &AudioBuffer,
+#[inline]
+fn finite_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
+
+/// In-place variant of `apply_local_dsp_patch` avoiding redundant full-buffer clones.
+pub fn apply_local_dsp_patch_in_place(
+    vocal: &mut AudioBuffer,
     params: &SurgicalPatchParams,
-) -> Result<AudioBuffer, DspError> {
+) -> Result<(), DspError> {
     let total = vocal.num_frames();
     if total == 0 {
         return Err(DspError::EmptyBuffer);
     }
     let sr = vocal.sample_rate.max(1);
     let duration = total as f32 / sr as f32;
-    let s_sec = params.start_sec.clamp(0.0, duration);
-    let e_sec = params.end_sec.clamp(s_sec, duration);
+    let s_sec = finite_or(params.start_sec, 0.0).clamp(0.0, duration);
+    let e_sec = finite_or(params.end_sec, s_sec).clamp(s_sec, duration);
     if e_sec - s_sec < 0.005 {
-        return Ok(vocal.clone());
+        return Ok(());
     }
 
-    let xf_frames = ((params.crossfade_ms.clamp(5.0, 400.0) * 0.001) * sr as f32).round() as usize;
+    let declip = finite_or(params.declip_strength, 0.0).clamp(0.0, 1.0);
+    let deess = finite_or(params.deess_amount, 0.0).clamp(0.0, 1.0);
+    let semi = finite_or(params.pitch_shift_semitones, 0.0).clamp(-12.0, 12.0);
+    let gain_db = finite_or(params.gain_db, 0.0).clamp(-18.0, 12.0);
+    if declip <= 1.0e-4 && deess <= 1.0e-4 && semi.abs() <= 0.01 && gain_db.abs() <= 0.01 {
+        return Ok(());
+    }
+
+    let xf_ms = finite_or(params.crossfade_ms, 80.0).clamp(5.0, 400.0);
+    let xf_frames = ((xf_ms * 0.001) * sr as f32).round() as usize;
     let core_start = (s_sec * sr as f32).floor() as usize;
     let core_end = ((e_sec * sr as f32).ceil() as usize).min(total);
     let win_start = core_start.saturating_sub(xf_frames);
     let win_end = (core_end + xf_frames).min(total);
     let win_len = win_end.saturating_sub(win_start);
     if win_len == 0 {
-        return Ok(vocal.clone());
+        return Ok(());
     }
 
     let mut slice_channels = Vec::with_capacity(vocal.num_channels());
     for ch in &vocal.channels {
-        slice_channels.push(ch[win_start..win_end].to_vec());
+        slice_channels.push(
+            ch[win_start..win_end]
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .collect(),
+        );
     }
     let mut window = AudioBuffer::from_planar(sr, slice_channels)?;
 
     // 1. Soft-knee declip & peak recovery.
-    let declip = params.declip_strength.clamp(0.0, 1.0);
     if declip > 1.0e-4 {
         let ceiling = 0.92 - 0.14 * declip; // 0.92 -> 0.78
         let drive = 1.0 + 1.8 * declip;
@@ -628,7 +670,6 @@ pub fn apply_local_dsp_patch(
     }
 
     // 2. Split-band de-essing strictly inside the local window.
-    let deess = params.deess_amount.clamp(0.0, 1.0);
     if deess > 1.0e-4 {
         let de_params = DeEsserParams {
             enabled: true,
@@ -656,7 +697,6 @@ pub fn apply_local_dsp_patch(
     }
 
     // 3. Local pitch shift if requested.
-    let semi = params.pitch_shift_semitones.clamp(-12.0, 12.0);
     if semi.abs() > 0.01 {
         let ratio = 2.0_f32.powf(semi / 12.0);
         for ch in &mut window.channels {
@@ -668,7 +708,6 @@ pub fn apply_local_dsp_patch(
     }
 
     // 4. Local gain trim.
-    let gain_db = params.gain_db.clamp(-18.0, 12.0);
     if gain_db.abs() > 0.01 {
         let g = db_to_linear(gain_db);
         for ch in &mut window.channels {
@@ -678,7 +717,18 @@ pub fn apply_local_dsp_patch(
         }
     }
 
-    splice_patched_window(vocal, &window, win_start, xf_frames)
+    splice_patched_window_in_place(vocal, &window, win_start, xf_frames)
+}
+
+/// Apply surgical local DSP repair (`declip`, `deess`, `pitch_shift`, `gain_db`) strictly
+/// to `[start_sec, end_sec]` (plus symmetric crossfade wings) without touching the rest of the track.
+pub fn apply_local_dsp_patch(
+    vocal: &AudioBuffer,
+    params: &SurgicalPatchParams,
+) -> Result<AudioBuffer, DspError> {
+    let mut out = vocal.clone();
+    apply_local_dsp_patch_in_place(&mut out, params)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -792,5 +842,66 @@ mod tests {
             "expected sibilance spike defect, got {:?}",
             report.defect_counts
         );
+    }
+
+    #[test]
+    fn inspect_and_patch_survive_nan_inf_and_subnormal_samples() {
+        let mut buf = sine_vocal(48_000, 1.0, 261.63, 0.30);
+        buf.channels[0][12_000] = f32::NAN;
+        buf.channels[0][12_001] = f32::INFINITY;
+        buf.channels[0][12_002] = f32::NEG_INFINITY;
+        buf.channels[1][12_003] = 1.0e-40_f32; // subnormal
+
+        let report = inspect_vocal_quality(&buf);
+        assert!(report.health_score.is_finite());
+        assert!(report.peak_dbfs.is_finite());
+        assert!(
+            report.defect_counts.hard_clips >= 1,
+            "non-finite burst must be flagged as overload"
+        );
+
+        let patched = apply_local_dsp_patch(
+            &buf,
+            &SurgicalPatchParams {
+                start_sec: 0.20,
+                end_sec: 0.35,
+                crossfade_ms: f32::NAN,
+                pitch_shift_semitones: f32::NAN,
+                deess_amount: f32::NAN,
+                declip_strength: 1.0,
+                gain_db: -2.0,
+            },
+        )
+        .unwrap();
+        for ch in &patched.channels {
+            assert!(ch.iter().all(|s| s.is_finite()));
+        }
+    }
+
+    #[test]
+    fn noop_and_zero_width_patch_preserves_audio_bit_exact() {
+        let buf = sine_vocal(48_000, 0.5, 330.0, 0.25);
+        let noop = apply_local_dsp_patch(
+            &buf,
+            &SurgicalPatchParams {
+                start_sec: 0.1,
+                end_sec: 0.3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(noop.channels, buf.channels);
+
+        let zero_w = apply_local_dsp_patch(
+            &buf,
+            &SurgicalPatchParams {
+                start_sec: 0.2,
+                end_sec: 0.2,
+                gain_db: -6.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(zero_w.channels, buf.channels);
     }
 }

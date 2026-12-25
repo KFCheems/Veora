@@ -119,7 +119,13 @@ fn vad_slice_ranges(mono: &[f32], sr: u32, min_sec: f32, max_sec: f32) -> Vec<(u
         let s = h * hop;
         let e = (s + hop).min(frames);
         let len = (e - s).max(1);
-        let sum_sq: f64 = mono[s..e].iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let sum_sq: f64 = mono[s..e]
+            .iter()
+            .map(|&x| {
+                let v = if x.is_finite() { x as f64 } else { 0.0 };
+                v * v
+            })
+            .sum();
         rms_db.push(linear_to_db((sum_sq / len as f64).sqrt() as f32));
     }
 
@@ -209,13 +215,22 @@ fn estimate_slice_metrics(slice: &AudioBuffer) -> (f32, f32, f32, usize) {
         let mut sum_sq = 0.0_f64;
         for i in s..e {
             let m = mono[i];
-            sum_sq += (m as f64) * (m as f64);
-            let mut ch_max = m.abs();
+            let mut non_finite = !m.is_finite();
+            if !non_finite {
+                sum_sq += (m as f64) * (m as f64);
+            }
+            let mut ch_max = if non_finite { 1.0 } else { m.abs() };
             for ch in &slice.channels {
-                ch_max = ch_max.max(ch[i].abs());
+                let v = ch[i];
+                if !v.is_finite() {
+                    non_finite = true;
+                    ch_max = ch_max.max(1.0);
+                } else {
+                    ch_max = ch_max.max(v.abs());
+                }
             }
             peak = peak.max(ch_max);
-            if ch_max >= 0.99 {
+            if non_finite || ch_max >= 0.99 {
                 clipped += 1;
             }
         }
@@ -320,13 +335,17 @@ pub fn curate_speaker_slices(
         let sr = raw.sample_rate.max(1);
         total_input_sec += raw.num_frames() as f32 / sr as f32;
 
-        let mut cleaned = raw.clone();
-        if cfg.separate_vocals {
-            cleaned = separate_stems_dsp(&cleaned)?.vocal;
-        }
-        if cfg.dereverb_lead {
-            cleaned = dereverb_and_harmony_dsp(&cleaned, 0.55)?.lead_dry;
-        }
+        let owned_cleaned: Option<AudioBuffer> = if cfg.separate_vocals && cfg.dereverb_lead {
+            let sep = separate_stems_dsp(raw)?.vocal;
+            Some(dereverb_and_harmony_dsp(&sep, 0.55)?.lead_dry)
+        } else if cfg.separate_vocals {
+            Some(separate_stems_dsp(raw)?.vocal)
+        } else if cfg.dereverb_lead {
+            Some(dereverb_and_harmony_dsp(raw, 0.55)?.lead_dry)
+        } else {
+            None
+        };
+        let cleaned: &AudioBuffer = owned_cleaned.as_ref().unwrap_or(raw);
 
         let mono = cleaned.to_mono_vec();
         let ranges = vad_slice_ranges(&mono, sr, cfg.min_slice_sec, cfg.max_slice_sec);
@@ -358,7 +377,7 @@ pub fn curate_speaker_slices(
                 continue;
             }
 
-            let slice_buf = slice_audio(&cleaned, s_idx, e_idx)?;
+            let slice_buf = slice_audio(cleaned, s_idx, e_idx)?;
             let (snr_db, voiced_ratio, peak_dbfs, clipped_samples) =
                 estimate_slice_metrics(&slice_buf);
 
@@ -614,5 +633,25 @@ mod tests {
         assert_eq!(accepted[0].0.source_label, "clean.wav");
         assert_eq!(report.rejection_breakdown.too_short, 1);
         assert_eq!(report.rejection_breakdown.hard_clipped, 1);
+    }
+
+    #[test]
+    fn curation_rejects_nan_poisoned_slice_without_nan_report() {
+        let sr = 48_000u32;
+        let clean = synth_speaker_clip(sr, 2.2, 330.0, &[(1.0, 0.6), (2.0, 0.3)], 0.26);
+        let mut poisoned = synth_speaker_clip(sr, 2.2, 330.0, &[(1.0, 0.6), (2.0, 0.3)], 0.26);
+        for x in poisoned.channels[0].iter_mut().skip(500).take(20) {
+            *x = f32::NAN;
+        }
+        let sources = vec![
+            ("clean.wav".into(), clean),
+            ("poisoned.wav".into(), poisoned),
+        ];
+        let (accepted, report) = curate_speaker_slices(&sources, &CurationConfig::default()).unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].0.source_label, "clean.wav");
+        assert_eq!(report.rejection_breakdown.hard_clipped, 1);
+        assert!(report.mean_snr_db.is_finite());
+        assert!(report.mean_speaker_similarity.is_finite());
     }
 }

@@ -57,7 +57,8 @@ pub use purity::{
     SliceRejectReason,
 };
 pub use qc::{
-    apply_local_dsp_patch, inspect_vocal_quality, splice_patched_window, DefectCounts, DefectKind,
+    apply_local_dsp_patch, apply_local_dsp_patch_in_place, inspect_vocal_quality,
+    splice_patched_window, splice_patched_window_in_place, DefectCounts, DefectKind,
     SuggestedPatch, SurgicalPatchParams, VocalDefect, VocalQualityReport,
 };
 pub use resampler::{resample_buffer, PolyphaseSincResampler};

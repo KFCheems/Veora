@@ -60,8 +60,10 @@ fn collect_audio_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
 
 fn concat_top_slices(slices: &[AudioBuffer], max_seconds: f32) -> Result<AudioBuffer, CoreError> {
     let max_frames = (max_seconds * INTERNAL_SAMPLE_RATE as f32).round() as usize;
-    let mut left = Vec::new();
-    let mut right = Vec::new();
+    let total_frames: usize = slices.iter().map(|s| s.num_frames()).sum();
+    let cap = max_frames.min(total_frames);
+    let mut left = Vec::with_capacity(cap);
+    let mut right = Vec::with_capacity(cap);
     for s in slices {
         let st = s.to_stereo();
         let remaining = max_frames.saturating_sub(left.len());

@@ -7,8 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use veora_dsp::{
-    apply_local_dsp_patch, extract_f0_yin_fft, inspect_vocal_quality, splice_patched_window,
-    AudioBuffer, ExpressionParams, SurgicalPatchParams, VocalQualityReport, F0_HOP_SAMPLES,
+    apply_local_dsp_patch_in_place, extract_f0_yin_fft, inspect_vocal_quality,
+    splice_patched_window_in_place, AudioBuffer, ExpressionParams, SurgicalPatchParams,
+    VocalQualityReport, F0_HOP_SAMPLES,
 };
 use veora_nn::{synthesize_hnm_phrase, HnmSynthParams, VoiceDnaCapsule};
 
@@ -136,7 +137,7 @@ pub fn surgical_patch_vocal_buffer(
                     .collect();
                 let sub_buf = AudioBuffer::from_planar(sr, sub_channels)?;
 
-                working = splice_patched_window(&working, &sub_buf, patch_start, xf_frames)?;
+                splice_patched_window_in_place(&mut working, &sub_buf, patch_start, xf_frames)?;
                 used_voice_resynth = true;
                 remaining_pitch = 0.0;
                 warnings.push(
@@ -161,7 +162,7 @@ pub fn surgical_patch_vocal_buffer(
         declip_strength: req.declip_strength,
         gain_db: req.gain_db,
     };
-    working = apply_local_dsp_patch(&working, &dsp_params)?;
+    apply_local_dsp_patch_in_place(&mut working, &dsp_params)?;
 
     let after = inspect_vocal_quality(&working);
     Ok((
