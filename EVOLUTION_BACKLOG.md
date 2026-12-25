@@ -17,4 +17,8 @@
 - [x] **[Neural Worker Reference] 录音棚级 GPU 神经推理节点标准实现（BS-RoFormer + RMVPE + RVC v2 48k / Seed-VC + `/v1/train`）**：在 `services/neural-node` 提供与 `veora-core::neural_bridge` 100% 协议对齐的可部署 GPU 推理/训练节点服务与健康探针测试，确保零配置对接 Veora 纯 Rust 客户端。 — Round 13
 - [x] **[Mode 1 Interactive Waveform & A/B Audition] 破音波形可视化标红与局部修补前后 A/B 盲听对比**：在桌面端 Mode 1 面板接入干声波形峰值渲染、破音区间红色高亮点击定位，以及局部神经重绘前/后即时切换试听。 — Round 14
 - [x] **[Mode 3 L3 Public Sourcing Downloader] 全网公开音源自动抓取执行器**：在 `veora-core::hunter` 为 L3 寻声计划增加受控的 `yt-dlp` 公开干声/角色歌自动下载与时长预算控制，真正打通无素材前提下的“一句话全自动拉源→提纯→训练→翻唱”。 — Round 15
-- [ ] **[Red-Team / Prune] Round 16 红队压测与瘦身剪枝轮**：审查神经节点协议一致性、外部子进程安全隔离（参数注入/超时/磁盘配额）、桌面端渲染性能与全链路 RTF/RSS 复测。
+- [x] **[Red-Team / Prune] Round 16 红队压测与瘦身剪枝轮**：审查神经节点协议一致性、外部子进程安全隔离（参数注入/超时/磁盘配额）、桌面端渲染性能与全链路 RTF/RSS 复测，并修复 Windows CI 红灯。 — Round 16
+- [ ] **[Mode 1 Batch Auto-Patch & Undo Stack] 多破音队列一键批量手术级重绘与撤销栈**：在 `veora-core::patch` 与桌面端 Mode 1 支持按严重度排序对多处破音窗口顺序执行神经重绘（窗口外逐比特零损伤），并提供修补快照撤销/重做与多段 A/B 对比。
+- [ ] **[Mode 3 L1 Community Auto-Download] 社区 RVC v2 音模受控下载与自动入库**：在 `veora-core::hunter` 为 L1 社区命中（HuggingFace `.pth`/`.index`）增加带大小上限、路径安全校验与 SHA-256 记录的流式下载器并自动注册至 `CharacterAssetVault`。
+- [ ] **[Desktop Live Events & Node Diagnostics] 桌面端实时阶段进度流与神经节点自检探针**：通过 Tauri Event 向 Mode 2/3 前端实时推送拉源/提纯/训练/翻唱阶段进度，并在节点面板增加一键端到端能力自检诊断。
+- [ ] **[Red-Team / Prune] Round 20 红队压测与瘦身剪枝轮**：审查批量重绘内存峰值、社区下载路径穿越与磁盘配额隔离、全链路 RTF/RSS 复测与死代码零容忍审计。

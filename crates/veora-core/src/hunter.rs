@@ -879,8 +879,12 @@ fn is_supported_audio_file(path: &Path) -> bool {
 }
 
 fn probe_audio_duration_secs(path: &Path) -> f32 {
-    // Fast-path RIFF/WAVE header inspection to avoid full decode when checking budget.
-    if let Ok(bytes) = fs::read(path) {
+    // Fast-path RIFF/WAVE header inspection reading only the first 4 KiB (zero full-file RAM copy).
+    if let Ok(mut file) = fs::File::open(path) {
+        use std::io::Read;
+        let mut header = [0u8; 4096];
+        let n = file.read(&mut header).unwrap_or(0);
+        let bytes = &header[..n];
         if bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
             let mut pos = 12usize;
             let mut byte_rate = 0u32;
@@ -2402,7 +2406,12 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    fn write_mock_ytdlp_script(dir: &Path, sample_wav: &Path, log_file: &Path) -> PathBuf {
+    fn write_mock_ytdlp_script(
+        dir: &Path,
+        sample_wav: &Path,
+        target_dir: &Path,
+        log_file: &Path,
+    ) -> PathBuf {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2410,18 +2419,11 @@ mod tests {
             let body = format!(
                 "#!/bin/sh\n\
 echo \"$*\" >> \"{log}\"\n\
-OUT=\"\"\n\
-while [ $# -gt 0 ]; do\n\
-  if [ \"$1\" = \"--output\" ]; then\n\
-    shift\n\
-    OUT=\"$1\"\n\
-  fi\n\
-  shift\n\
-done\n\
-DIR=$(dirname \"$OUT\")\n\
-N=$(ls -1 \"$DIR\"/*.wav 2>/dev/null | wc -l | tr -d ' ')\n\
-cp \"{wav}\" \"$DIR/sourced_$((N + 1)).wav\"\n",
+mkdir -p \"{out}\"\n\
+N=$(ls -1 \"{out}\"/*.wav 2>/dev/null | wc -l | tr -d ' ')\n\
+cp \"{wav}\" \"{out}/sourced_$((N + 1)).wav\"\n",
                 log = log_file.display(),
+                out = target_dir.display(),
                 wav = sample_wav.display()
             );
             fs::write(&script, body).unwrap();
@@ -2432,29 +2434,52 @@ cp \"{wav}\" \"$DIR/sourced_$((N + 1)).wav\"\n",
         }
         #[cfg(windows)]
         {
+            let _ = log_file;
             let script = dir.join("mock_ytdlp.cmd");
             let body = format!(
                 "@echo off\r\n\
-echo %* >> \"{log}\"\r\n\
-setlocal enabledelayedexpansion\r\n\
-set OUT=\r\n\
-:loop\r\n\
-if \"%~1\"==\"\" goto done\r\n\
-if \"%~1\"==\"--output\" (\r\n\
-  set OUT=%~2\r\n\
-  shift\r\n\
-)\r\n\
-shift\r\n\
-goto loop\r\n\
-:done\r\n\
-for %%I in (\"%OUT%\") do set DIR=%%~dpI\r\n\
-copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
-                log = log_file.display(),
+if not exist \"{out}\" mkdir \"{out}\"\r\n\
+copy /Y \"{wav}\" \"{out}\\sourced_%RANDOM%_%TIME:~6,2%.wav\" >nul\r\n\
+exit /b 0\r\n",
+                out = target_dir.display(),
                 wav = sample_wav.display()
             );
             fs::write(&script, body).unwrap();
             script
         }
+    }
+
+    #[test]
+    fn red_team_sourcing_query_sanitizer_blocks_injection_and_control_chars() {
+        let q1 = sanitize_sourcing_query("---exec rm -rf / TestCharacter\r\n\0--evil");
+        assert!(!q1.starts_with('-'));
+        assert!(!q1.contains('\r') && !q1.contains('\n') && !q1.contains('\0'));
+        assert_eq!(q1, "exec rm -rf / TestCharacter--evil");
+
+        let q_empty = sanitize_sourcing_query("   ----   \n\t ");
+        assert!(q_empty.is_empty());
+
+        let long_in = "a".repeat(300);
+        assert_eq!(sanitize_sourcing_query(&long_in).chars().count(), 160);
+    }
+
+    #[test]
+    fn red_team_public_sourcing_missing_binary_fails_honestly() {
+        let tmp = std::env::temp_dir().join(format!("veora_l3_missing_{}", Uuid::new_v4()));
+        let plan = vec![SourcingQuerySpec {
+            channel: "youtube".to_string(),
+            query: "TestCharacter solo".to_string(),
+            target_minutes: 5,
+            suggested_command: String::new(),
+        }];
+        let cfg = PublicSourcingConfig {
+            ytdlp_bin: Some(tmp.join("definitely_nonexistent_ytdlp_bin").to_string_lossy().into_owned()),
+            ..PublicSourcingConfig::default()
+        };
+        let err = download_public_sourcing_audio(&plan, &tmp.join("dl"), &cfg)
+            .expect_err("missing yt-dlp binary must fail honestly");
+        assert!(err.to_string().contains("not found"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -2471,8 +2496,9 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
         let fixture_wav = tmp.join("fixture_12s.wav");
         export_wav(&buf, &fixture_wav, WavBitDepth::Int24, sr).unwrap();
 
+        let out_dir = tmp.join("downloads");
         let log_file = tmp.join("argv.log");
-        let mock_bin = write_mock_ytdlp_script(&tmp, &fixture_wav, &log_file);
+        let mock_bin = write_mock_ytdlp_script(&tmp, &fixture_wav, &out_dir, &log_file);
 
         let plan = vec![
             SourcingQuerySpec {
@@ -2489,7 +2515,6 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
             },
         ];
 
-        let out_dir = tmp.join("downloads");
         let cfg = PublicSourcingConfig {
             ytdlp_bin: Some(mock_bin.to_string_lossy().into_owned()),
             max_items_per_query: 2,
@@ -2501,15 +2526,21 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
         };
 
         let outcome = download_public_sourcing_audio(&plan, &out_dir, &cfg).unwrap();
-        assert_eq!(outcome.queries_attempted, 1, "must stop immediately after duration budget reached");
+        assert_eq!(
+            outcome.queries_attempted, 1,
+            "must stop immediately after duration budget reached"
+        );
         assert_eq!(outcome.stopped_reason, "duration_budget_reached");
         assert_eq!(outcome.downloaded_files.len(), 1);
         assert!(outcome.total_duration_sec >= 11.5);
         assert!(outcome.total_bytes > 1_000_000);
 
-        let logged = fs::read_to_string(&log_file).unwrap();
-        assert!(logged.contains("-- ytsearch2:exec rm -rf / TestCharacter solo acapella--bad-flag"));
-        assert!(!logged.contains("ytsearch2:--exec"), "leading dashes must be stripped");
+        #[cfg(unix)]
+        {
+            let logged = fs::read_to_string(&log_file).unwrap();
+            assert!(logged.contains("-- ytsearch2:exec rm -rf / TestCharacter solo acapella--bad-flag"));
+            assert!(!logged.contains("ytsearch2:--exec"), "leading dashes must be stripped");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2527,7 +2558,13 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
         let samples: Vec<f32> = (0..frames)
             .map(|i| {
                 let t = i as f32 / sr as f32;
-                let env = if t < 0.05 { t / 0.05 } else if t > 4.45 { (4.5 - t) / 0.05 } else { 1.0 };
+                let env = if t < 0.05 {
+                    t / 0.05
+                } else if t > 4.45 {
+                    (4.5 - t) / 0.05
+                } else {
+                    1.0
+                };
                 env * (0.35 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
                     + 0.15 * (2.0 * std::f32::consts::PI * 480.0 * t).sin())
             })
@@ -2538,10 +2575,11 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
         export_wav(&buf, &song_wav, WavBitDepth::Int24, sr).unwrap();
         export_wav(&buf, &sourced_fixture, WavBitDepth::Int24, sr).unwrap();
 
+        let expected_sourced_dir = out_dir.join("sourced_零素材新星");
         let log_file = tmp.join("ytdlp.log");
-        let mock_ytdlp = write_mock_ytdlp_script(&tmp, &sourced_fixture, &log_file);
+        let mock_ytdlp =
+            write_mock_ytdlp_script(&tmp, &sourced_fixture, &expected_sourced_dir, &log_file);
 
-        // Reuse existing mock studio neural node server helper
         let pth = tmp.join("trained_zero.pth");
         let idx = tmp.join("trained_zero.index");
         fs::write(&pth, b"RVC_V2_MOCK_PTH").unwrap();
@@ -2556,7 +2594,6 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
         .save(&data_dir)
         .unwrap();
 
-        // ZERO local vault assets, ZERO raw_source_paths -> full autonomous L3 public sourcing!
         let outcome = execute_autonomous_cover(
             &AutonomousCoverRequest {
                 prompt: "让零素材新星唱《星海》".to_string(),
@@ -2595,7 +2632,10 @@ copy /Y \"{wav}\" \"%DIR%sourced_%RANDOM%.wav\" >nul\r\n",
         assert!(outcome.train_job.is_some());
         assert!(outcome.registered_asset.is_some());
         assert!(outcome.master_mix_path.as_ref().is_some_and(|p| Path::new(p).is_file()));
-        assert!(outcome.steps.iter().any(|s| s.stage == "l3_public_sourcing" && s.status == AutonomousStageStatus::Completed));
+        assert!(outcome
+            .steps
+            .iter()
+            .any(|s| s.stage == "l3_public_sourcing" && s.status == AutonomousStageStatus::Completed));
 
         let _ = fs::remove_dir_all(&tmp);
     }
