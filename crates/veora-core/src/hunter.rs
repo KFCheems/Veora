@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,9 +26,11 @@ use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
-    decode_audio_file, export_wav, inspect_vocal_quality, normalize_master_lufs_true_peak,
-    render_master_offline, resample_buffer, separate_stems_dsp, AudioBuffer, CurationConfig,
-    MasteringQcReport, MixRackParams, VocalQualityReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    decode_audio_file, export_master_audio_file, export_wav, extract_f0_yin_fft,
+    inspect_vocal_quality, normalize_master_lufs_true_peak, render_master_offline, resample_buffer,
+    separate_stems_dsp, AudioBuffer, CurationConfig, ExportBitDepth, LoudnessPreset,
+    MasterExportRequest, MasteringQcReport, MixRackParams, VocalQualityReport, WavBitDepth,
+    INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -70,6 +73,22 @@ pub struct CoverIntent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalRangeProfile {
+    /// 5th-percentile voiced MIDI note (comfortable lower range).
+    pub low_midi: f32,
+    /// Median voiced MIDI note (tessitura center for smart transpose recommendation).
+    pub median_midi: f32,
+    /// 95th-percentile voiced MIDI note (comfortable upper range).
+    pub high_midi: f32,
+    /// Human-readable vocal range tag, e.g. `"G3–E5 (Mezzo)"`.
+    pub range_label: String,
+    /// Tessitura class (`"bass"`, `"baritone"`, `"tenor"`, `"alto"`, `"mezzo"`, `"soprano"`).
+    pub tessitura_class: String,
+    /// Fraction of analyzed frames with valid voiced F0 (`0.0..=1.0`).
+    pub voiced_ratio: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterAssetCard {
     pub asset_id: String,
     pub character_name: String,
@@ -80,6 +99,8 @@ pub struct CharacterAssetCard {
     pub sample_preview_path: Option<String>,
     pub source_origin: String,
     pub created_at: String,
+    #[serde(default)]
+    pub vocal_range: Option<VocalRangeProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +121,8 @@ pub struct UpdateAssetInput {
     pub model_path: Option<String>,
     /// `Some("")` clears `index_path` to `None`; `Some(non_empty)` updates it; `None` leaves unchanged.
     pub index_path: Option<String>,
+    #[serde(default)]
+    pub vocal_range: Option<VocalRangeProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +400,124 @@ fn score_name_match(query_tokens: &[String], candidate_text: &str) -> f32 {
     best
 }
 
+fn midi_to_note_name(midi: f32) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    if !midi.is_finite() || midi <= 0.0 {
+        return "--".to_string();
+    }
+    let rounded = midi.round() as i32;
+    let name = NAMES[rounded.rem_euclid(12) as usize];
+    let octave = rounded.div_euclid(12) - 1;
+    format!("{name}{octave}")
+}
+
+fn classify_tessitura(median_midi: f32) -> (&'static str, &'static str) {
+    if median_midi < 48.0 {
+        ("bass", "Bass")
+    } else if median_midi < 54.0 {
+        ("baritone", "Baritone")
+    } else if median_midi < 60.0 {
+        ("tenor", "Tenor")
+    } else if median_midi < 64.0 {
+        ("alto", "Alto")
+    } else if median_midi < 69.0 {
+        ("mezzo", "Mezzo")
+    } else {
+        ("soprano", "Soprano")
+    }
+}
+
+/// Analyze a vocal buffer's comfortable pitch range (5th/50th/95th percentile voiced MIDI) and
+/// tessitura classification using fast 20 ms-hop YIN-FFT pitch tracking.
+pub fn analyze_vocal_range_buffer(buffer: &AudioBuffer) -> Option<VocalRangeProfile> {
+    let frames = buffer.num_frames();
+    let sr = buffer.sample_rate.max(1);
+    if frames == 0 || buffer.num_channels() == 0 {
+        return None;
+    }
+    // Cap analysis to first 90 seconds so range tagging completes in < 50 ms even on long files.
+    let max_frames = frames.min((sr as usize).saturating_mul(90));
+    let mut mono = Vec::with_capacity(max_frames);
+    let ch_count = buffer.num_channels() as f32;
+    for i in 0..max_frames {
+        let mut sum = 0.0_f32;
+        for ch in &buffer.channels {
+            let s = ch[i];
+            if s.is_finite() {
+                sum += s;
+            }
+        }
+        mono.push(sum / ch_count);
+    }
+
+    let hop = ((sr as usize) / 50).max(160);
+    let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
+    if track.f0_hz.is_empty() {
+        return None;
+    }
+
+    let mut voiced_midi: Vec<f32> = track
+        .f0_hz
+        .iter()
+        .filter_map(|&hz| {
+            if hz.is_finite() && (55.0..=1400.0).contains(&hz) {
+                let m = 69.0 + 12.0 * (hz / 440.0).log2();
+                if m.is_finite() {
+                    return Some(m);
+                }
+            }
+            None
+        })
+        .collect();
+    if voiced_midi.len() < 4 {
+        return None;
+    }
+    voiced_midi.sort_by(|a, b| a.total_cmp(b));
+    let n = voiced_midi.len();
+    let low_midi = voiced_midi[(n * 5 / 100).min(n - 1)];
+    let median_midi = voiced_midi[n / 2];
+    let high_midi = voiced_midi[(n * 95 / 100).min(n - 1)];
+    let (tess_key, tess_disp) = classify_tessitura(median_midi);
+    let range_label = format!(
+        "{}–{} ({})",
+        midi_to_note_name(low_midi),
+        midi_to_note_name(high_midi),
+        tess_disp
+    );
+
+    Some(VocalRangeProfile {
+        low_midi,
+        median_midi,
+        high_midi,
+        range_label,
+        tessitura_class: tess_key.to_string(),
+        voiced_ratio: n as f32 / track.f0_hz.len() as f32,
+    })
+}
+
+/// Decode an audio file and extract its [`VocalRangeProfile`] for CharacterAssetVault auto-tagging.
+pub fn analyze_vocal_range_file(path: &Path) -> Result<Option<VocalRangeProfile>, CoreError> {
+    let buf = decode_audio_file(path)?;
+    Ok(analyze_vocal_range_buffer(&buf))
+}
+
+/// Recommend a clamped integer transpose shift (`-12..=12` semitones) aligning a song vocal's
+/// median MIDI pitch to a target character asset's tessitura median MIDI.
+pub fn recommend_transpose_semitones(song_median_midi: f32, character_median_midi: f32) -> i32 {
+    if !song_median_midi.is_finite()
+        || !character_median_midi.is_finite()
+        || song_median_midi <= 0.0
+        || character_median_midi <= 0.0
+    {
+        return 0;
+    }
+    (character_median_midi - song_median_midi)
+        .round()
+        .clamp(-12.0, 12.0) as i32
+}
+
 impl CharacterAssetVault {
     pub fn vault_path(data_dir: &Path) -> PathBuf {
         data_dir.join("character_assets.json")
@@ -417,6 +558,11 @@ impl CharacterAssetVault {
 
     /// Upsert a character asset card (by `model_path`) so trained or imported models auto-promote to L1.
     pub fn register_asset(&mut self, input: RegisterAssetInput) -> CharacterAssetCard {
+        let auto_range = input
+            .sample_preview_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+            .and_then(|p| analyze_vocal_range_file(Path::new(p)).ok().flatten());
         if let Some(existing) = self
             .assets
             .iter_mut()
@@ -428,6 +574,9 @@ impl CharacterAssetVault {
             existing.index_path = input.index_path;
             if input.sample_preview_path.is_some() {
                 existing.sample_preview_path = input.sample_preview_path;
+            }
+            if auto_range.is_some() {
+                existing.vocal_range = auto_range;
             }
             existing.source_origin = input.source_origin;
             return existing.clone();
@@ -442,9 +591,40 @@ impl CharacterAssetVault {
             sample_preview_path: input.sample_preview_path,
             source_origin: input.source_origin,
             created_at: Utc::now().to_rfc3339(),
+            vocal_range: auto_range,
         };
         self.assets.push(card.clone());
         card
+    }
+
+    /// Analyze a reference dry vocal clip and auto-tag an existing Vault asset's vocal range profile.
+    pub fn auto_tag_asset_range(
+        &mut self,
+        asset_id: &str,
+        reference_audio_path: &Path,
+    ) -> Result<CharacterAssetCard, CoreError> {
+        if !reference_audio_path.is_file() {
+            return Err(CoreError::Other(format!(
+                "reference vocal audio file not found: '{}'",
+                reference_audio_path.display()
+            )));
+        }
+        let profile = analyze_vocal_range_file(reference_audio_path)?.ok_or_else(|| {
+            CoreError::Other(format!(
+                "could not detect sufficient voiced pitch frames in '{}'",
+                reference_audio_path.display()
+            ))
+        })?;
+        let card = self
+            .assets
+            .iter_mut()
+            .find(|a| a.asset_id == asset_id)
+            .ok_or_else(|| CoreError::Other(format!("vault asset not found: {asset_id}")))?;
+        card.vocal_range = Some(profile);
+        if card.sample_preview_path.is_none() {
+            card.sample_preview_path = Some(reference_audio_path.to_string_lossy().into_owned());
+        }
+        Ok(card.clone())
     }
 
     /// Update metadata (character name, aliases, model/index path) for an existing Vault asset.
@@ -481,6 +661,9 @@ impl CharacterAssetVault {
             } else {
                 Some(trimmed.to_string())
             };
+        }
+        if let Some(range) = input.vocal_range {
+            card.vocal_range = Some(range);
         }
         Some(card.clone())
     }
@@ -2444,6 +2627,39 @@ where
         });
     }
 
+    // Auto-recommend transpose from Vault vocal range when user did not specify an explicit shift.
+    let mut auto_transpose_note: Option<String> = None;
+    let effective_transpose = if let Some(explicit) = plan.intent.transpose_hint {
+        explicit
+    } else if let Some(ref mp) = model_path {
+        let vault_opt = CharacterAssetVault::load(data_dir).ok();
+        let matched_range = vault_opt
+            .as_ref()
+            .and_then(|v| v.assets.iter().find(|a| a.model_path == *mp))
+            .and_then(|a| a.vocal_range.as_ref());
+        if let Some(char_range) = matched_range {
+            if let Ok(Some(song_range)) = analyze_vocal_range_file(Path::new(&vocal_stem_path)) {
+                let rec = recommend_transpose_semitones(
+                    song_range.median_midi,
+                    char_range.median_midi,
+                );
+                if rec != 0 {
+                    auto_transpose_note = Some(format!(
+                        "auto_transpose={:+}st (song {} -> voice {})",
+                        rec, song_range.range_label, char_range.range_label
+                    ));
+                }
+                rec
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let converted_out = out_dir.join("converted_vocal.wav");
     let conv_resp = request_neural_convert(
         &node_cfg,
@@ -2455,7 +2671,7 @@ where
             index_path,
             reference_clip_path: reference_clip,
             f0_method: "rmvpe".to_string(),
-            transpose: plan.intent.transpose_hint.unwrap_or(0),
+            transpose: effective_transpose,
             index_rate: 0.72,
             protect: 0.35,
             formant_shift: 0.0,
@@ -2467,10 +2683,16 @@ where
         "{sep_backend} + {} ({})",
         conv_resp.engine_used, conv_resp.f0_method_used
     );
-    let vc_detail = format!(
-        "{} (f0={}) -> {}",
-        conv_resp.engine_used, conv_resp.f0_method_used, converted_vocal_path
-    );
+    let vc_detail = match auto_transpose_note {
+        Some(note) => format!(
+            "{} (f0={}, {}) -> {}",
+            conv_resp.engine_used, conv_resp.f0_method_used, note, converted_vocal_path
+        ),
+        None => format!(
+            "{} (f0={}) -> {}",
+            conv_resp.engine_used, conv_resp.f0_method_used, converted_vocal_path
+        ),
+    };
     let vc_ms = t_vc.elapsed().as_millis() as u64;
     emit("neural_voice_convert", "completed", 0.93, vc_detail.clone(), vc_ms);
     steps.push(AutonomousStepReport {
@@ -2583,6 +2805,249 @@ where
         registered_asset,
         steps,
         warnings,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchCoverQueueItem {
+    pub prompt: String,
+    pub song_audio_path: String,
+    #[serde(default)]
+    pub character_override: Option<String>,
+    #[serde(default)]
+    pub song_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchCoverQueueRequest {
+    pub items: Vec<BatchCoverQueueItem>,
+    pub output_root_dir: String,
+    #[serde(default)]
+    pub allow_online_lookup: bool,
+    #[serde(default)]
+    pub allow_public_sourcing: bool,
+    #[serde(default)]
+    pub allow_auto_train: bool,
+    #[serde(default)]
+    pub pre_dereverb: bool,
+    #[serde(default)]
+    pub export_preset: Option<LoudnessPreset>,
+    #[serde(default)]
+    pub export_format: Option<ExportBitDepth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchCoverQueueItemResult {
+    pub index: usize,
+    pub prompt: String,
+    pub song_audio_path: String,
+    pub succeeded: bool,
+    pub error: Option<String>,
+    pub outcome: Option<AutonomousCoverOutcome>,
+    pub exported_master_path: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchCoverQueueOutcome {
+    pub total_items: usize,
+    pub succeeded_items: usize,
+    pub failed_items: usize,
+    pub cancelled: bool,
+    pub total_elapsed_ms: u64,
+    pub items: Vec<BatchCoverQueueItemResult>,
+}
+
+/// Execute a Mode 3 multi-song batch cover queue sequentially with isolated per-item output
+/// directories, optional streaming loudness master export (WAV24/FLAC24), per-item error isolation,
+/// and cooperative cancellation between items.
+pub fn execute_batch_cover_queue_with_progress<F>(
+    req: &BatchCoverQueueRequest,
+    data_dir: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<BatchCoverQueueOutcome, CoreError>
+where
+    F: FnMut(&AutonomousProgressEvent),
+{
+    if req.items.is_empty() {
+        return Err(CoreError::Other(
+            "batch cover queue must contain at least one item".to_string(),
+        ));
+    }
+    let root = Path::new(req.output_root_dir.trim());
+    if req.output_root_dir.trim().is_empty() {
+        return Err(CoreError::Other(
+            "output_root_dir must not be empty".to_string(),
+        ));
+    }
+    fs::create_dir_all(root)?;
+
+    let t_total = Instant::now();
+    let total_items = req.items.len();
+    let mut results = Vec::with_capacity(total_items);
+    let mut succeeded_items = 0usize;
+    let mut failed_items = 0usize;
+    let mut cancelled = false;
+
+    for (idx, item) in req.items.iter().enumerate() {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            cancelled = true;
+            on_progress(&AutonomousProgressEvent {
+                mode: "mode3_batch_queue".to_string(),
+                stage: "batch_cancelled".to_string(),
+                status: "cancelled".to_string(),
+                progress: idx as f32 / total_items as f32,
+                detail: format!(
+                    "批量队列已在第 {}/{} 首前安全中止",
+                    idx + 1,
+                    total_items
+                ),
+                elapsed_ms: t_total.elapsed().as_millis() as u64,
+            });
+            break;
+        }
+
+        let t_item = Instant::now();
+        let slug = sanitize_slug(
+            Path::new(&item.song_audio_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&item.prompt),
+        );
+        let item_dir = root.join(format!("{:02}_{}", idx + 1, slug));
+
+        on_progress(&AutonomousProgressEvent {
+            mode: "mode3_batch_queue".to_string(),
+            stage: format!("queue_item_{}", idx + 1),
+            status: "running".to_string(),
+            progress: idx as f32 / total_items as f32,
+            detail: format!("[{}/{}] {}", idx + 1, total_items, item.prompt),
+            elapsed_ms: t_total.elapsed().as_millis() as u64,
+        });
+
+        let cover_req = AutonomousCoverRequest {
+            prompt: item.prompt.clone(),
+            song_audio_path: item.song_audio_path.clone(),
+            output_dir: item_dir.to_string_lossy().into_owned(),
+            character_override: item.character_override.clone(),
+            song_override: item.song_override.clone(),
+            reference_clip_path: None,
+            raw_source_paths: Vec::new(),
+            allow_online_lookup: req.allow_online_lookup,
+            allow_public_sourcing: req.allow_public_sourcing,
+            sourcing_config: None,
+            allow_auto_train: req.allow_auto_train,
+            train_epochs: None,
+            train_poll_interval_ms: None,
+            train_max_wait_secs: None,
+            run_post_qc: true,
+            pre_dereverb: req.pre_dereverb,
+        };
+
+        match execute_autonomous_cover_with_progress(&cover_req, data_dir, |ev| {
+            let scaled = (idx as f32 + ev.progress) / total_items as f32;
+            on_progress(&AutonomousProgressEvent {
+                mode: "mode3_batch_queue".to_string(),
+                stage: format!("[{}/{}] {}", idx + 1, total_items, ev.stage),
+                status: ev.status.clone(),
+                progress: scaled.clamp(0.0, 1.0),
+                detail: ev.detail.clone(),
+                elapsed_ms: ev.elapsed_ms,
+            });
+        }) {
+            Ok(outcome) => {
+                let mut exported_master_path: Option<String> = None;
+                let mut export_err: Option<String> = None;
+                if outcome.completed {
+                    if let (Some(master_in), Some(preset)) =
+                        (outcome.master_mix_path.as_deref(), req.export_preset)
+                    {
+                        let fmt = req.export_format.unwrap_or(ExportBitDepth::Flac24);
+                        let ext = match fmt {
+                            ExportBitDepth::Flac24 => "flac",
+                            _ => "wav",
+                        };
+                        let export_path = item_dir.join(format!("master_export.{ext}"));
+                        match export_master_audio_file(&MasterExportRequest {
+                            input_path: master_in.to_string(),
+                            output_path: export_path.to_string_lossy().into_owned(),
+                            format: fmt,
+                            preset,
+                            target_lufs_override: None,
+                            true_peak_ceiling_override: None,
+                            target_sample_rate: None,
+                        }) {
+                            Ok(exp) => exported_master_path = Some(exp.output_path),
+                            Err(e) => export_err = Some(format!("master export failed: {e}")),
+                        }
+                    }
+                }
+                let ok = outcome.completed && export_err.is_none();
+                if ok {
+                    succeeded_items += 1;
+                } else {
+                    failed_items += 1;
+                }
+                results.push(BatchCoverQueueItemResult {
+                    index: idx,
+                    prompt: item.prompt.clone(),
+                    song_audio_path: item.song_audio_path.clone(),
+                    succeeded: ok,
+                    error: export_err.or_else(|| {
+                        if !outcome.completed {
+                            Some(
+                                outcome
+                                    .warnings
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| "cover did not complete".to_string()),
+                            )
+                        } else {
+                            None
+                        }
+                    }),
+                    outcome: Some(outcome),
+                    exported_master_path,
+                    elapsed_ms: t_item.elapsed().as_millis() as u64,
+                });
+            }
+            Err(e) => {
+                failed_items += 1;
+                results.push(BatchCoverQueueItemResult {
+                    index: idx,
+                    prompt: item.prompt.clone(),
+                    song_audio_path: item.song_audio_path.clone(),
+                    succeeded: false,
+                    error: Some(e.to_string()),
+                    outcome: None,
+                    exported_master_path: None,
+                    elapsed_ms: t_item.elapsed().as_millis() as u64,
+                });
+            }
+        }
+    }
+
+    let total_elapsed_ms = t_total.elapsed().as_millis() as u64;
+    on_progress(&AutonomousProgressEvent {
+        mode: "mode3_batch_queue".to_string(),
+        stage: "batch_done".to_string(),
+        status: if cancelled { "cancelled" } else { "completed" }.to_string(),
+        progress: 1.0,
+        detail: format!(
+            "批量队列结束：成功 {}/{}，失败 {}",
+            succeeded_items, total_items, failed_items
+        ),
+        elapsed_ms: total_elapsed_ms,
+    });
+
+    Ok(BatchCoverQueueOutcome {
+        total_items,
+        succeeded_items,
+        failed_items,
+        cancelled,
+        total_elapsed_ms,
+        items: results,
     })
 }
 
@@ -3695,6 +4160,7 @@ exit /b 0\r\n",
                     ]),
                     model_path: None,
                     index_path: None,
+                    vocal_range: None,
                 },
             )
             .unwrap();
@@ -3770,6 +4236,109 @@ exit /b 0\r\n",
         assert!(!report.items[0].healthy);
         assert!(!report.items[1].model_exists);
         assert_eq!(report.items[1].model_sha256, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vocal_range_auto_tagging_and_transpose_recommendation_work_accurately() {
+        let tmp = std::env::temp_dir().join(format!("veora_vault_range_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Synthesize a 1.5s soprano-range vocal (A4=440Hz, MIDI 69) and save as WAV.
+        let sr = 48_000u32;
+        let n = (1.5 * sr as f32) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![samples]).unwrap();
+        let ref_wav = tmp.join("soprano_ref.wav");
+        export_wav(&buf, &ref_wav, WavBitDepth::Int24, sr).unwrap();
+
+        let pth = tmp.join("kokoro.pth");
+        fs::write(&pth, b"mock-rvc").unwrap();
+
+        let mut vault = CharacterAssetVault::default();
+        let card = vault.register_asset(RegisterAssetInput {
+            character_name: "Kokoro".to_string(),
+            aliases: vec!["弦卷心".to_string()],
+            model_tier: ModelTier::StudioRvcV2,
+            model_path: pth.to_string_lossy().into_owned(),
+            index_path: None,
+            sample_preview_path: None,
+            source_origin: "unit-test".to_string(),
+        });
+        assert!(card.vocal_range.is_none());
+
+        let tagged = vault.auto_tag_asset_range(&card.asset_id, &ref_wav).unwrap();
+        let vr = tagged.vocal_range.as_ref().expect("vocal_range should be populated");
+        assert!((vr.median_midi - 69.0).abs() < 0.8, "got {}", vr.median_midi);
+        assert_eq!(vr.tessitura_class, "soprano");
+        assert!(vr.range_label.contains("A4"));
+
+        // Persist and reload to verify JSON roundtrip.
+        vault.save(&tmp).unwrap();
+        let reloaded = CharacterAssetVault::load(&tmp).unwrap();
+        assert_eq!(
+            reloaded.assets[0].vocal_range.as_ref().unwrap().tessitura_class,
+            "soprano"
+        );
+
+        // Smart transpose recommendation clamps to [-12, 12] and handles NaN safely.
+        assert_eq!(recommend_transpose_semitones(57.0, 69.0), 12);
+        assert_eq!(recommend_transpose_semitones(40.0, 69.0), 12);
+        assert_eq!(recommend_transpose_semitones(72.0, 69.0), -3);
+        assert_eq!(recommend_transpose_semitones(f32::NAN, 69.0), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_cover_queue_isolates_failures_and_respects_cancellation() {
+        let tmp = std::env::temp_dir().join(format!("veora_batch_q_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let out_root = tmp.join("batch_out");
+
+        let req = BatchCoverQueueRequest {
+            items: vec![
+                BatchCoverQueueItem {
+                    prompt: "让弦卷心唱《Missing1》".to_string(),
+                    song_audio_path: tmp.join("missing_1.wav").to_string_lossy().into_owned(),
+                    character_override: None,
+                    song_override: None,
+                },
+                BatchCoverQueueItem {
+                    prompt: "让弦卷心唱《Missing2》".to_string(),
+                    song_audio_path: tmp.join("missing_2.wav").to_string_lossy().into_owned(),
+                    character_override: None,
+                    song_override: None,
+                },
+            ],
+            output_root_dir: out_root.to_string_lossy().into_owned(),
+            allow_online_lookup: false,
+            allow_public_sourcing: false,
+            allow_auto_train: false,
+            pre_dereverb: false,
+            export_preset: None,
+            export_format: None,
+        };
+
+        // Without cancel: both items are attempted and failures are cleanly isolated.
+        let res = execute_batch_cover_queue_with_progress(&req, &tmp, None, |_| {}).unwrap();
+        assert_eq!(res.total_items, 2);
+        assert_eq!(res.succeeded_items, 0);
+        assert_eq!(res.failed_items, 2);
+        assert!(!res.cancelled);
+        assert_eq!(res.items.len(), 2);
+        assert!(res.items[0].error.is_some());
+        assert!(res.items[1].error.is_some());
+
+        // With cancel flag already set: stops immediately before item 0.
+        let cancel = AtomicBool::new(true);
+        let res_cancel =
+            execute_batch_cover_queue_with_progress(&req, &tmp, Some(&cancel), |_| {}).unwrap();
+        assert!(res_cancel.cancelled);
+        assert_eq!(res_cancel.items.len(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

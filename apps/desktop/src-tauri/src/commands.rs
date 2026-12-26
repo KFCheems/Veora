@@ -11,11 +11,13 @@ use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, build_stem_audition_window_from_paths,
     build_waveform_peaks, build_waveform_pitch_overlay, cancel_neural_train,
     curate_dataset_files_with_node, diagnose_neural_node, download_community_rvc_model,
-    encode_wav_window_pcm16_b64, execute_autonomous_cover_with_progress, hunt_voice_waterfall,
+    encode_wav_window_pcm16_b64, execute_autonomous_cover_with_progress,
+    execute_batch_cover_queue_with_progress, hunt_voice_waterfall,
     poll_neural_train, probe_local_onnx, probe_neural_node, prune_curated_dataset_slices,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome, AutonomousCoverRequest,
-    AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult, CacheStats,
+    AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult, BatchCoverQueueOutcome,
+    BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
@@ -1094,6 +1096,42 @@ pub async fn execute_autonomous_cover_cmd(
             let _ = app.emit("veora://studio-progress", evt);
         })
         .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn execute_batch_cover_queue_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: BatchCoverQueueRequest,
+) -> Result<BatchCoverQueueOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        execute_batch_cover_queue_with_progress(&request, &data_dir, None, |evt| {
+            let _ = app.emit("veora://studio-progress", evt);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn auto_tag_character_asset_range(
+    state: State<'_, AppState>,
+    asset_id: String,
+    audio_path: String,
+) -> Result<CharacterAssetCard, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut vault = CharacterAssetVault::load(&data_dir).map_err(|e| e.to_string())?;
+        let tagged = vault
+            .auto_tag_asset_range(&asset_id, std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        vault.save(&data_dir).map_err(|e| e.to_string())?;
+        Ok(tagged)
     })
     .await
     .map_err(|e| e.to_string())?

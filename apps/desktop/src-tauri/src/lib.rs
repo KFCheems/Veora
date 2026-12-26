@@ -116,6 +116,8 @@ pub fn run() {
             commands::prune_curated_slices,
             commands::hunt_voice_for_prompt,
             commands::execute_autonomous_cover_cmd,
+            commands::execute_batch_cover_queue_cmd,
+            commands::auto_tag_character_asset_range,
             commands::download_community_model,
             commands::list_character_assets,
             commands::register_character_asset,

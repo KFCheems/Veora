@@ -35,14 +35,17 @@ pub use db::StateDb;
 pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
 pub use hunter::{
-    download_community_rvc_model, download_public_sourcing_audio, execute_autonomous_cover,
-    execute_autonomous_cover_with_progress, hunt_voice_waterfall, parse_cover_intent,
-    validate_hf_repo_id, AutonomousCoverOutcome, AutonomousCoverRequest, AutonomousProgressEvent,
-    AutonomousStageStatus, AutonomousStepReport, CharacterAssetCard, CharacterAssetVault,
-    CommunityDownloadOutcome, CommunityDownloadRequest, CommunityModelCandidate, CoverIntent,
-    HuntTier, LocalModelCandidate, ModelTier, PublicSourcingConfig, PublicSourcingOutcome,
-    RegisterAssetInput, SourcingQuerySpec, UpdateAssetInput, VaultAssetHealthItem,
-    VaultHealthReport, VoiceHuntPlan, VoiceHuntRequest,
+    analyze_vocal_range_buffer, analyze_vocal_range_file, download_community_rvc_model,
+    download_public_sourcing_audio, execute_autonomous_cover,
+    execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
+    hunt_voice_waterfall, parse_cover_intent, recommend_transpose_semitones, validate_hf_repo_id,
+    AutonomousCoverOutcome, AutonomousCoverRequest, AutonomousProgressEvent, AutonomousStageStatus,
+    AutonomousStepReport, BatchCoverQueueItem, BatchCoverQueueItemResult, BatchCoverQueueOutcome,
+    BatchCoverQueueRequest, CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome,
+    CommunityDownloadRequest, CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate,
+    ModelTier, PublicSourcingConfig, PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec,
+    UpdateAssetInput, VaultAssetHealthItem, VaultHealthReport, VocalRangeProfile, VoiceHuntPlan,
+    VoiceHuntRequest,
 };
 pub use local_onnx::{
     compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx, decode_rmvpe_salience,

@@ -641,6 +641,15 @@ export interface CoverIntent {
   transpose_hint: number | null;
 }
 
+export interface VocalRangeProfile {
+  low_midi: number;
+  median_midi: number;
+  high_midi: number;
+  range_label: string;
+  tessitura_class: string;
+  voiced_ratio: number;
+}
+
 export interface CharacterAssetCard {
   asset_id: string;
   character_name: string;
@@ -651,6 +660,45 @@ export interface CharacterAssetCard {
   sample_preview_path: string | null;
   source_origin: string;
   created_at: string;
+  vocal_range?: VocalRangeProfile | null;
+}
+
+export interface BatchCoverQueueItem {
+  prompt: string;
+  song_audio_path: string;
+  character_override?: string | null;
+  song_override?: string | null;
+}
+
+export interface BatchCoverQueueRequest {
+  items: BatchCoverQueueItem[];
+  output_root_dir: string;
+  allow_online_lookup?: boolean;
+  allow_public_sourcing?: boolean;
+  allow_auto_train?: boolean;
+  pre_dereverb?: boolean;
+  export_preset?: LoudnessPreset | null;
+  export_format?: ExportBitDepth | null;
+}
+
+export interface BatchCoverQueueItemResult {
+  index: number;
+  prompt: string;
+  song_audio_path: string;
+  succeeded: boolean;
+  error: string | null;
+  outcome: AutonomousCoverOutcome | null;
+  exported_master_path: string | null;
+  elapsed_ms: number;
+}
+
+export interface BatchCoverQueueOutcome {
+  total_items: number;
+  succeeded_items: number;
+  failed_items: number;
+  cancelled: boolean;
+  total_elapsed_ms: number;
+  items: BatchCoverQueueItemResult[];
 }
 
 export interface RegisterAssetInput {

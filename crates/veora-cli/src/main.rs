@@ -6,14 +6,14 @@ use std::sync::Arc;
 use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, curate_dataset_files_with_node,
     default_data_dir, diagnose_neural_node, download_community_rvc_model, execute_autonomous_cover,
-    hunt_voice_waterfall, native_simd_profile, poll_neural_train, probe_local_onnx,
-    probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
-    submit_neural_train, surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest,
-    BatchAutoPatchRequest, CharacterAssetVault, CommunityDownloadRequest, ExportRequest,
-    FallbackPolicy, LocalOnnxConfig, LocalOnnxExecutionProvider, ModelTier, NeuralNodeConfig,
-    NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, PublicSourcingConfig,
-    RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState, UpdateAssetInput,
-    VoiceHuntRequest, VoiceTargetConfig,
+    execute_batch_cover_queue_with_progress, hunt_voice_waterfall, native_simd_profile,
+    poll_neural_train, probe_local_onnx, probe_neural_node, prune_curated_dataset_slices,
+    register_trained_voice_to_vault, submit_neural_train, surgical_patch_vocal_buffer_with_node,
+    AutonomousCoverRequest, BatchAutoPatchRequest, BatchCoverQueueItem, BatchCoverQueueRequest,
+    CharacterAssetVault, CommunityDownloadRequest, ExportRequest, FallbackPolicy, LocalOnnxConfig,
+    LocalOnnxExecutionProvider, ModelTier, NeuralNodeConfig, NeuralTrainRequest, PipelineConfig,
+    PipelineOrchestrator, PublicSourcingConfig, RegisterAssetInput, SceneDirector,
+    SurgicalPatchRequest, TrainJobState, UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
@@ -118,6 +118,7 @@ async fn main() {
         "curate-prune" => run_curate_prune(&args),
         "hunt" => run_hunt(&args),
         "vault" => run_vault(&args),
+        "batch-cover" => run_batch_cover(&args),
         "download-model" => run_download_model(&args),
         "node" => run_node(&args),
         "onnx" => run_onnx(&args),
@@ -1349,6 +1350,7 @@ fn execute_vault_command(args: &[String], data_dir: &Path) -> Result<String, Str
                 aliases: parse_arg(args, "--aliases").map(|a| parse_csv_aliases(&a)),
                 model_path: parse_arg(args, "--model"),
                 index_path: parse_arg(args, "--index"),
+                vocal_range: None,
             };
             let mut vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
             let updated = vault
@@ -1380,8 +1382,33 @@ fn execute_vault_command(args: &[String], data_dir: &Path) -> Result<String, Str
                 removed.character_name, removed.asset_id
             ))
         }
+        "tag-range" => {
+            let asset_id = parse_arg(args, "--id")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing --id <asset_id>".to_string())?;
+            let audio_path = parse_arg(args, "--audio")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing --audio <reference_vocal.wav>".to_string())?;
+            let mut vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
+            let tagged = vault
+                .auto_tag_asset_range(&asset_id, Path::new(&audio_path))
+                .map_err(|e| e.to_string())?;
+            vault.save(data_dir).map_err(|e| e.to_string())?;
+            if as_json {
+                return serde_json::to_string_pretty(&tagged).map_err(|e| e.to_string());
+            }
+            let label = tagged
+                .vocal_range
+                .as_ref()
+                .map(|r| r.range_label.as_str())
+                .unwrap_or("unknown");
+            Ok(format!(
+                "[Veora Vault] Tagged '{}' ({}) vocal range: {}",
+                tagged.character_name, tagged.asset_id, label
+            ))
+        }
         other => Err(format!(
-            "Unknown vault subcommand '{other}'. Expected: list | health | register | update | remove"
+            "Unknown vault subcommand '{other}'. Expected: list | health | register | update | remove | tag-range"
         )),
     }
 }
@@ -1394,6 +1421,71 @@ fn run_vault(args: &[String]) {
         Ok(out) => println!("{out}"),
         Err(e) => {
             eprintln!("Vault command failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_batch_cover(args: &[String]) {
+    let queue_path = parse_arg(args, "--queue").unwrap_or_else(|| {
+        eprintln!("Missing --queue <queue.json> (JSON array of BatchCoverQueueItem)");
+        std::process::exit(1);
+    });
+    let out_dir = parse_arg(args, "--out-dir").unwrap_or_else(|| {
+        eprintln!("Missing --out-dir <output_root_dir>");
+        std::process::exit(1);
+    });
+    let data_dir = parse_arg(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let as_json = args.iter().any(|a| a == "--json");
+    let raw = std::fs::read_to_string(&queue_path).unwrap_or_else(|e| {
+        eprintln!("Failed to read queue JSON '{}': {e}", queue_path);
+        std::process::exit(1);
+    });
+    let items: Vec<BatchCoverQueueItem> = serde_json::from_str(&raw).unwrap_or_else(|e| {
+        eprintln!("Invalid queue JSON '{}': {e}", queue_path);
+        std::process::exit(1);
+    });
+    let export_preset = parse_arg(args, "--preset").and_then(|s| LoudnessPreset::from_name(&s));
+    let export_format = parse_arg(args, "--format").map(|s| match s.to_ascii_lowercase().as_str() {
+        "wav24" => ExportBitDepth::Wav24,
+        "wav32f" => ExportBitDepth::Wav32f,
+        _ => ExportBitDepth::Flac24,
+    });
+    let req = BatchCoverQueueRequest {
+        items,
+        output_root_dir: out_dir,
+        allow_online_lookup: args.iter().any(|a| a == "--online"),
+        allow_public_sourcing: args.iter().any(|a| a == "--public-sourcing"),
+        allow_auto_train: args.iter().any(|a| a == "--auto-train"),
+        pre_dereverb: args.iter().any(|a| a == "--pre-dereverb"),
+        export_preset,
+        export_format,
+    };
+    match execute_batch_cover_queue_with_progress(&req, &data_dir, None, |ev| {
+        if !as_json {
+            eprintln!("[Batch {:.0}%] {} — {}", ev.progress * 100.0, ev.stage, ev.detail);
+        }
+    }) {
+        Ok(outcome) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "[Veora Batch Cover] Succeeded {}/{} (failed {}, {:.1}s)",
+                    outcome.succeeded_items,
+                    outcome.total_items,
+                    outcome.failed_items,
+                    outcome.total_elapsed_ms as f32 / 1000.0
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("Batch cover queue failed: {e}");
             std::process::exit(1);
         }
     }

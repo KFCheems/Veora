@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 38,
+  "round_count": 39,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-26T16:25:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-26T17:23:00Z",
   "baseline": {
-    "workspace_tests_passed": 107,
+    "workspace_tests_passed": 109,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 728,
+    "desktop_vite_build_ms": 752,
     "curate_114s_audio_ms": 70,
     "curate_114s_max_rss_kb": 61648,
     "curate_114s_dereverb_ms": 190,
@@ -58,6 +58,7 @@
     "R35: Mode 2/3 Live Training Telemetry & Safe Cancel (added mel_loss + bounded 240-pt loss_history + Popen handle tracking & POST /v1/train/{job_id}/cancel clean subprocess termination in services/neural-node; added TrainLossPoint & cancel_neural_train with strict job_id validation in veora-core::neural_bridge; added CLI `veora train cancel --job-id` & enriched `veora train status` telemetry; added Tauri `cancel_neural_train_job` IPC; built Mode 2/3 reusable training telemetry card with 2.5s auto-poll, ETA readout, SVG Loss G/D/Mel convergence sparkline & safe cancel button; 102/102 Rust + 3/3 Python tests)",
     "R36: Red-Team & Prune (hardened services/neural-node against NaN/Inf/1e400 loss JSON poisoning via math.isfinite + allow_nan=False and bounded MAX_TRACKED_JOBS=128 eviction; pruned redundant channel/F0 clones & early-dropped cv_feats/mono_16k in local_onnx::convert_vocal_rvc_local_onnx saving ~50+ MB peak RAM; capped build_waveform_peaks to 32..=4096 bins, isolated single Inf/NaN samples per bin, and eliminated redundant mono Vec clone in build_waveform_pitch_overlay; guarded Desktop Mode 2 auto-poll against overlapping in-flight IPC calls; verified 0 TODO/FIXME, 103/103 Rust + 4/4 Python tests, 0 clippy warnings, Vite 724ms, 114s parallel curate 70ms / 61.6 MB RSS, 214s inspect-qc 510ms / 127.2 MB RSS, 214s WAV24 master 86.7 MB RSS, FLAC24 1.14s)",
     "R37: Local ONNX Chunked RVC v2 (added configurable rvc_chunk_secs=20s & rvc_overlap_secs=2s to LocalOnnxConfig; implemented pure-Rust RvcChunkWindow planner & complementary half-Hann overlap-add accumulator with zero-seam reconstruction; upgraded convert_vocal_rvc_local_onnx to load ContentVec/RMVPE/RVC ONNX sessions once and stream long tracks through bounded sliding windows with automatic resample back to input.sample_rate; added CLI `veora onnx configure --rvc-chunk-secs --rvc-overlap-secs`; 105/105 Rust + 58/58 local-onnx + 4/4 Python tests)",
-    "R38: Mode 1 Pitch-Brush & Quick Repair (added pitch_brush_semitones, apply_pitch_brush_to_f0_track & effective_pitch_shift_semitones in veora-core::patch; wired per-frame F0 sculpting directly into local ONNX RVC v2 surgical window resynthesis & .vvoice HNM preview with 30ms cosine boundary taper and transparent scalar-transpose warning for remote /v1/convert; added CLI `veora patch --pitch-brush`; added dialog-free Tauri `quick_patch_vocal_window` snapshot command; upgraded Mode 1 Canvas with drag-to-select phrase, interactive Pitch-Brush F0 sculpting with live emerald preview, one-click octave-jump auto-fix, stacked undo/redo & instant A/B blind audition; 107/107 Rust + 60/60 local-onnx + 4/4 Python tests, Vite 728ms)"
+    "R38: Mode 1 Pitch-Brush & Quick Repair (added pitch_brush_semitones, apply_pitch_brush_to_f0_track & effective_pitch_shift_semitones in veora-core::patch; wired per-frame F0 sculpting directly into local ONNX RVC v2 surgical window resynthesis & .vvoice HNM preview with 30ms cosine boundary taper and transparent scalar-transpose warning for remote /v1/convert; added CLI `veora patch --pitch-brush`; added dialog-free Tauri `quick_patch_vocal_window` snapshot command; upgraded Mode 1 Canvas with drag-to-select phrase, interactive Pitch-Brush F0 sculpting with live emerald preview, one-click octave-jump auto-fix, stacked undo/redo & instant A/B blind audition; 107/107 Rust + 60/60 local-onnx + 4/4 Python tests, Vite 728ms)",
+    "R39: Mode 3 Batch Cover Queue & Vault Auto-Tagging (added VocalRangeProfile, analyze_vocal_range_buffer/file, recommend_transpose_semitones & CharacterAssetVault::auto_tag_asset_range with auto-recommended transpose in execute_autonomous_cover_with_progress; added sequential BatchCoverQueueRequest/Outcome & execute_batch_cover_queue_with_progress with isolated per-item dirs, optional BS.1770-4 FLAC24/WAV24 streaming master export, error isolation & cooperative AtomicBool cancel; added CLI `veora vault tag-range` & `veora batch-cover`, Tauri IPCs & Desktop Mode 3 Vault range badges + Batch Cover Queue UI; 109/109 Rust + 62/62 local-onnx + 4/4 Python tests, Vite 752ms)"
   ]
 }

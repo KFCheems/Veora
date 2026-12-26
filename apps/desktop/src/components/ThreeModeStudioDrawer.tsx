@@ -38,6 +38,8 @@ import type {
   StemAuditionWindow,
   SurgicalPatchRequest,
   BatchAutoPatchResult,
+  BatchCoverQueueItem,
+  BatchCoverQueueOutcome,
   SurgicalPatchResult,
   TrainPollOutcome,
   VaultHealthReport,
@@ -236,6 +238,12 @@ export function ThreeModeStudioDrawer({
   const [regAliases, setRegAliases] = useState("");
   const [regModelPath, setRegModelPath] = useState("");
   const [regTier, setRegTier] = useState<ModelTier>("studio_rvc_v2");
+  const [batchQueueCharacter, setBatchQueueCharacter] = useState("弦卷心");
+  const [batchQueueItems, setBatchQueueItems] = useState<BatchCoverQueueItem[]>([]);
+  const [batchQueueOutDir, setBatchQueueOutDir] = useState("");
+  const [batchQueuePreset, setBatchQueuePreset] = useState<LoudnessPreset | "none">("spotify");
+  const [batchQueueBusy, setBatchQueueBusy] = useState(false);
+  const [batchQueueOutcome, setBatchQueueOutcome] = useState<BatchCoverQueueOutcome | null>(null);
 
   // Studio Neural Node Bridge status, diagnostics & live stage events
   const [nodeStatus, setNodeStatus] = useState<NeuralNodeStatus | null>(null);
@@ -1909,6 +1917,95 @@ export function ThreeModeStudioDrawer({
       onToast(`移除角色资产失败: ${e}`, true);
     } finally {
       setVaultActionBusy(false);
+    }
+  };
+
+  const tagVaultAssetRange = async (a: CharacterAssetCard) => {
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "Reference Dry Vocal", extensions: ["wav", "flac", "mp3", "ogg", "m4a"] }],
+    });
+    if (typeof picked !== "string" || !picked.trim()) return;
+    setVaultActionBusy(true);
+    try {
+      const updated = await invoke<CharacterAssetCard>("auto_tag_character_asset_range", {
+        assetId: a.asset_id,
+        audioPath: picked,
+      });
+      refreshVault();
+      onToast(
+        `已为「${updated.character_name}」自动标注音域：${updated.vocal_range?.range_label ?? "完成"}`
+      );
+    } catch (e) {
+      onToast(`音域自动标注失败: ${e}`, true);
+    } finally {
+      setVaultActionBusy(false);
+    }
+  };
+
+  const addSongsToBatchQueue = async () => {
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "Audio Tracks", extensions: ["wav", "flac", "mp3", "ogg", "m4a", "aac"] }],
+    });
+    const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+    if (paths.length === 0) return;
+    const charName = batchQueueCharacter.trim() || "弦卷心";
+    setBatchQueueItems((prev) => {
+      const existing = new Set(prev.map((x) => x.song_audio_path));
+      const added: BatchCoverQueueItem[] = [];
+      for (const p of paths) {
+        if (existing.has(p)) continue;
+        const base = (p.split(/[/\\]/).pop() ?? p).replace(/\.[^.]+$/, "");
+        added.push({
+          prompt: `让${charName}唱《${base}》`,
+          song_audio_path: p,
+          character_override: charName,
+          song_override: base,
+        });
+      }
+      return [...prev, ...added];
+    });
+  };
+
+  const runBatchCoverQueue = async () => {
+    if (batchQueueItems.length === 0) {
+      onToast("请先向批量队列添加至少 1 首歌曲", true);
+      return;
+    }
+    let outRoot = batchQueueOutDir.trim();
+    if (!outRoot) {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string" || !picked.trim()) return;
+      outRoot = picked;
+      setBatchQueueOutDir(outRoot);
+    }
+    setBatchQueueBusy(true);
+    setBatchQueueOutcome(null);
+    setMode3Events([]);
+    try {
+      const res = await invoke<BatchCoverQueueOutcome>("execute_batch_cover_queue_cmd", {
+        request: {
+          items: batchQueueItems,
+          output_root_dir: outRoot,
+          allow_online_lookup: allowOnline,
+          allow_public_sourcing: allowPublicSourcing,
+          allow_auto_train: allowAutoTrain,
+          pre_dereverb: autoPreDereverb,
+          export_preset: batchQueuePreset === "none" ? null : batchQueuePreset,
+          export_format: batchQueuePreset === "none" ? null : "flac24",
+        },
+      });
+      setBatchQueueOutcome(res);
+      refreshVault();
+      onToast(
+        `批量翻唱队列完成：成功 ${res.succeeded_items}/${res.total_items} 首 (${(res.total_elapsed_ms / 1000).toFixed(1)}s)`,
+        res.failed_items > 0
+      );
+    } catch (e) {
+      onToast(`批量队列执行失败: ${e}`, true);
+    } finally {
+      setBatchQueueBusy(false);
     }
   };
 
@@ -3640,6 +3737,142 @@ export function ThreeModeStudioDrawer({
 
             <div className="tm-card">
               <div className="lab-section-title">
+                <span>Mode 3 · 多曲目批量翻唱队列 (Batch Cover Queue)</span>
+                <span className="mono">{batchQueueItems.length} 首待执行</span>
+              </div>
+              <div className="tm-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                <input
+                  type="text"
+                  value={batchQueueCharacter}
+                  onChange={(e) => setBatchQueueCharacter(e.target.value)}
+                  placeholder="目标角色（如：弦卷心）"
+                  style={{ width: 130, padding: "4px 6px", fontSize: 11 }}
+                />
+                <button onClick={addSongsToBatchQueue} disabled={batchQueueBusy} style={{ fontSize: 11 }}>
+                  <Plus size={12} /> 批量添加歌曲
+                </button>
+                <select
+                  value={batchQueuePreset}
+                  onChange={(e) => setBatchQueuePreset(e.target.value as LoudnessPreset | "none")}
+                  style={{ fontSize: 11, padding: "4px 6px" }}
+                >
+                  <option value="spotify">Spotify -14 LUFS FLAC24</option>
+                  <option value="bilibili">Bilibili -14 LUFS FLAC24</option>
+                  <option value="apple_music">Apple Music -16 LUFS FLAC24</option>
+                  <option value="club">Club -11 LUFS FLAC24</option>
+                  <option value="none">仅输出默认母带 WAV</option>
+                </select>
+                {batchQueueItems.length > 0 && (
+                  <button
+                    onClick={() => setBatchQueueItems([])}
+                    disabled={batchQueueBusy}
+                    style={{ fontSize: 10.5, padding: "3px 7px" }}
+                  >
+                    清空队列
+                  </button>
+                )}
+              </div>
+              {batchQueueItems.length > 0 && (
+                <div className="tm-list" style={{ maxHeight: 130 }}>
+                  {batchQueueItems.map((it, idx) => (
+                    <div key={it.song_audio_path} className="tm-list-item" style={{ fontSize: 11 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div>
+                          <span className="mono" style={{ color: "var(--ink-muted)" }}>
+                            #{idx + 1}
+                          </span>{" "}
+                          <strong>{it.prompt}</strong>
+                        </div>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 10,
+                            color: "var(--ink-secondary)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={it.song_audio_path}
+                        >
+                          {it.song_audio_path}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() =>
+                          setBatchQueueItems((prev) =>
+                            prev.filter((_, i) => i !== idx)
+                          )
+                        }
+                        disabled={batchQueueBusy}
+                        style={{ fontSize: 10, padding: "2px 6px", color: "#f87171" }}
+                      >
+                        移除
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="tm-row">
+                <button
+                  onClick={async () => {
+                    const p = await open({ directory: true, multiple: false });
+                    if (typeof p === "string") setBatchQueueOutDir(p);
+                  }}
+                  disabled={batchQueueBusy}
+                  style={{ fontSize: 11 }}
+                >
+                  {batchQueueOutDir ? "已选输出根目录" : "选择输出目录"}
+                </button>
+                <button
+                  className="cta-amber"
+                  onClick={runBatchCoverQueue}
+                  disabled={batchQueueBusy || batchQueueItems.length === 0}
+                  style={{ flex: 1 }}
+                >
+                  <Sparkles size={12} />{" "}
+                  {batchQueueBusy
+                    ? "批量翻唱队列执行中..."
+                    : `启动批量翻唱队列 (${batchQueueItems.length} 首)`}
+                </button>
+              </div>
+              {batchQueueOutcome && (
+                <div className="tm-list" style={{ maxHeight: 140 }}>
+                  {batchQueueOutcome.items.map((r) => (
+                    <div key={r.index} className="tm-list-item" style={{ fontSize: 10.5 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span
+                            className="tm-badge"
+                            style={{ color: r.succeeded ? "#7dffb0" : "#f87171" }}
+                          >
+                            {r.succeeded ? "OK" : "FAIL"}
+                          </span>
+                          <strong>{r.prompt}</strong>
+                          <span className="mono" style={{ color: "var(--ink-muted)" }}>
+                            {(r.elapsed_ms / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 10,
+                            color: r.succeeded ? "var(--ink-secondary)" : "#f87171",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {r.exported_master_path ?? r.outcome?.master_mix_path ?? r.error ?? ""}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="tm-card">
+              <div className="lab-section-title">
                 <span>本地角色音模资产库 (CharacterAssetVault)</span>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   {vaultHealth && (
@@ -3687,6 +3920,15 @@ export function ThreeModeStudioDrawer({
                             <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                               <strong>{a.character_name}</strong>
                               <span className="tm-badge">{a.model_tier}</span>
+                              {a.vocal_range && (
+                                <span
+                                  className="tm-badge mono"
+                                  style={{ color: "#fbbf24" }}
+                                  title={`中位音高 MIDI ${a.vocal_range.median_midi.toFixed(1)} · Mode 3 自动推荐移调`}
+                                >
+                                  {a.vocal_range.range_label}
+                                </span>
+                              )}
                               {h && (
                                 <span
                                   className="tm-badge"
@@ -3733,7 +3975,15 @@ export function ThreeModeStudioDrawer({
                               </div>
                             )}
                           </div>
-                          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                          <div style={{ display: "flex", gap: 4, flexShrink: 0, flexWrap: "wrap" }}>
+                            <button
+                              onClick={() => tagVaultAssetRange(a)}
+                              disabled={vaultActionBusy}
+                              style={{ fontSize: 10, padding: "2px 6px", color: "#fbbf24" }}
+                              title="选择该角色的参考干声，自动分析中位音高与音域范围以辅助 Mode 3 自动推荐移调"
+                            >
+                              标注音域
+                            </button>
                             <button
                               onClick={() => useVaultAssetInMode1(a)}
                               disabled={vaultActionBusy}
