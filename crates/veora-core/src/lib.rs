@@ -64,7 +64,8 @@ pub use neural_bridge::{
     TrainLossPoint,
 };
 pub use patch::{
-    batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer,
+    apply_pitch_brush_to_f0_track, batch_auto_patch_vocal_buffer_with_node,
+    effective_pitch_shift_semitones, surgical_patch_vocal_buffer,
     surgical_patch_vocal_buffer_with_node, BatchAutoPatchRequest, BatchAutoPatchResult,
     BatchPatchItemSummary, SurgicalPatchRequest, SurgicalPatchResult,
 };

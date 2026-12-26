@@ -18,6 +18,10 @@ use veora_dsp::{
 };
 use veora_nn::{synthesize_hnm_phrase, HnmSynthParams, VoiceDnaCapsule};
 
+use crate::local_onnx::{
+    convert_vocal_rvc_local_onnx, extract_f0_rmvpe_local_onnx, probe_local_onnx, LocalOnnxConfig,
+    LocalOnnxRvcRequest,
+};
 use crate::neural_bridge::{
     probe_neural_node, request_neural_convert, FallbackPolicy, NeuralConvertRequest,
     NeuralEngineKind, NeuralNodeConfig,
@@ -56,6 +60,11 @@ pub struct SurgicalPatchRequest {
     /// Optional clean 15-30s reference clip for localized Seed-VC zero-shot re-synthesis.
     #[serde(default)]
     pub neural_reference_clip_path: Option<String>,
+    /// Optional per-segment Pitch-Brush semitone offsets evenly mapped across `[start_sec, end_sec]`
+    /// (`-12.0..=12.0` st per control point). Drives per-frame F0 sculpting in local ONNX RVC v2
+    /// and `.vvoice` HNM resynthesis, or averages into scalar transpose for remote `/v1/convert`.
+    #[serde(default)]
+    pub pitch_brush_semitones: Vec<f32>,
 }
 
 impl Default for SurgicalPatchRequest {
@@ -74,8 +83,119 @@ impl Default for SurgicalPatchRequest {
             neural_model_path: None,
             neural_index_path: None,
             neural_reference_clip_path: None,
+            pitch_brush_semitones: Vec::new(),
         }
     }
+}
+
+/// Compute the effective scalar semitone shift combining `base_shift_semitones` with the mean
+/// finite value of `pitch_brush_semitones` (clamped to `[-24.0, 24.0]`).
+pub fn effective_pitch_shift_semitones(
+    base_shift_semitones: f32,
+    brush_semitones: &[f32],
+) -> f32 {
+    let base = if base_shift_semitones.is_finite() {
+        base_shift_semitones
+    } else {
+        0.0
+    };
+    let mut sum = 0.0_f32;
+    let mut count = 0usize;
+    for &v in brush_semitones {
+        if v.is_finite() {
+            sum += v.clamp(-12.0, 12.0);
+            count += 1;
+        }
+    }
+    let brush_mean = if count > 0 { sum / count as f32 } else { 0.0 };
+    (base + brush_mean).clamp(-24.0, 24.0)
+}
+
+fn has_non_uniform_pitch_brush(brush_semitones: &[f32]) -> bool {
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    for &v in brush_semitones {
+        if v.is_finite() {
+            let c = v.clamp(-12.0, 12.0);
+            if c < mn {
+                mn = c;
+            }
+            if c > mx {
+                mx = c;
+            }
+        }
+    }
+    mn.is_finite() && mx.is_finite() && (mx - mn) > 0.25
+}
+
+/// Sculpt an F0 track (Hz) using a uniform `base_shift_semitones` plus a per-segment
+/// `pitch_brush_semitones` curve evenly mapped over `[patch_start_sec, patch_end_sec]`.
+///
+/// Unvoiced frames (`f0 <= 40 Hz` or non-finite) remain strictly `0.0`. Outside the patch window,
+/// brush offsets smoothly cosine-taper over 30 ms to avoid F0 discontinuities at splice seams.
+pub fn apply_pitch_brush_to_f0_track(
+    f0_hz: &[f32],
+    frame_hop_sec: f32,
+    ctx_start_sec: f32,
+    patch_start_sec: f32,
+    patch_end_sec: f32,
+    base_shift_semitones: f32,
+    brush_semitones: &[f32],
+) -> Vec<f32> {
+    let base = if base_shift_semitones.is_finite() {
+        base_shift_semitones
+    } else {
+        0.0
+    };
+    let hop = if frame_hop_sec.is_finite() && frame_hop_sec > 0.0 {
+        frame_hop_sec
+    } else {
+        0.01
+    };
+    let clean_brush: Vec<f32> = brush_semitones
+        .iter()
+        .map(|&v| if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 })
+        .collect();
+    let span = (patch_end_sec - patch_start_sec).max(1e-4);
+    let taper_sec = 0.03_f32;
+
+    f0_hz
+        .iter()
+        .enumerate()
+        .map(|(i, &hz)| {
+            if !hz.is_finite() || hz <= 40.0 {
+                return 0.0;
+            }
+            let t = ctx_start_sec + i as f32 * hop;
+            let brush_delta = if clean_brush.is_empty() {
+                0.0
+            } else if t >= patch_start_sec && t <= patch_end_sec {
+                if clean_brush.len() == 1 {
+                    clean_brush[0]
+                } else {
+                    let u = ((t - patch_start_sec) / span).clamp(0.0, 1.0);
+                    let pos = u * (clean_brush.len() - 1) as f32;
+                    let idx0 = (pos.floor() as usize).min(clean_brush.len() - 1);
+                    let idx1 = (idx0 + 1).min(clean_brush.len() - 1);
+                    let frac = pos - idx0 as f32;
+                    clean_brush[idx0] * (1.0 - frac) + clean_brush[idx1] * frac
+                }
+            } else if t < patch_start_sec && (patch_start_sec - t) < taper_sec {
+                let linear = 1.0 - (patch_start_sec - t) / taper_sec;
+                let w = 0.5 - 0.5 * (std::f32::consts::PI * linear).cos();
+                clean_brush[0] * w
+            } else if t > patch_end_sec && (t - patch_end_sec) < taper_sec {
+                let linear = 1.0 - (t - patch_end_sec) / taper_sec;
+                let w = 0.5 - 0.5 * (std::f32::consts::PI * linear).cos();
+                *clean_brush.last().unwrap_or(&0.0) * w
+            } else {
+                0.0
+            };
+
+            let total_st = (base + brush_delta).clamp(-24.0, 24.0);
+            (hz * 2.0_f32.powf(total_st / 12.0)).clamp(50.0, 1400.0)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,7 +243,8 @@ fn apply_surgical_patch_in_place(
     let mut used_voice_resynth = false;
     let mut backend_used = "pure-dsp".to_string();
     let mut warnings = Vec::new();
-    let mut remaining_pitch = safe_pitch;
+    let effective_pitch = effective_pitch_shift_semitones(safe_pitch, &req.pitch_brush_semitones);
+    let mut remaining_pitch = effective_pitch;
 
     if req.resynth_with_voice {
         let ctx_pad = 1.5_f32;
@@ -152,10 +273,93 @@ fn apply_surgical_patch_in_place(
 
             if let Some(dir) = data_dir {
                 let node_cfg = NeuralNodeConfig::load(dir).unwrap_or_default();
-                let wants_studio = req.neural_model_path.is_some()
-                    || req.neural_reference_clip_path.is_some()
-                    || capsule.is_none()
-                    || node_cfg.fallback_policy == FallbackPolicy::StrictStudio;
+                let mut onnx_cfg = LocalOnnxConfig::load(dir).unwrap_or_default();
+                let explicit_onnx_model = req
+                    .neural_model_path
+                    .as_deref()
+                    .filter(|p| p.to_ascii_lowercase().ends_with(".onnx") && Path::new(p).is_file());
+                if let Some(p) = explicit_onnx_model {
+                    onnx_cfg.rvc_model_path = Some(p.to_string());
+                }
+                let onnx_status = probe_local_onnx(&onnx_cfg);
+                let prefer_local_onnx = onnx_status.can_run_rvc()
+                    && (explicit_onnx_model.is_some()
+                        || has_non_uniform_pitch_brush(&req.pitch_brush_semitones));
+
+                let try_local_onnx_patch =
+                    |backend_used: &mut String| -> Result<Option<AudioBuffer>, CoreError> {
+                    if !onnx_status.can_run_rvc() {
+                        return Ok(None);
+                    }
+                    let hop_10ms = ((sr as usize) / 100).max(80);
+                    let mono = ctx_buf.to_mono_vec();
+                    let base_f0 = if onnx_status.can_run_rmvpe() {
+                        match extract_f0_rmvpe_local_onnx(&mono, sr, hop_10ms, &onnx_cfg) {
+                            Ok(res) => res.f0_hz,
+                            Err(_) => {
+                                extract_f0_yin_fft(&mono, sr, hop_10ms, 65.0, 1100.0).f0_hz
+                            }
+                        }
+                    } else {
+                        extract_f0_yin_fft(&mono, sr, hop_10ms, 65.0, 1100.0).f0_hz
+                    };
+                    let sculpted_f0 = apply_pitch_brush_to_f0_track(
+                        &base_f0,
+                        hop_10ms as f32 / sr as f32,
+                        ctx_start_sec,
+                        start_sec,
+                        end_sec,
+                        safe_pitch,
+                        &req.pitch_brush_semitones,
+                    );
+                    let mut conv = convert_vocal_rvc_local_onnx(
+                        &ctx_buf,
+                        &LocalOnnxRvcRequest {
+                            rvc_model_path: None,
+                            semitone_shift: 0.0,
+                            speaker_id: None,
+                            f0_override_10ms: Some(&sculpted_f0),
+                        },
+                        &onnx_cfg,
+                    )?;
+                    if working.num_channels() == 2 && conv.audio.num_channels() == 1 {
+                        conv.audio = conv.audio.to_stereo();
+                    } else if working.num_channels() == 1 && conv.audio.num_channels() > 1 {
+                        let mono_out = conv.audio.to_mono_vec();
+                        conv.audio = AudioBuffer::from_planar(conv.audio.sample_rate, vec![mono_out])?;
+                    }
+                    conv.audio.sanitize_and_remove_dc();
+                    if conv.audio.sample_rate != sr {
+                        conv.audio = resample_buffer(&conv.audio, sr)?;
+                    }
+                    conv.audio.resize_frames(ctx_buf.num_frames());
+                    let align = align_sub_sample_gcc_phat(&ctx_buf, &conv.audio, 2400);
+                    if align.confidence > 0.35
+                        && align.lag_samples.abs() > 0.05
+                        && align.lag_samples.abs() < 1500.0
+                    {
+                        conv.audio = apply_fractional_shift(&conv.audio, -align.lag_samples);
+                        conv.audio.resize_frames(ctx_buf.num_frames());
+                    }
+                    *backend_used = conv.backend;
+                    Ok(Some(conv.audio))
+                };
+
+                if prefer_local_onnx {
+                    match try_local_onnx_patch(&mut backend_used) {
+                        Ok(Some(conv)) => resynthed_ctx = Some(conv),
+                        Ok(None) => {}
+                        Err(e) => warnings.push(format!(
+                            "Local ONNX RVC v2 surgical patch failed ({e}); checking remote studio node."
+                        )),
+                    }
+                }
+
+                let wants_studio = resynthed_ctx.is_none()
+                    && (req.neural_model_path.is_some()
+                        || req.neural_reference_clip_path.is_some()
+                        || capsule.is_none()
+                        || node_cfg.fallback_policy == FallbackPolicy::StrictStudio);
 
                 if wants_studio {
                     let status = probe_neural_node(&node_cfg);
@@ -183,6 +387,13 @@ fn apply_surgical_patch_in_place(
                             let out_wav = tmp_dir.join("patch_resynth.wav");
                             export_wav(&ctx_buf, &in_wav, WavBitDepth::Float32, sr)?;
 
+                            if has_non_uniform_pitch_brush(&req.pitch_brush_semitones) {
+                                warnings.push(format!(
+                                    "Remote /v1/convert uses scalar transpose ({:.1} st mean applied from pitch brush); enable local ONNX RVC v2 for full per-frame pitch-brush curves.",
+                                    effective_pitch
+                                ));
+                            }
+
                             match request_neural_convert(
                                 &node_cfg,
                                 &NeuralConvertRequest {
@@ -193,7 +404,7 @@ fn apply_surgical_patch_in_place(
                                     index_path: req.neural_index_path.clone(),
                                     reference_clip_path: req.neural_reference_clip_path.clone(),
                                     f0_method: "rmvpe".to_string(),
-                                    transpose: safe_pitch.round() as i32,
+                                    transpose: effective_pitch.round() as i32,
                                     index_rate: 0.75,
                                     protect: safe_protect.clamp(0.0, 0.5),
                                     formant_shift: safe_formant.clamp(0.75, 1.35),
@@ -226,27 +437,55 @@ fn apply_surgical_patch_in_place(
                                     resynthed_ctx = Some(conv);
                                 }
                                 Err(e) => {
-                                    if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
-                                        return Err(CoreError::Other(format!(
-                                            "StrictStudio blocked preview fallback after surgical neural patch failed: {e}"
-                                        )));
+                                    if !prefer_local_onnx && onnx_status.can_run_rvc() {
+                                        if let Ok(Some(conv)) =
+                                            try_local_onnx_patch(&mut backend_used)
+                                        {
+                                            resynthed_ctx = Some(conv);
+                                        }
                                     }
-                                    warnings.push(format!(
-                                        "Studio neural patch failed ({e}); falling back transparently."
-                                    ));
+                                    if resynthed_ctx.is_none() {
+                                        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio
+                                        {
+                                            return Err(CoreError::Other(format!(
+                                                "StrictStudio blocked preview fallback after surgical neural patch failed: {e}"
+                                            )));
+                                        }
+                                        warnings.push(format!(
+                                            "Studio neural patch failed ({e}); falling back transparently."
+                                        ));
+                                    }
                                 }
                             }
-                        } else if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                        } else {
+                            if !prefer_local_onnx && onnx_status.can_run_rvc() {
+                                if let Ok(Some(conv)) = try_local_onnx_patch(&mut backend_used) {
+                                    resynthed_ctx = Some(conv);
+                                }
+                            }
+                            if resynthed_ctx.is_none()
+                                && node_cfg.fallback_policy == FallbackPolicy::StrictStudio
+                            {
+                                return Err(CoreError::Other(format!(
+                                    "StrictStudio blocked surgical preview fallback: node {} lacks RVC v2 48k / Seed-VC.",
+                                    node_cfg.endpoint_url
+                                )));
+                            }
+                        }
+                    } else {
+                        if !prefer_local_onnx && onnx_status.can_run_rvc() {
+                            if let Ok(Some(conv)) = try_local_onnx_patch(&mut backend_used) {
+                                resynthed_ctx = Some(conv);
+                            }
+                        }
+                        if resynthed_ctx.is_none()
+                            && node_cfg.fallback_policy == FallbackPolicy::StrictStudio
+                        {
                             return Err(CoreError::Other(format!(
-                                "StrictStudio blocked surgical preview fallback: node {} lacks RVC v2 48k / Seed-VC.",
+                                "StrictStudio blocked surgical preview fallback: studio neural node {} is unreachable.",
                                 node_cfg.endpoint_url
                             )));
                         }
-                    } else if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
-                        return Err(CoreError::Other(format!(
-                            "StrictStudio blocked surgical preview fallback: studio neural node {} is unreachable.",
-                            node_cfg.endpoint_url
-                        )));
                     }
                 }
             }
@@ -256,13 +495,15 @@ fn apply_surgical_patch_in_place(
                     let mono = ctx_buf.to_mono_vec();
                     let hop = ((sr as usize * F0_HOP_SAMPLES) / 48_000).max(120);
                     let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
-                    let pitch_scale =
-                        2.0_f32.powf(safe_pitch.clamp(-12.0, 12.0) / 12.0);
-                    let target_f0: Vec<f32> = track
-                        .f0_hz
-                        .iter()
-                        .map(|&f| if f > 40.0 { f * pitch_scale } else { 0.0 })
-                        .collect();
+                    let target_f0 = apply_pitch_brush_to_f0_track(
+                        &track.f0_hz,
+                        hop as f32 / sr as f32,
+                        ctx_start_sec,
+                        start_sec,
+                        end_sec,
+                        safe_pitch,
+                        &req.pitch_brush_semitones,
+                    );
 
                     let hnm_params = HnmSynthParams {
                         protect: safe_protect.clamp(0.0, 0.5),
@@ -516,6 +757,7 @@ pub fn batch_auto_patch_vocal_buffer_with_node(
             neural_model_path: req.neural_model_path.clone(),
             neural_index_path: req.neural_index_path.clone(),
             neural_reference_clip_path: req.neural_reference_clip_path.clone(),
+            pitch_brush_semitones: Vec::new(),
         };
         let (patched_start_sec, patched_end_sec, _used_resynth, backend_used, item_warnings) =
             apply_surgical_patch_in_place(&mut working, &single_req, capsule, data_dir)?;
@@ -787,6 +1029,7 @@ mod tests {
             neural_model_path: None,
             neural_index_path: None,
             neural_reference_clip_path: None,
+            pitch_brush_semitones: Vec::new(),
         };
         let (safe_out, _) = surgical_patch_vocal_buffer_with_node(&vocal, &nan_req, None, None).unwrap();
         assert_eq!(safe_out.num_frames(), vocal.num_frames());
@@ -865,6 +1108,7 @@ mod tests {
             neural_model_path: Some("/models/studio.pth".to_string()),
             neural_index_path: None,
             neural_reference_clip_path: None,
+            pitch_brush_semitones: Vec::new(),
         };
         let (patched, res) =
             surgical_patch_vocal_buffer_with_node(&vocal, &patch_req, None, Some(&tmp)).unwrap();
@@ -1026,6 +1270,73 @@ mod tests {
             let e = ((item.end_sec * sr as f32) as usize).min(patched.num_frames());
             for ch in &patched.channels {
                 assert!(ch[s..e].iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_brush_sculpts_f0_track_linearly_and_preserves_unvoiced_frames() {
+        // 100 frames at 10 ms hop (1.0 s total), constant 220 Hz except unvoiced frame 25.
+        let mut f0 = vec![220.0_f32; 100];
+        f0[25] = 0.0;
+        f0[26] = f32::NAN;
+
+        // Brush from 0.20s to 0.60s ramping linearly from 0 st to +12 st (1 octave up -> 440 Hz).
+        let brush = vec![0.0_f32, 6.0, 12.0];
+        let sculpted = apply_pitch_brush_to_f0_track(&f0, 0.01, 0.0, 0.20, 0.60, 0.0, &brush);
+        assert_eq!(sculpted.len(), f0.len());
+        // Far before window (0.05s): unchanged
+        assert!((sculpted[5] - 220.0).abs() < 1e-3);
+        // Unvoiced / NaN frames remain strictly 0.0
+        assert_eq!(sculpted[25], 0.0);
+        assert_eq!(sculpted[26], 0.0);
+        // Midpoint of brush (0.40s = frame 40): +6 st -> 220 * sqrt(2) ≈ 311.127 Hz
+        assert!((sculpted[40] - 220.0 * 2.0_f32.powf(0.5)).abs() < 0.5);
+        // End of brush (0.60s = frame 60): +12 st -> 440.0 Hz
+        assert!((sculpted[60] - 440.0).abs() < 0.5);
+        // Far after window (0.80s): unchanged
+        assert!((sculpted[80] - 220.0).abs() < 1e-3);
+
+        // Effective scalar shift sanitizes NaN/Inf and averages finite points.
+        let eff = effective_pitch_shift_semitones(2.0, &[0.0, f32::NAN, 4.0, f32::INFINITY]);
+        assert!((eff - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn surgical_patch_with_pitch_brush_preserves_outside_window_bit_exact() {
+        let sr = 48_000u32;
+        let n = (2.0 * sr as f32) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (2.0 * PI * 261.63 * i as f32 / sr as f32).sin())
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+
+        let req = SurgicalPatchRequest {
+            start_sec: 0.60,
+            end_sec: 1.10,
+            crossfade_ms: 40.0,
+            pitch_shift_semitones: 0.0,
+            pitch_brush_semitones: vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+            deess_amount: 0.0,
+            declip_strength: 0.0,
+            gain_db: 0.0,
+            resynth_with_voice: false,
+            ..Default::default()
+        };
+
+        let (patched, res) = surgical_patch_vocal_buffer(&buf, &req, None).unwrap();
+        assert_eq!(patched.num_frames(), buf.num_frames());
+        assert!(res.after.health_score.is_finite());
+
+        // Outside [0.60 - 0.04, 1.10 + 0.04] must be bit-exact untouched.
+        let guard_lo = (0.50 * sr as f32) as usize;
+        let guard_hi = (1.20 * sr as f32) as usize;
+        for ch in 0..2 {
+            for i in 0..guard_lo {
+                assert_eq!(patched.channels[ch][i].to_bits(), buf.channels[ch][i].to_bits());
+            }
+            for i in guard_hi..n {
+                assert_eq!(patched.channels[ch][i].to_bits(), buf.channels[ch][i].to_bits());
             }
         }
     }

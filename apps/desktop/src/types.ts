@@ -526,6 +526,12 @@ export interface SurgicalPatchRequest {
   neural_model_path?: string | null;
   neural_index_path?: string | null;
   neural_reference_clip_path?: string | null;
+  pitch_brush_semitones?: number[];
+}
+
+export interface QuickPatchOutcome {
+  output_path: string;
+  result: SurgicalPatchResult;
 }
 
 export interface BatchPatchItemSummary {

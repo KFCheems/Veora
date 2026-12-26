@@ -568,6 +568,13 @@ fn run_patch(args: &[String]) {
         neural_model_path,
         neural_index_path,
         neural_reference_clip_path,
+        pitch_brush_semitones: parse_arg(args, "--pitch-brush")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| p.trim().parse::<f32>().ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
 
     let data_dir = default_data_dir();

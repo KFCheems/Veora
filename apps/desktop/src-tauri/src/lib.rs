@@ -110,6 +110,7 @@ pub fn run() {
             commands::read_audio_window_wav_b64,
             commands::read_multi_stem_audition_window,
             commands::patch_vocal_window,
+            commands::quick_patch_vocal_window,
             commands::batch_auto_patch_vocal,
             commands::curate_voice_dataset,
             commands::prune_curated_slices,

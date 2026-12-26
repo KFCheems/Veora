@@ -870,6 +870,63 @@ pub async fn patch_vocal_window(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QuickPatchOutcome {
+    pub output_path: String,
+    pub result: SurgicalPatchResult,
+}
+
+#[tauri::command]
+pub async fn quick_patch_vocal_window(
+    state: State<'_, AppState>,
+    audio_path: String,
+    request: SurgicalPatchRequest,
+    voice_capsule_path: Option<String>,
+) -> Result<QuickPatchOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let snap_dir = data_dir.join("mode1_snapshots");
+        std::fs::create_dir_all(&snap_dir).map_err(|e| e.to_string())?;
+        static SNAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out_path = snap_dir.join(format!("patch_{ts_ms}_{seq}.wav"));
+
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        let capsule = match voice_capsule_path {
+            Some(ref p) if !p.trim().is_empty() => Some(
+                veora_nn::VoiceDnaCapsule::load_from_file(std::path::Path::new(p))
+                    .map_err(|e| e.to_string())?,
+            ),
+            _ => None,
+        };
+        let (patched, result) = surgical_patch_vocal_buffer_with_node(
+            &audio,
+            &request,
+            capsule.as_ref(),
+            Some(&data_dir),
+        )
+        .map_err(|e| e.to_string())?;
+        export_wav(
+            &patched,
+            &out_path,
+            WavBitDepth::Int24,
+            patched.sample_rate,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(QuickPatchOutcome {
+            output_path: out_path.to_string_lossy().into_owned(),
+            result,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn batch_auto_patch_vocal(
     state: State<'_, AppState>,

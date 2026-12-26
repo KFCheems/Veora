@@ -34,6 +34,7 @@ import type {
   NeuralNodeConfig,
   NeuralNodeStatus,
   NeuralTrainJobStatus,
+  QuickPatchOutcome,
   StemAuditionWindow,
   SurgicalPatchRequest,
   BatchAutoPatchResult,
@@ -128,6 +129,16 @@ export function ThreeModeStudioDrawer({
   const [vocalPeaks, setVocalPeaks] = useState<WaveformPeaks | null>(null);
   const [vocalPitchOverlay, setVocalPitchOverlay] = useState<WaveformPitchOverlay | null>(null);
   const [showPitchOverlay, setShowPitchOverlay] = useState<boolean>(true);
+  const PITCH_BRUSH_POINTS = 32;
+  const [waveTool, setWaveTool] = useState<"select" | "brush">("select");
+  const [pitchBrush, setPitchBrush] = useState<number[]>(() => Array(PITCH_BRUSH_POINTS).fill(0));
+  const [dragRange, setDragRange] = useState<{ startSec: number; endSec: number } | null>(null);
+  const canvasDragRef = useRef<{
+    mode: "select" | "brush";
+    anchorX: number;
+    anchorSec: number;
+    moved: boolean;
+  } | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const abSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -782,14 +793,73 @@ export function ThreeModeStudioDrawer({
         ctx.lineTo(x1, yForMidi(curr));
         ctx.stroke();
       }
+
+      // Sculpted target F0 preview inside active patch window when Pitch-Brush or semitone shift is active
+      const hasBrush = pitchBrush.some((v) => Math.abs(v) > 0.05);
+      const hasShift = Math.abs(patchReq.pitch_shift_semitones) > 0.05;
+      if ((hasBrush || hasShift) && patchReq.end_sec > patchReq.start_sec + 0.01) {
+        const winSpan = patchReq.end_sec - patchReq.start_sec;
+        const brushOffsetAt = (tSec: number) => {
+          if (!hasBrush || pitchBrush.length === 0) return 0;
+          const u = Math.min(1, Math.max(0, (tSec - patchReq.start_sec) / winSpan));
+          const pos = u * (pitchBrush.length - 1);
+          const i0 = Math.min(pitchBrush.length - 1, Math.floor(pos));
+          const i1 = Math.min(pitchBrush.length - 1, i0 + 1);
+          const f = pos - i0;
+          return pitchBrush[i0] * (1 - f) + pitchBrush[i1] * f;
+        };
+
+        let lastX: number | null = null;
+        let lastY: number | null = null;
+        for (let b = 0; b < bins.length; b++) {
+          const origMidi = bins[b];
+          const tSec = ((b + 0.5) / bins.length) * dur;
+          if (tSec < patchReq.start_sec || tSec > patchReq.end_sec || origMidi <= 0) {
+            lastX = null;
+            lastY = null;
+            continue;
+          }
+          const delta = patchReq.pitch_shift_semitones + brushOffsetAt(tSec);
+          const targetMidi = origMidi + delta;
+          const x = (b / bins.length) * cssW;
+          const yOrig = yForMidi(origMidi);
+          const yTgt = yForMidi(targetMidi);
+
+          if (Math.abs(delta) > 0.2 && b % 2 === 0) {
+            ctx.strokeStyle = "rgba(52, 211, 153, 0.35)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x, yOrig);
+            ctx.lineTo(x, yTgt);
+            ctx.stroke();
+          }
+
+          if (lastX !== null && lastY !== null) {
+            ctx.strokeStyle = "#34d399";
+            ctx.lineWidth = 2.0;
+            ctx.beginPath();
+            ctx.moveTo(lastX, lastY);
+            ctx.lineTo(x, yTgt);
+            ctx.stroke();
+          }
+          lastX = x;
+          lastY = yTgt;
+        }
+      }
     }
 
-    // Active surgical patch window bracket (neon green)
-    const px0 = (Math.max(0, patchReq.start_sec) / dur) * cssW;
-    const px1 = (Math.min(dur, patchReq.end_sec) / dur) * cssW;
-    ctx.fillStyle = "rgba(125, 255, 176, 0.14)";
+    // Active surgical patch window bracket (neon green) or live drag-select preview (cyan)
+    const activeStart = dragRange ? dragRange.startSec : patchReq.start_sec;
+    const activeEnd = dragRange ? dragRange.endSec : patchReq.end_sec;
+    const px0 = (Math.max(0, activeStart) / dur) * cssW;
+    const px1 = (Math.min(dur, activeEnd) / dur) * cssW;
+    ctx.fillStyle = dragRange
+      ? "rgba(34, 211, 238, 0.18)"
+      : waveTool === "brush"
+      ? "rgba(52, 211, 153, 0.18)"
+      : "rgba(125, 255, 176, 0.14)";
     ctx.fillRect(px0, 0, Math.max(2, px1 - px0), cssH);
-    ctx.strokeStyle = "#7dffb0";
+    ctx.strokeStyle = dragRange ? "#22d3ee" : waveTool === "brush" ? "#34d399" : "#7dffb0";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(px0 + 0.5, 1, Math.max(2, px1 - px0) - 1, cssH - 2);
   }, [
@@ -800,6 +870,10 @@ export function ThreeModeStudioDrawer({
     selectedDefectId,
     patchReq.start_sec,
     patchReq.end_sec,
+    patchReq.pitch_shift_semitones,
+    pitchBrush,
+    dragRange,
+    waveTool,
   ]);
 
   const decodeB64Wav = async (ctx: AudioContext, b64: string): Promise<AudioBuffer> => {
@@ -820,13 +894,17 @@ export function ThreeModeStudioDrawer({
       await ctx.resume();
     }
 
-    // Lazy-load ±1.0s window WAV slices for instant A/B switching
+    // Lazy-load ±1.0s window WAV slices for instant A/B switching (previous snapshot vs patched)
     if (!abBuffersRef.current.a || !abBuffersRef.current.b) {
       setAbLoading(true);
       try {
+        const compareBeforePath =
+          historyIdx > 0 && patchHistory[historyIdx - 1]
+            ? patchHistory[historyIdx - 1].path
+            : vocalPath;
         const [aB64, bB64] = await Promise.all([
           invoke<string>("read_audio_window_wav_b64", {
-            audioPath: vocalPath,
+            audioPath: compareBeforePath,
             startSec: patchReq.start_sec,
             endSec: patchReq.end_sec,
             padSec: 1.0,
@@ -876,8 +954,124 @@ export function ThreeModeStudioDrawer({
     src.start(0, offset);
   };
 
+  const hasActivePitchBrush = pitchBrush.some((v) => Math.abs(v) > 0.05);
+
+  const resetPitchBrush = useCallback(() => {
+    setPitchBrush(Array(PITCH_BRUSH_POINTS).fill(0));
+  }, []);
+
+  const paintPitchBrushAt = useCallback(
+    (clientX: number, clientY: number, rect: DOMRect) => {
+      if (!qcReport || !vocalPitchOverlay || vocalPitchOverlay.midi_bins.length === 0) return;
+      const dur = Math.max(0.01, qcReport.duration_sec);
+      const winStart = patchReq.start_sec;
+      const winEnd = patchReq.end_sec;
+      if (winEnd <= winStart + 0.02) return;
+
+      const xRatio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
+      const tSec = xRatio * dur;
+      if (tSec < winStart - 0.05 || tSec > winEnd + 0.05) return;
+
+      const u = Math.min(1, Math.max(0, (tSec - winStart) / (winEnd - winStart)));
+      const brushIdx = Math.min(
+        PITCH_BRUSH_POINTS - 1,
+        Math.max(0, Math.round(u * (PITCH_BRUSH_POINTS - 1)))
+      );
+
+      const cssH = Math.max(40, rect.height || 96);
+      const padY = 8;
+      const plotH = Math.max(16, cssH - padY * 2);
+      const yLocal = Math.min(cssH - padY, Math.max(padY, clientY - rect.top));
+      const yNorm = 1 - (yLocal - padY) / plotH;
+      const span = Math.max(12, vocalPitchOverlay.max_midi - vocalPitchOverlay.min_midi);
+      const targetMidi = vocalPitchOverlay.min_midi + yNorm * span;
+
+      const bins = vocalPitchOverlay.midi_bins;
+      const binIdx = Math.min(bins.length - 1, Math.max(0, Math.floor(xRatio * bins.length)));
+      let origMidi = bins[binIdx];
+      if (!Number.isFinite(origMidi) || origMidi <= 0) {
+        // Fall back to median voiced MIDI inside the active phrase window
+        const voiced: number[] = [];
+        const b0 = Math.max(0, Math.floor((winStart / dur) * bins.length));
+        const b1 = Math.min(bins.length, Math.ceil((winEnd / dur) * bins.length));
+        for (let b = b0; b < b1; b++) {
+          if (bins[b] > 0) voiced.push(bins[b]);
+        }
+        if (voiced.length === 0) return;
+        voiced.sort((a, b) => a - b);
+        origMidi = voiced[Math.floor(voiced.length / 2)];
+      }
+
+      const rawDelta = targetMidi - origMidi - patchReq.pitch_shift_semitones;
+      const clamped = Math.round(Math.min(12, Math.max(-12, rawDelta)) * 4) / 4;
+
+      setPitchBrush((prev) => {
+        const next = [...prev];
+        next[brushIdx] = clamped;
+        if (brushIdx > 0) next[brushIdx - 1] = Number(((next[brushIdx - 1] + clamped) * 0.5).toFixed(2));
+        if (brushIdx + 1 < next.length) {
+          next[brushIdx + 1] = Number(((next[brushIdx + 1] + clamped) * 0.5).toFixed(2));
+        }
+        return next;
+      });
+    },
+    [qcReport, vocalPitchOverlay, patchReq.start_sec, patchReq.end_sec, patchReq.pitch_shift_semitones]
+  );
+
+  const autoFixOctaveJumpsInWindow = useCallback(() => {
+    if (!qcReport || !vocalPitchOverlay || vocalPitchOverlay.midi_bins.length === 0) {
+      onToast("请先载入人声轨并生成 F0 音高曲线", true);
+      return;
+    }
+    const dur = Math.max(0.01, qcReport.duration_sec);
+    const winStart = patchReq.start_sec;
+    const winEnd = patchReq.end_sec;
+    if (winEnd <= winStart + 0.02) return;
+
+    const bins = vocalPitchOverlay.midi_bins;
+    const b0 = Math.max(0, Math.floor((winStart / dur) * bins.length));
+    const b1 = Math.min(bins.length, Math.ceil((winEnd / dur) * bins.length));
+    const voiced: number[] = [];
+    for (let b = b0; b < b1; b++) {
+      if (bins[b] > 0) voiced.push(bins[b]);
+    }
+    if (voiced.length === 0) {
+      onToast("当前精修窗口内未检测到有效浊音 F0", true);
+      return;
+    }
+    voiced.sort((a, b) => a - b);
+    const med = voiced[Math.floor(voiced.length / 2)];
+
+    let fixedPts = 0;
+    const next = Array.from({ length: PITCH_BRUSH_POINTS }, (_, i) => {
+      const u = i / (PITCH_BRUSH_POINTS - 1);
+      const tSec = winStart + u * (winEnd - winStart);
+      const bi = Math.min(bins.length - 1, Math.max(0, Math.floor((tSec / dur) * bins.length)));
+      const m = bins[bi];
+      if (m <= 0) return 0;
+      const diff = m - med;
+      if (diff >= 9.5) {
+        fixedPts += 1;
+        return -12;
+      }
+      if (diff <= -9.5) {
+        fixedPts += 1;
+        return 12;
+      }
+      return 0;
+    });
+    setPitchBrush(next);
+    setWaveTool("brush");
+    onToast(
+      fixedPts > 0
+        ? `已在窗口内自动标记 ${fixedPts} 处八度跳变拉回（中位音高 ${midiToNoteLabel(med)}）`
+        : `当前窗口内未检出 >= 9.5 半音的八度跳变（中位音高 ${midiToNoteLabel(med)}）`
+    );
+  }, [qcReport, vocalPitchOverlay, patchReq.start_sec, patchReq.end_sec, onToast]);
+
   const selectDefect = (d: VocalDefect) => {
     setSelectedDefectId(d.id);
+    resetPitchBrush();
     setPatchReq((prev) => ({
       ...prev,
       start_sec: Number(Math.max(0, d.start_sec - 0.04).toFixed(3)),
@@ -935,8 +1129,68 @@ export function ThreeModeStudioDrawer({
     }
   };
 
+  const runQuickSurgicalPatch = async () => {
+    const activeSource =
+      historyIdx >= 0 && patchHistory[historyIdx] ? patchHistory[historyIdx].path : vocalPath;
+    if (!activeSource.trim()) {
+      onToast("请先选择需要精修的人声文件", true);
+      return;
+    }
+
+    setPatchBusy(true);
+    try {
+      const payload: SurgicalPatchRequest = {
+        ...patchReq,
+        pitch_brush_semitones: hasActivePitchBrush ? pitchBrush : [],
+      };
+      const outcome = await invoke<QuickPatchOutcome>("quick_patch_vocal_window", {
+        audioPath: activeSource,
+        request: payload,
+        voiceCapsulePath: capsulePath.trim() ? capsulePath.trim() : null,
+      });
+      const res = outcome.result;
+      const outPath = outcome.output_path;
+      setPatchResult(res);
+      setBatchPatchResult(null);
+      setPatchedOutPath(outPath);
+      setQcReport(res.after);
+      resetPitchBrush();
+      setPatchHistory((prev) => {
+        const base = historyIdx >= 0 ? prev.slice(0, historyIdx + 1) : prev;
+        return [
+          ...base,
+          {
+            path: outPath,
+            label: `${hasActivePitchBrush ? "画笔" : "单句"} ${res.patched_start_sec.toFixed(1)}-${res.patched_end_sec.toFixed(1)}s`,
+            report: res.after,
+          },
+        ];
+      });
+      setHistoryIdx((idx) => (idx >= 0 ? idx + 1 : 0));
+      stopAbPlayback();
+      abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbRevealed(false);
+      Promise.all([
+        invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 }).catch(() => null),
+        invoke<WaveformPitchOverlay>("get_audio_pitch_overlay", { audioPath: outPath, numBins: 480 }).catch(() => null),
+      ]).then(([pk, po]) => {
+        if (pk) setVocalPeaks(pk);
+        if (po) setVocalPitchOverlay(po);
+      });
+      onToast(
+        `单句快速精修完成 (${res.backend_used})：健康度 ${res.before.health_score.toFixed(1)} → ${res.after.health_score.toFixed(1)}，可直接 A/B 盲听`
+      );
+    } catch (e) {
+      onToast(`单句快速精修失败: ${e}`, true);
+    } finally {
+      setPatchBusy(false);
+    }
+  };
+
   const runSurgicalPatch = async () => {
-    if (!vocalPath.trim()) {
+    const activeSource =
+      historyIdx >= 0 && patchHistory[historyIdx] ? patchHistory[historyIdx].path : vocalPath;
+    if (!activeSource.trim()) {
       onToast("请先选择需要精修的人声文件", true);
       return;
     }
@@ -948,16 +1202,21 @@ export function ThreeModeStudioDrawer({
 
     setPatchBusy(true);
     try {
+      const payload: SurgicalPatchRequest = {
+        ...patchReq,
+        pitch_brush_semitones: hasActivePitchBrush ? pitchBrush : [],
+      };
       const res = await invoke<SurgicalPatchResult>("patch_vocal_window", {
-        audioPath: vocalPath,
+        audioPath: activeSource,
         outputPath: outPath,
-        request: patchReq,
+        request: payload,
         voiceCapsulePath: capsulePath.trim() ? capsulePath.trim() : null,
       });
       setPatchResult(res);
       setBatchPatchResult(null);
       setPatchedOutPath(outPath);
       setQcReport(res.after);
+      resetPitchBrush();
       setPatchHistory((prev) => {
         const base = historyIdx >= 0 ? prev.slice(0, historyIdx + 1) : prev;
         return [
@@ -2089,38 +2348,156 @@ export function ThreeModeStudioDrawer({
                   </div>
 
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                        flexWrap: "wrap",
+                        fontSize: 10.5,
+                      }}
+                    >
+                      <div style={{ display: "inline-flex", gap: 4 }}>
+                        <button
+                          type="button"
+                          className={waveTool === "select" ? "cta-cyan" : ""}
+                          onClick={() => setWaveTool("select")}
+                          style={{ fontSize: 10.5, padding: "2px 8px" }}
+                        >
+                          框选乐句
+                        </button>
+                        <button
+                          type="button"
+                          className={waveTool === "brush" ? "cta-cyan" : ""}
+                          onClick={() => {
+                            setShowPitchOverlay(true);
+                            setWaveTool("brush");
+                          }}
+                          style={{ fontSize: 10.5, padding: "2px 8px" }}
+                        >
+                          音高画笔 {hasActivePitchBrush ? "●" : ""}
+                        </button>
+                      </div>
+                      <div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                        <button
+                          type="button"
+                          onClick={autoFixOctaveJumpsInWindow}
+                          style={{ fontSize: 10, padding: "2px 7px" }}
+                          title="自动检测当前绿框内偏离乐句中位音高 >= 9.5 半音的八度跳变并标记画笔拉回"
+                        >
+                          自动拉回八度
+                        </button>
+                        {hasActivePitchBrush && (
+                          <button
+                            type="button"
+                            onClick={resetPitchBrush}
+                            style={{ fontSize: 10, padding: "2px 7px" }}
+                          >
+                            归零画笔
+                          </button>
+                        )}
+                      </div>
+                    </div>
                     <canvas
                       ref={waveCanvasRef}
                       style={{
                         width: "100%",
                         height: 96,
                         borderRadius: 6,
-                        cursor: "crosshair",
+                        cursor: waveTool === "brush" ? "ns-resize" : "crosshair",
                         border: "1px solid var(--line-subtle)",
                         display: "block",
+                        touchAction: "none",
                       }}
-                      title="点击波形定位精修窗口；点击红/橙色破音高亮区间自动填充建议修复参数"
-                      onClick={(e) => {
+                      title={
+                        waveTool === "brush"
+                          ? "在绿色精修窗口内按住拖拽即可直接绘制目标 F0 音高轨迹（翠绿线）"
+                          : "按住拖拽框选任意目标乐句；单击红/橙色破音区间自动填充建议修复参数"
+                      }
+                      onPointerDown={(e) => {
                         const rect = e.currentTarget.getBoundingClientRect();
                         const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                        const clickSec = ratio * qcReport.duration_sec;
-                        const hit = qcReport.defects.find(
-                          (d) => clickSec >= d.start_sec - 0.15 && clickSec <= d.end_sec + 0.15
-                        );
-                        if (hit) {
-                          selectDefect(hit);
+                        const sec = ratio * qcReport.duration_sec;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        if (waveTool === "brush") {
+                          canvasDragRef.current = {
+                            mode: "brush",
+                            anchorX: e.clientX,
+                            anchorSec: sec,
+                            moved: true,
+                          };
+                          paintPitchBrushAt(e.clientX, e.clientY, rect);
                         } else {
-                          setSelectedDefectId(null);
-                          setPatchReq((prev) => ({
-                            ...prev,
-                            start_sec: Number(Math.max(0, clickSec - 0.4).toFixed(3)),
-                            end_sec: Number(Math.min(qcReport.duration_sec, clickSec + 0.4).toFixed(3)),
-                          }));
+                          canvasDragRef.current = {
+                            mode: "select",
+                            anchorX: e.clientX,
+                            anchorSec: sec,
+                            moved: false,
+                          };
                         }
+                      }}
+                      onPointerMove={(e) => {
+                        const drag = canvasDragRef.current;
+                        if (!drag) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (drag.mode === "brush") {
+                          paintPitchBrushAt(e.clientX, e.clientY, rect);
+                        } else if (Math.abs(e.clientX - drag.anchorX) >= 4) {
+                          drag.moved = true;
+                          const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                          const curSec = ratio * qcReport.duration_sec;
+                          setDragRange({
+                            startSec: Math.min(drag.anchorSec, curSec),
+                            endSec: Math.max(drag.anchorSec, curSec),
+                          });
+                        }
+                      }}
+                      onPointerUp={(e) => {
+                        const drag = canvasDragRef.current;
+                        canvasDragRef.current = null;
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                        if (!drag) return;
+                        if (drag.mode === "select") {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                          const curSec = ratio * qcReport.duration_sec;
+                          setDragRange(null);
+                          if (drag.moved && Math.abs(curSec - drag.anchorSec) >= 0.08) {
+                            const s = Number(Math.max(0, Math.min(drag.anchorSec, curSec)).toFixed(3));
+                            const end = Number(
+                              Math.min(qcReport.duration_sec, Math.max(drag.anchorSec, curSec)).toFixed(3)
+                            );
+                            setSelectedDefectId(null);
+                            resetPitchBrush();
+                            setPatchReq((prev) => ({ ...prev, start_sec: s, end_sec: end }));
+                          } else {
+                            const hit = qcReport.defects.find(
+                              (d) => curSec >= d.start_sec - 0.15 && curSec <= d.end_sec + 0.15
+                            );
+                            if (hit) {
+                              selectDefect(hit);
+                            } else {
+                              setSelectedDefectId(null);
+                              resetPitchBrush();
+                              setPatchReq((prev) => ({
+                                ...prev,
+                                start_sec: Number(Math.max(0, curSec - 0.4).toFixed(3)),
+                                end_sec: Number(Math.min(qcReport.duration_sec, curSec + 0.4).toFixed(3)),
+                              }));
+                            }
+                          }
+                        }
+                      }}
+                      onPointerCancel={() => {
+                        canvasDragRef.current = null;
+                        setDragRange(null);
                       }}
                     />
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 10, color: "var(--ink-muted)", flexWrap: "wrap" }}>
-                      <span>青：峰值 · 金：F0 音高 · 玫红：八度跳变 · 红/橙：破音 · 绿框：精修窗</span>
+                      <span>青：峰值 · 金：原 F0 · 翠绿：画笔目标 F0 · 玫红：八度跳变 · 绿框：精修窗</span>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
                           <input
@@ -2329,15 +2706,24 @@ export function ThreeModeStudioDrawer({
                 </button>
               </div>
 
-              <div className="tm-row">
-                <button className="cta-amber" onClick={runSurgicalPatch} disabled={patchBusy || !vocalPath} style={{ flex: 1 }}>
-                  <Wrench size={12} /> {patchBusy ? "正在手术级局部精修..." : "执行单段局部精修"}
+              <div className="tm-row" style={{ flexWrap: "wrap" }}>
+                <button
+                  className="cta-amber"
+                  onClick={runQuickSurgicalPatch}
+                  disabled={patchBusy || !vocalPath}
+                  style={{ flex: 1, minWidth: 165 }}
+                  title="零弹窗直接精修当前乐句并压入撤销栈，立即可 A/B 盲听对比"
+                >
+                  <Wrench size={12} /> {patchBusy ? "正在单句精修..." : "一键单句快速精修"}
+                </button>
+                <button onClick={runSurgicalPatch} disabled={patchBusy || !vocalPath}>
+                  另存精修 WAV
                 </button>
                 <button
                   onClick={runBatchAutoPatch}
                   disabled={patchBusy || !qcReport || qcReport.defects.length === 0}
                 >
-                  <Sparkles size={12} /> 一键批量精修全部破音
+                  <Sparkles size={12} /> 批量精修破音
                 </button>
               </div>
 

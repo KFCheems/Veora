@@ -39,6 +39,6 @@
 - [x] **[Mode 2/3 Live Training Telemetry & Cancel] 远程 GPU 炼丹实时 Loss 曲线与取消控制**：在 `services/neural-node`、`veora-core::neural_bridge`、Tauri IPC 与桌面端 Mode 2/3 面板补齐 `/v1/train` 生成器/判别器 Loss、ETA 回报、迷你收敛曲线及安全中止训练能力。 — Round 35
 - [x] **[Red-Team / Prune] Round 36 红队压测与瘦身剪枝轮**：审查本地 ONNX RVC 推理峰值内存、F0 曲线渲染与训练中止状态机边界，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 36
 - [x] **[Local ONNX Chunked RVC v2] 长曲目滑动窗分块本地 ONNX RVC v2 推理**：为 `veora-core::local_onnx::convert_vocal_rvc_local_onnx` 增加长曲目（>30s）Hann 交叉淡入淡出分块推理，避免 4 分钟全曲 ContentVec/RVC 张量内存爆炸，真正打通纯 Rust 单二进制长歌离线高保真转换。 — Round 37
-- [ ] **[Mode 1 Pitch-Brush & Quick Repair] Mode 1 波形音高画笔微调与单句修复闭环**：支持在 Mode 1 交互波形 F0 曲线上点击/框选目标乐句直接设定半音微调与共振峰偏移并一键局部神经重绘，配合撤销栈与 A/B 盲听形成专业调教体验。
+- [x] **[Mode 1 Pitch-Brush & Quick Repair] Mode 1 波形音高画笔微调与单句修复闭环**：支持在 Mode 1 交互波形 F0 曲线上点击/框选目标乐句直接设定半音微调与共振峰偏移并一键局部神经重绘，配合撤销栈与 A/B 盲听形成专业调教体验。 — Round 38
 - [ ] **[Mode 3 Batch Cover Queue & Vault Auto-Tagging] 角色资产音域自动标注与批量翻唱队列**：为 `CharacterAssetVault` 自动标注角色中位音高/音域范围标签以辅助自动推荐移调，并支持 Mode 3 多曲目队列顺序执行翻唱与母带导出。
 - [ ] **[Red-Team / Prune] Round 40 红队压测与瘦身剪枝轮**：审查分块 ONNX 拼接相位/峰值内存、批量队列并发与取消边界，复测全链路 RTF/RSS 与死代码零容忍审计。
