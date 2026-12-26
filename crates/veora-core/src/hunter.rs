@@ -402,8 +402,14 @@ impl CharacterAssetVault {
             Uuid::new_v4().simple()
         ));
         let bytes = serde_json::to_vec_pretty(self)?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &p)?;
+        if let Err(e) = fs::write(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp, &p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(p)
     }
 

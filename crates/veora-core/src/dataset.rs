@@ -196,7 +196,16 @@ pub fn prune_curated_dataset_slices(
     })?;
     let excluded_dir = PathBuf::from(&outcome.output_dir).join("slices_excluded");
 
+    let mut exported_index: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::with_capacity(outcome.exported_slice_paths.len());
+    for (idx, ep) in outcome.exported_slice_paths.iter().enumerate() {
+        if let Ok(canon_ep) = fs::canonicalize(ep) {
+            exported_index.insert(canon_ep, idx);
+        }
+    }
+
     let mut targets_to_remove: Vec<(usize, PathBuf)> = Vec::new();
+    let mut seen_positions = std::collections::HashSet::with_capacity(excluded_slice_paths.len());
     for raw_target in excluded_slice_paths {
         let p = PathBuf::from(raw_target.trim());
         let canon = fs::canonicalize(&p).map_err(|e| {
@@ -208,15 +217,13 @@ pub fn prune_curated_dataset_slices(
                 raw_target
             )));
         }
-        let Some(pos) = outcome.exported_slice_paths.iter().position(|ep| {
-            fs::canonicalize(ep).map(|c| c == canon).unwrap_or(false)
-        }) else {
+        let Some(&pos) = exported_index.get(&canon) else {
             return Err(CoreError::Other(format!(
                 "path '{}' is not registered in curated exported_slice_paths",
                 raw_target
             )));
         };
-        if !targets_to_remove.iter().any(|(idx, _)| *idx == pos) {
+        if seen_positions.insert(pos) {
             targets_to_remove.push((pos, canon));
         }
     }
@@ -289,9 +296,21 @@ pub fn prune_curated_dataset_slices(
         0.0
     };
 
-    let tmp_manifest = manifest_path.with_extension("json.tmp");
-    fs::write(&tmp_manifest, serde_json::to_string_pretty(&outcome)?)?;
-    fs::rename(&tmp_manifest, manifest_path)?;
+    let manifest_parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_manifest = manifest_parent.join(format!(
+        ".curation_manifest.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let serialized = serde_json::to_string_pretty(&outcome)?;
+    if let Err(e) = fs::write(&tmp_manifest, serialized) {
+        let _ = fs::remove_file(&tmp_manifest);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_manifest, manifest_path) {
+        let _ = fs::remove_file(&tmp_manifest);
+        return Err(e.into());
+    }
     Ok(outcome)
 }
 
@@ -346,15 +365,21 @@ mod tests {
         assert!(Path::new(cap_path).is_file());
         veora_nn::VoiceDnaCapsule::load_from_file(Path::new(cap_path)).unwrap();
 
-        // Test manual slice pruning (moves slice to slices_excluded/ & atomically updates manifest)
+        // Test manual slice pruning with duplicate input entries (idempotent, atomic manifest, zero .tmp leftovers)
         let to_prune = outcome.exported_slice_paths[0].clone();
         let pruned = prune_curated_dataset_slices(
             Path::new(&outcome.manifest_path),
-            std::slice::from_ref(&to_prune),
+            &[to_prune.clone(), to_prune.clone()],
         )
         .unwrap();
         assert_eq!(pruned.exported_slice_paths.len(), 2);
         assert_eq!(pruned.curation.accepted_slices, 2);
+        let leftover_tmps: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "atomic manifest rewrite must leave zero .tmp files");
         assert!(!Path::new(&to_prune).exists(), "pruned slice must be moved out of slices/");
         let moved = out_dir
             .join("slices_excluded")

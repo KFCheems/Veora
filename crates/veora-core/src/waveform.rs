@@ -1,7 +1,10 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
-use veora_dsp::AudioBuffer;
+use veora_dsp::{decode_audio_file, AudioBuffer};
 
 use crate::types::WaveformPeaks;
+use crate::CoreError;
 
 /// Synchronized multi-stem audition bundle (Master / Converted Vocal / Backing) for zero-drift
 /// Web Audio API instant solo switching in Mode 3 and Mode 1 handoff.
@@ -201,6 +204,68 @@ pub fn build_stem_audition_window(
     }
 }
 
+/// Memory-bounded sequential multi-stem audition loader: decodes, slices, and immediately drops
+/// each full-length track one at a time, cutting peak RSS by ~67% compared to holding Master,
+/// Vocal, and Backing decoded buffers simultaneously.
+pub fn build_stem_audition_window_from_paths(
+    master_path: Option<&Path>,
+    vocal_path: Option<&Path>,
+    backing_path: Option<&Path>,
+    start_sec: f32,
+    window_sec: f32,
+    num_bins: usize,
+) -> Result<StemAuditionWindow, CoreError> {
+    let win_len = if window_sec.is_finite() {
+        window_sec.clamp(1.0, 20.0)
+    } else {
+        15.0
+    };
+    let bins = num_bins.clamp(64, 512);
+    let mut total_duration_sec = 0.0_f32;
+    let mut s_clean: Option<f32> = None;
+    let mut e_clean: Option<f32> = None;
+    let mut master_peaks: Option<WaveformPeaks> = None;
+
+    let mut process_stem = |path_opt: Option<&Path>| -> Result<Option<String>, CoreError> {
+        let Some(p) = path_opt.filter(|p| p.is_file()) else {
+            return Ok(None);
+        };
+        let buf = decode_audio_file(p)?;
+        let dur = buf.duration_seconds() as f32;
+        if dur.is_finite() && dur > total_duration_sec {
+            total_duration_sec = dur;
+        }
+        let s = *s_clean.get_or_insert_with(|| {
+            if start_sec.is_finite() {
+                start_sec.clamp(0.0, (dur - 0.1).max(0.0))
+            } else {
+                0.0
+            }
+        });
+        let e = *e_clean.get_or_insert_with(|| (s + win_len).min(dur.max(s)));
+        if master_peaks.is_none() {
+            master_peaks = Some(build_waveform_peaks(&buf, bins));
+        }
+        let b64 = encode_wav_window_pcm16_b64(&buf, s, e, 0.0);
+        // `buf` drops immediately here before the next stem is decoded.
+        Ok(if b64.is_empty() { None } else { Some(b64) })
+    };
+
+    let master_wav_b64 = process_stem(master_path)?;
+    let vocal_wav_b64 = process_stem(vocal_path)?;
+    let backing_wav_b64 = process_stem(backing_path)?;
+
+    Ok(StemAuditionWindow {
+        start_sec: s_clean.unwrap_or(0.0),
+        end_sec: e_clean.unwrap_or(0.0),
+        total_duration_sec,
+        master_wav_b64,
+        vocal_wav_b64,
+        backing_wav_b64,
+        master_peaks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +350,41 @@ mod tests {
         assert!(win.vocal_wav_b64.as_deref().unwrap().starts_with("UklGR"));
         // Falls back to vocal peaks and clamps num_bins floor to 64
         assert_eq!(win.master_peaks.as_ref().unwrap().num_bins, 64);
+    }
+
+    #[test]
+    fn stem_audition_window_from_paths_decodes_sequentially_and_handles_missing() {
+        let tmp = std::env::temp_dir().join(format!("veora_stem_seq_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sr = 48_000_u32;
+        let frames = sr as usize * 3;
+        let ch: Vec<f32> = (0..frames)
+            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap();
+        let master_p = tmp.join("master.wav");
+        let vocal_p = tmp.join("vocal.wav");
+        let missing_p = tmp.join("missing_backing.wav");
+        veora_dsp::export_wav(&buf, &master_p, veora_dsp::WavBitDepth::Int24, sr).unwrap();
+        veora_dsp::export_wav(&buf, &vocal_p, veora_dsp::WavBitDepth::Int24, sr).unwrap();
+
+        let win = build_stem_audition_window_from_paths(
+            Some(&master_p),
+            Some(&vocal_p),
+            Some(&missing_p),
+            0.5,
+            2.0,
+            128,
+        )
+        .unwrap();
+        assert!((win.total_duration_sec - 3.0).abs() < 0.02);
+        assert!((win.start_sec - 0.5).abs() < 0.01);
+        assert!((win.end_sec - 2.5).abs() < 0.01);
+        assert!(win.master_wav_b64.as_deref().unwrap().starts_with("UklGR"));
+        assert!(win.vocal_wav_b64.as_deref().unwrap().starts_with("UklGR"));
+        assert!(win.backing_wav_b64.is_none());
+        assert_eq!(win.master_peaks.as_ref().unwrap().num_bins, 128);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
