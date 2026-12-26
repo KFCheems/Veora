@@ -2836,6 +2836,10 @@ pub struct BatchCoverQueueRequest {
     pub export_preset: Option<LoudnessPreset>,
     #[serde(default)]
     pub export_format: Option<ExportBitDepth>,
+    /// When true, items whose output directory already contains a verified completion
+    /// checkpoint and non-empty master file are skipped so interrupted/failed queues can resume.
+    #[serde(default)]
+    pub skip_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2844,6 +2848,8 @@ pub struct BatchCoverQueueItemResult {
     pub prompt: String,
     pub song_audio_path: String,
     pub succeeded: bool,
+    #[serde(default)]
+    pub skipped: bool,
     pub error: Option<String>,
     pub outcome: Option<AutonomousCoverOutcome>,
     pub exported_master_path: Option<String>,
@@ -2854,10 +2860,50 @@ pub struct BatchCoverQueueItemResult {
 pub struct BatchCoverQueueOutcome {
     pub total_items: usize,
     pub succeeded_items: usize,
+    #[serde(default)]
+    pub skipped_items: usize,
     pub failed_items: usize,
     pub cancelled: bool,
     pub total_elapsed_ms: u64,
     pub items: Vec<BatchCoverQueueItemResult>,
+}
+
+const BATCH_ITEM_CHECKPOINT_FILE: &str = ".veora_item_done.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchItemCheckpoint {
+    song_audio_path: String,
+    output_path: String,
+}
+
+fn try_load_completed_batch_item(item_dir: &Path, song_audio_path: &str) -> Option<String> {
+    let ckpt_path = item_dir.join(BATCH_ITEM_CHECKPOINT_FILE);
+    let raw = fs::read_to_string(&ckpt_path).ok()?;
+    let ckpt: BatchItemCheckpoint = serde_json::from_str(&raw).ok()?;
+    if ckpt.song_audio_path != song_audio_path || ckpt.output_path.trim().is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(&ckpt.output_path).ok()?;
+    if meta.is_file() && meta.len() > 0 {
+        Some(ckpt.output_path)
+    } else {
+        None
+    }
+}
+
+fn write_batch_item_checkpoint(item_dir: &Path, song_audio_path: &str, output_path: &str) {
+    let ckpt = BatchItemCheckpoint {
+        song_audio_path: song_audio_path.to_string(),
+        output_path: output_path.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&ckpt) {
+        let tmp_path = item_dir.join(format!("{BATCH_ITEM_CHECKPOINT_FILE}.{}.tmp", Uuid::new_v4()));
+        if fs::write(&tmp_path, json).is_ok()
+            && fs::rename(&tmp_path, item_dir.join(BATCH_ITEM_CHECKPOINT_FILE)).is_err()
+        {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
 }
 
 /// Upper bound on items accepted in a single Mode 3 batch cover queue to prevent unbounded runs.
@@ -2899,6 +2945,7 @@ where
     let total_items = req.items.len();
     let mut results = Vec::with_capacity(total_items);
     let mut succeeded_items = 0usize;
+    let mut skipped_items = 0usize;
     let mut failed_items = 0usize;
     let mut cancelled = false;
 
@@ -2928,6 +2975,40 @@ where
                 .unwrap_or(&item.prompt),
         );
         let item_dir = root.join(format!("{:02}_{}", idx + 1, slug));
+
+        if req.skip_completed {
+            if let Some(existing_output) =
+                try_load_completed_batch_item(&item_dir, &item.song_audio_path)
+            {
+                succeeded_items += 1;
+                skipped_items += 1;
+                on_progress(&AutonomousProgressEvent {
+                    mode: "mode3_batch_queue".to_string(),
+                    stage: format!("queue_item_{}_skipped", idx + 1),
+                    status: "skipped".to_string(),
+                    progress: (idx + 1) as f32 / total_items as f32,
+                    detail: format!(
+                        "[{}/{}] 已完成断点跳过：{}",
+                        idx + 1,
+                        total_items,
+                        item.prompt
+                    ),
+                    elapsed_ms: t_total.elapsed().as_millis() as u64,
+                });
+                results.push(BatchCoverQueueItemResult {
+                    index: idx,
+                    prompt: item.prompt.clone(),
+                    song_audio_path: item.song_audio_path.clone(),
+                    succeeded: true,
+                    skipped: true,
+                    error: None,
+                    outcome: None,
+                    exported_master_path: Some(existing_output),
+                    elapsed_ms: 0,
+                });
+                continue;
+            }
+        }
 
         on_progress(&AutonomousProgressEvent {
             mode: "mode3_batch_queue".to_string(),
@@ -2998,14 +3079,22 @@ where
                 let ok = outcome.completed && export_err.is_none();
                 if ok {
                     succeeded_items += 1;
+                    if let Some(final_out) = exported_master_path
+                        .as_deref()
+                        .or(outcome.master_mix_path.as_deref())
+                    {
+                        write_batch_item_checkpoint(&item_dir, &item.song_audio_path, final_out);
+                    }
                 } else {
                     failed_items += 1;
+                    let _ = fs::remove_file(item_dir.join(BATCH_ITEM_CHECKPOINT_FILE));
                 }
                 results.push(BatchCoverQueueItemResult {
                     index: idx,
                     prompt: item.prompt.clone(),
                     song_audio_path: item.song_audio_path.clone(),
                     succeeded: ok,
+                    skipped: false,
                     error: export_err.or_else(|| {
                         if !outcome.completed {
                             Some(
@@ -3026,11 +3115,13 @@ where
             }
             Err(e) => {
                 failed_items += 1;
+                let _ = fs::remove_file(item_dir.join(BATCH_ITEM_CHECKPOINT_FILE));
                 results.push(BatchCoverQueueItemResult {
                     index: idx,
                     prompt: item.prompt.clone(),
                     song_audio_path: item.song_audio_path.clone(),
                     succeeded: false,
+                    skipped: false,
                     error: Some(e.to_string()),
                     outcome: None,
                     exported_master_path: None,
@@ -3047,8 +3138,8 @@ where
         status: if cancelled { "cancelled" } else { "completed" }.to_string(),
         progress: 1.0,
         detail: format!(
-            "批量队列结束：成功 {}/{}，失败 {}",
-            succeeded_items, total_items, failed_items
+            "批量队列结束：成功 {}/{}（跳过 {}），失败 {}",
+            succeeded_items, total_items, skipped_items, failed_items
         ),
         elapsed_ms: total_elapsed_ms,
     });
@@ -3056,6 +3147,7 @@ where
     Ok(BatchCoverQueueOutcome {
         total_items,
         succeeded_items,
+        skipped_items,
         failed_items,
         cancelled,
         total_elapsed_ms,
@@ -4333,6 +4425,7 @@ exit /b 0\r\n",
             pre_dereverb: false,
             export_preset: None,
             export_format: None,
+            skip_completed: false,
         };
 
         // Without cancel: both items are attempted and failures are cleanly isolated.
@@ -4389,10 +4482,76 @@ exit /b 0\r\n",
             pre_dereverb: false,
             export_preset: None,
             export_format: None,
+            skip_completed: false,
         };
         let err = execute_batch_cover_queue_with_progress(&oversized, &tmp, None, |_| {})
             .expect_err("oversized batch queue must be rejected");
         assert!(err.to_string().contains("exceeds maximum"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_cover_queue_resume_skips_completed_and_retries_failed_or_cancelled() {
+        let tmp = std::env::temp_dir().join(format!("veora_batch_resume_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let out_root = tmp.join("batch_out");
+
+        let song1 = tmp.join("song_one.wav");
+        let song2 = tmp.join("song_two.wav");
+        let item1_dir = out_root.join("01_song_one");
+        fs::create_dir_all(&item1_dir).unwrap();
+        let fake_master = item1_dir.join("master_export.flac");
+        fs::write(&fake_master, b"fLaC_verified_master_bytes").unwrap();
+        write_batch_item_checkpoint(
+            &item1_dir,
+            &song1.to_string_lossy(),
+            &fake_master.to_string_lossy(),
+        );
+
+        let req = BatchCoverQueueRequest {
+            items: vec![
+                BatchCoverQueueItem {
+                    prompt: "让弦卷心唱《Song1》".to_string(),
+                    song_audio_path: song1.to_string_lossy().into_owned(),
+                    character_override: None,
+                    song_override: None,
+                },
+                BatchCoverQueueItem {
+                    prompt: "让弦卷心唱《Song2》".to_string(),
+                    song_audio_path: song2.to_string_lossy().into_owned(),
+                    character_override: None,
+                    song_override: None,
+                },
+            ],
+            output_root_dir: out_root.to_string_lossy().into_owned(),
+            allow_online_lookup: false,
+            allow_public_sourcing: false,
+            allow_auto_train: false,
+            pre_dereverb: false,
+            export_preset: None,
+            export_format: None,
+            skip_completed: true,
+        };
+
+        // Item 0 has a valid checkpoint + non-empty output so it must be skipped in 0ms;
+        // Item 1 has no checkpoint and missing audio so it fails cleanly without disturbing Item 0.
+        let res = execute_batch_cover_queue_with_progress(&req, &tmp, None, |_| {}).unwrap();
+        assert_eq!(res.total_items, 2);
+        assert_eq!(res.succeeded_items, 1);
+        assert_eq!(res.skipped_items, 1);
+        assert_eq!(res.failed_items, 1);
+        assert!(!res.cancelled);
+        assert!(res.items[0].succeeded && res.items[0].skipped);
+        assert_eq!(
+            res.items[0].exported_master_path.as_deref(),
+            Some(fake_master.to_string_lossy().as_ref())
+        );
+        assert!(!res.items[1].succeeded && !res.items[1].skipped);
+
+        // If the checkpointed master file was deleted, resume must NOT blindly skip it.
+        fs::remove_file(&fake_master).unwrap();
+        assert!(try_load_completed_batch_item(&item1_dir, &song1.to_string_lossy()).is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

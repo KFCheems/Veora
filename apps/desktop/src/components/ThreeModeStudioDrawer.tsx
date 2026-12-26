@@ -261,6 +261,7 @@ export function ThreeModeStudioDrawer({
   const [batchQueueOutDir, setBatchQueueOutDir] = useState("");
   const [batchQueuePreset, setBatchQueuePreset] = useState<LoudnessPreset | "none">("spotify");
   const [batchQueueBusy, setBatchQueueBusy] = useState(false);
+  const [batchQueueCancelling, setBatchQueueCancelling] = useState(false);
   const [batchQueueOutcome, setBatchQueueOutcome] = useState<BatchCoverQueueOutcome | null>(null);
 
   // Studio Neural Node Bridge status, diagnostics & live stage events
@@ -2102,7 +2103,7 @@ export function ThreeModeStudioDrawer({
     });
   };
 
-  const runBatchCoverQueue = async () => {
+  const runBatchCoverQueue = async (skipCompleted = false) => {
     if (batchQueueItems.length === 0) {
       onToast("请先向批量队列添加至少 1 首歌曲", true);
       return;
@@ -2115,6 +2116,7 @@ export function ThreeModeStudioDrawer({
       setBatchQueueOutDir(outRoot);
     }
     setBatchQueueBusy(true);
+    setBatchQueueCancelling(false);
     setBatchQueueOutcome(null);
     setMode3Events([]);
     try {
@@ -2128,18 +2130,40 @@ export function ThreeModeStudioDrawer({
           pre_dereverb: autoPreDereverb,
           export_preset: batchQueuePreset === "none" ? null : batchQueuePreset,
           export_format: batchQueuePreset === "none" ? null : "flac24",
+          skip_completed: skipCompleted,
         },
       });
       setBatchQueueOutcome(res);
       refreshVault();
+      const skippedCount = res.skipped_items ?? 0;
       onToast(
-        `批量翻唱队列完成：成功 ${res.succeeded_items}/${res.total_items} 首 (${(res.total_elapsed_ms / 1000).toFixed(1)}s)`,
-        res.failed_items > 0
+        `${res.cancelled ? "批量队列已安全中止" : "批量翻唱队列完成"}：成功 ${res.succeeded_items}/${res.total_items} 首${
+          skippedCount > 0 ? `（跳过 ${skippedCount}）` : ""
+        } (${(res.total_elapsed_ms / 1000).toFixed(1)}s)`,
+        res.failed_items > 0 || res.cancelled
       );
     } catch (e) {
       onToast(`批量队列执行失败: ${e}`, true);
     } finally {
       setBatchQueueBusy(false);
+      setBatchQueueCancelling(false);
+    }
+  };
+
+  const cancelBatchCoverQueue = async () => {
+    if (!batchQueueBusy || batchQueueCancelling) return;
+    setBatchQueueCancelling(true);
+    try {
+      const wasRunning = await invoke<boolean>("cancel_batch_cover_queue");
+      onToast(
+        wasRunning
+          ? "已发送安全中止信号，将在当前曲目收尾后停止队列"
+          : "当前无运行中的批量队列",
+        false
+      );
+    } catch (e) {
+      onToast(`发送中止信号失败: ${e}`, true);
+      setBatchQueueCancelling(false);
     }
   };
 
@@ -4127,7 +4151,7 @@ export function ThreeModeStudioDrawer({
                   ))}
                 </div>
               )}
-              <div className="tm-row">
+              <div className="tm-row" style={{ flexWrap: "wrap", gap: 6 }}>
                 <button
                   onClick={async () => {
                     const p = await open({ directory: true, multiple: false });
@@ -4140,49 +4164,119 @@ export function ThreeModeStudioDrawer({
                 </button>
                 <button
                   className="cta-amber"
-                  onClick={runBatchCoverQueue}
+                  onClick={() => runBatchCoverQueue(false)}
                   disabled={batchQueueBusy || batchQueueItems.length === 0}
                   style={{ flex: 1 }}
                 >
                   <Sparkles size={12} />{" "}
                   {batchQueueBusy
-                    ? "批量翻唱队列执行中..."
+                    ? batchQueueCancelling
+                      ? "正在安全中止队列..."
+                      : "批量翻唱队列执行中..."
                     : `启动批量翻唱队列 (${batchQueueItems.length} 首)`}
                 </button>
+                {batchQueueBusy && (
+                  <button
+                    onClick={cancelBatchCoverQueue}
+                    disabled={batchQueueCancelling}
+                    style={{
+                      fontSize: 11,
+                      padding: "4px 10px",
+                      color: "#f87171",
+                      borderColor: "rgba(248,113,113,0.45)",
+                    }}
+                  >
+                    {batchQueueCancelling ? "中止信号已发" : "安全中止队列"}
+                  </button>
+                )}
+                {!batchQueueBusy &&
+                  batchQueueOutcome &&
+                  batchQueueItems.length > 0 &&
+                  (batchQueueOutcome.failed_items > 0 || batchQueueOutcome.cancelled) && (
+                    <button
+                      onClick={() => runBatchCoverQueue(true)}
+                      style={{
+                        fontSize: 11,
+                        padding: "4px 10px",
+                        color: "#38bdf8",
+                        borderColor: "rgba(56,189,248,0.45)",
+                      }}
+                    >
+                      断点续跑未完成/失败项
+                    </button>
+                  )}
               </div>
               {batchQueueOutcome && (
-                <div className="tm-list" style={{ maxHeight: 140 }}>
-                  {batchQueueOutcome.items.map((r) => (
-                    <div key={r.index} className="tm-list-item" style={{ fontSize: 10.5 }}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span
-                            className="tm-badge"
-                            style={{ color: r.succeeded ? "#7dffb0" : "#f87171" }}
+                <>
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--ink-secondary)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>
+                      成功 {batchQueueOutcome.succeeded_items}/{batchQueueOutcome.total_items}
+                    </span>
+                    {(batchQueueOutcome.skipped_items ?? 0) > 0 && (
+                      <span style={{ color: "#38bdf8" }}>
+                        跳过 {batchQueueOutcome.skipped_items}
+                      </span>
+                    )}
+                    {batchQueueOutcome.failed_items > 0 && (
+                      <span style={{ color: "#f87171" }}>
+                        失败 {batchQueueOutcome.failed_items}
+                      </span>
+                    )}
+                    {batchQueueOutcome.cancelled && (
+                      <span className="tm-badge" style={{ color: "#fbbf24" }}>
+                        已安全中止
+                      </span>
+                    )}
+                  </div>
+                  <div className="tm-list" style={{ maxHeight: 140 }}>
+                    {batchQueueOutcome.items.map((r) => (
+                      <div key={r.index} className="tm-list-item" style={{ fontSize: 10.5 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span
+                              className="tm-badge"
+                              style={{
+                                color: r.skipped
+                                  ? "#38bdf8"
+                                  : r.succeeded
+                                    ? "#7dffb0"
+                                    : "#f87171",
+                              }}
+                            >
+                              {r.skipped ? "SKIP" : r.succeeded ? "OK" : "FAIL"}
+                            </span>
+                            <strong>{r.prompt}</strong>
+                            <span className="mono" style={{ color: "var(--ink-muted)" }}>
+                              {(r.elapsed_ms / 1000).toFixed(1)}s
+                            </span>
+                          </div>
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 10,
+                              color: r.succeeded ? "var(--ink-secondary)" : "#f87171",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
                           >
-                            {r.succeeded ? "OK" : "FAIL"}
-                          </span>
-                          <strong>{r.prompt}</strong>
-                          <span className="mono" style={{ color: "var(--ink-muted)" }}>
-                            {(r.elapsed_ms / 1000).toFixed(1)}s
-                          </span>
-                        </div>
-                        <div
-                          className="mono"
-                          style={{
-                            fontSize: 10,
-                            color: r.succeeded ? "var(--ink-secondary)" : "#f87171",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {r.exported_master_path ?? r.outcome?.master_mix_path ?? r.error ?? ""}
+                            {r.exported_master_path ?? r.outcome?.master_mix_path ?? r.error ?? ""}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                </>
               )}
             </div>
 

@@ -697,6 +697,7 @@ export interface BatchCoverQueueRequest {
   pre_dereverb?: boolean;
   export_preset?: LoudnessPreset | null;
   export_format?: ExportBitDepth | null;
+  skip_completed?: boolean;
 }
 
 export interface BatchCoverQueueItemResult {
@@ -704,6 +705,7 @@ export interface BatchCoverQueueItemResult {
   prompt: string;
   song_audio_path: string;
   succeeded: boolean;
+  skipped?: boolean;
   error: string | null;
   outcome: AutonomousCoverOutcome | null;
   exported_master_path: string | null;
@@ -713,6 +715,7 @@ export interface BatchCoverQueueItemResult {
 export interface BatchCoverQueueOutcome {
   total_items: number;
   succeeded_items: number;
+  skipped_items?: number;
   failed_items: number;
   cancelled: boolean;
   total_elapsed_ms: number;

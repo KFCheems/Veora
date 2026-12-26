@@ -1,6 +1,7 @@
 //! Pure-Native Tauri v2 command layer (Zero Python, Zero IPC, Zero PyTorch).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ pub struct AppState {
     pub director: Arc<SceneDirector>,
     pub scene_audio: Arc<LivingSceneAudioEngine>,
     pub active_scene_id: Mutex<Option<String>>,
+    pub batch_queue_cancel: Arc<AtomicBool>,
+    pub batch_queue_running: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1136,21 +1139,46 @@ pub async fn execute_autonomous_cover_cmd(
     .map_err(|e| e.to_string())?
 }
 
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub async fn execute_batch_cover_queue_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
     request: BatchCoverQueueRequest,
 ) -> Result<BatchCoverQueueOutcome, String> {
+    if state
+        .batch_queue_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("批量翻唱队列正在运行中，请等待完成或先中止当前队列".to_string());
+    }
+    state.batch_queue_cancel.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.batch_queue_cancel);
+    let running_guard = AtomicFlagResetGuard(Arc::clone(&state.batch_queue_running));
     let data_dir = state.orch.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        execute_batch_cover_queue_with_progress(&request, &data_dir, None, |evt| {
+        let _guard = running_guard;
+        execute_batch_cover_queue_with_progress(&request, &data_dir, Some(cancel_flag.as_ref()), |evt| {
             let _ = app.emit("veora://studio-progress", evt);
         })
         .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn cancel_batch_cover_queue(state: State<'_, AppState>) -> Result<bool, String> {
+    state.batch_queue_cancel.store(true, Ordering::SeqCst);
+    Ok(state.batch_queue_running.load(Ordering::SeqCst))
 }
 
 #[tauri::command]
@@ -1788,5 +1816,19 @@ mod tests {
         assert_eq!(req.vocal_gain_db, 1.5);
         assert_eq!(req.backing_gain_db, -2.0);
         assert!((req.reverb_wet - 0.14).abs() < 1e-6);
+    }
+
+    #[test]
+    fn batch_cover_queue_resume_ipc_schema_roundtrip() {
+        let raw = r#"{
+            "items": [
+                { "prompt": "让弦卷心唱《Idol》", "song_audio_path": "/tmp/idol.wav" }
+            ],
+            "output_root_dir": "/tmp/out",
+            "skip_completed": true
+        }"#;
+        let req: BatchCoverQueueRequest = serde_json::from_str(raw).unwrap();
+        assert!(req.skip_completed);
+        assert_eq!(req.items.len(), 1);
     }
 }

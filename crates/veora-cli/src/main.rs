@@ -1479,6 +1479,7 @@ fn run_batch_cover(args: &[String]) {
         pre_dereverb: args.iter().any(|a| a == "--pre-dereverb"),
         export_preset,
         export_format,
+        skip_completed: args.iter().any(|a| a == "--resume"),
     };
     match execute_batch_cover_queue_with_progress(&req, &data_dir, None, |ev| {
         if !as_json {
@@ -1493,11 +1494,13 @@ fn run_batch_cover(args: &[String]) {
                 );
             } else {
                 println!(
-                    "[Veora Batch Cover] Succeeded {}/{} (failed {}, {:.1}s)",
+                    "[Veora Batch Cover] Succeeded {}/{} (skipped {}, failed {}, {:.1}s){}",
                     outcome.succeeded_items,
                     outcome.total_items,
+                    outcome.skipped_items,
                     outcome.failed_items,
-                    outcome.total_elapsed_ms as f32 / 1000.0
+                    outcome.total_elapsed_ms as f32 / 1000.0,
+                    if outcome.cancelled { " [CANCELLED]" } else { "" }
                 );
             }
         }

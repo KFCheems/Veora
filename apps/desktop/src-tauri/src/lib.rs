@@ -1,5 +1,6 @@
 mod commands;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ pub fn run() {
                 director,
                 scene_audio,
                 active_scene_id: Mutex::new(None),
+                batch_queue_cancel: Arc::new(AtomicBool::new(false)),
+                batch_queue_running: Arc::new(AtomicBool::new(false)),
             });
 
             let handle = app.handle().clone();
@@ -67,6 +70,7 @@ pub fn run() {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 if let Some(state) = tauri::Manager::try_state::<AppState>(window) {
                     state.director.cancel_crystallization();
+                    state.batch_queue_cancel.store(true, Ordering::Relaxed);
                 }
             }
         })
@@ -117,6 +121,7 @@ pub fn run() {
             commands::hunt_voice_for_prompt,
             commands::execute_autonomous_cover_cmd,
             commands::execute_batch_cover_queue_cmd,
+            commands::cancel_batch_cover_queue,
             commands::auto_tag_character_asset_range,
             commands::download_community_model,
             commands::list_character_assets,
