@@ -181,6 +181,7 @@ export function ThreeModeStudioDrawer({
   const [trainBusy, setTrainBusy] = useState(false);
   const [trainJob, setTrainJob] = useState<NeuralTrainJobStatus | null>(null);
   const [trainAutoPoll, setTrainAutoPoll] = useState(true);
+  const trainPollInFlightRef = useRef(false);
 
   // Mode 3: Voice Hunter & Vault
   const [huntPrompt, setHuntPrompt] = useState("让弦卷心唱《Idol》");
@@ -1233,6 +1234,8 @@ export function ThreeModeStudioDrawer({
   const pollRemoteTrain = async (silent = false, targetJobId?: string) => {
     const jobId = targetJobId ?? trainJob?.job_id;
     if (!jobId) return;
+    if (silent && trainPollInFlightRef.current) return;
+    trainPollInFlightRef.current = true;
     if (!silent) setTrainBusy(true);
     try {
       const out = await invoke<TrainPollOutcome>("poll_neural_train_job", {
@@ -1259,6 +1262,7 @@ export function ThreeModeStudioDrawer({
     } catch (e) {
       if (!silent) onToast(`查询训练进度失败: ${e}`, true);
     } finally {
+      trainPollInFlightRef.current = false;
       if (!silent) setTrainBusy(false);
     }
   };

@@ -40,7 +40,7 @@ pub struct StemAuditionWindow {
 /// Build compact min/max peak pyramid bins for 60fps high-DPI Canvas waveform rendering.
 pub fn build_waveform_peaks(buffer: &AudioBuffer, num_bins: usize) -> WaveformPeaks {
     let frames = buffer.num_frames();
-    let bins = num_bins.max(32);
+    let bins = num_bins.clamp(32, 4096);
     let mut min_max = vec![0.0_f32; bins * 2];
     if frames == 0 || buffer.num_channels() == 0 {
         return WaveformPeaks {
@@ -67,11 +67,13 @@ pub fn build_waveform_peaks(buffer: &AudioBuffer, num_bins: usize) -> WaveformPe
         let mut i = start;
         while i < end {
             let s = 0.5 * (left[i] + right[i]);
-            if s < mn {
-                mn = s;
-            }
-            if s > mx {
-                mx = s;
+            if s.is_finite() {
+                if s < mn {
+                    mn = s;
+                }
+                if s > mx {
+                    mx = s;
+                }
             }
             i += step;
         }
@@ -112,11 +114,12 @@ pub fn build_waveform_pitch_overlay(
         };
     }
 
-    let mono: Vec<f32> = buffer
-        .to_mono_vec()
-        .into_iter()
-        .map(|s| if s.is_finite() { s } else { 0.0 })
-        .collect();
+    let mut mono = buffer.to_mono_vec();
+    for s in &mut mono {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
     // 20 ms hop gives fast (<50 ms) visualization tracking even on full 4-minute tracks.
     let hop_samples = ((sr as usize) / 50).max(160);
 
@@ -557,5 +560,24 @@ mod tests {
         assert!(overlay.min_midi.is_finite() && overlay.max_midi.is_finite());
         assert!(overlay.max_midi >= overlay.min_midi + 12.0);
         assert_eq!(overlay.voiced_ratio, 0.0);
+    }
+
+    #[test]
+    fn red_team_waveform_peaks_caps_bins_and_survives_single_inf_sample() {
+        let mut ch = vec![0.4_f32; 512];
+        ch[10] = f32::INFINITY;
+        ch[11] = f32::NAN;
+        ch[12] = -0.35;
+        let buf = AudioBuffer::from_planar(48_000, vec![ch]).unwrap();
+
+        let peaks = build_waveform_peaks(&buf, 999_999);
+        assert_eq!(peaks.num_bins, 4096);
+        assert_eq!(peaks.min_max.len(), 4096 * 2);
+        assert!(peaks.min_max.iter().all(|v| v.is_finite()));
+
+        let coarse = build_waveform_peaks(&buf, 32);
+        assert_eq!(coarse.num_bins, 32);
+        assert!(coarse.min_max[0] <= -0.34, "min={}", coarse.min_max[0]);
+        assert!(coarse.min_max[1] >= 0.39, "max={}", coarse.min_max[1]);
     }
 }

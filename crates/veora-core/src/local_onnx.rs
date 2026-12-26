@@ -702,7 +702,8 @@ pub fn upsample_contentvec_2x(
     if frames == 0 || dim == 0 || target_frames == 0 {
         return vec![0.0_f32; target_frames.saturating_mul(dim)];
     }
-    let mut out = vec![0.0_f32; target_frames * dim];
+    let total = target_frames.saturating_mul(dim);
+    let mut out = vec![0.0_f32; total];
     for t in 0..target_frames {
         let src_t = (t / 2).min(frames - 1);
         let src_off = src_t * dim;
@@ -1083,7 +1084,8 @@ mod runtime {
 
         let mono_16k = if sample_rate != RMVPE_SAMPLE_RATE {
             let buf = AudioBuffer::from_planar(sample_rate, vec![mono_audio.to_vec()])?;
-            resample_buffer(&buf, RMVPE_SAMPLE_RATE)?.channels[0].clone()
+            let mut resampled = resample_buffer(&buf, RMVPE_SAMPLE_RATE)?;
+            resampled.channels.swap_remove(0)
         } else {
             mono_audio.to_vec()
         };
@@ -1245,7 +1247,8 @@ mod runtime {
         let mono_src = input.to_mono_vec();
         let mono_16k = if input.sample_rate != CONTENTVEC_SAMPLE_RATE {
             let buf = AudioBuffer::from_planar(input.sample_rate, vec![mono_src])?;
-            resample_buffer(&buf, CONTENTVEC_SAMPLE_RATE)?.channels[0].clone()
+            let mut resampled = resample_buffer(&buf, CONTENTVEC_SAMPLE_RATE)?;
+            resampled.channels.swap_remove(0)
         } else {
             mono_src
         };
@@ -1255,16 +1258,25 @@ mod runtime {
             extract_contentvec_local_onnx(&mono_16k, cfg)?;
         let rvc_frames = cv_frames.saturating_mul(2).max(1);
         let phone_flat = upsample_contentvec_2x(&cv_feats, cv_frames, hidden_dim, rvc_frames);
+        drop(cv_feats);
 
         // 3. F0 contour: reuse pre-extracted 10 ms F0 if provided, otherwise run local RMVPE ONNX.
-        let f0_10ms: Vec<f32> = if let Some(override_f0) = req.f0_override_10ms {
-            override_f0.to_vec()
+        let owned_f0 = if req.f0_override_10ms.is_some() {
+            None
         } else {
-            extract_f0_rmvpe_local_onnx(&mono_16k, CONTENTVEC_SAMPLE_RATE, RMVPE_HOP_LENGTH, cfg)?
-                .f0_hz
+            Some(
+                extract_f0_rmvpe_local_onnx(&mono_16k, CONTENTVEC_SAMPLE_RATE, RMVPE_HOP_LENGTH, cfg)?
+                    .f0_hz,
+            )
         };
+        drop(mono_16k);
+        let f0_slice: &[f32] = req
+            .f0_override_10ms
+            .or(owned_f0.as_deref())
+            .unwrap_or(&[]);
         let (pitch_coarse, pitchf) =
-            prepare_rvc_pitch_tensors(&f0_10ms, req.semitone_shift, rvc_frames);
+            prepare_rvc_pitch_tensors(f0_slice, req.semitone_shift, rvc_frames);
+        drop(owned_f0);
 
         // 4. Run RVC v2 ONNX synthesizer (`phone`, `phone_lengths`, `pitch`, `pitchf`, `ds`, optional `rnd`).
         let env = get_or_init_ort_env(cfg)?;

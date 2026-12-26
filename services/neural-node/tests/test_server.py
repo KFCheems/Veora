@@ -238,6 +238,43 @@ class NeuralNodeContractTests(unittest.TestCase):
         code, _ = http_json(f"{base}/v1/train/..bad/cancel", method="POST", payload={}, token="cancel-key")
         self.assertEqual(code, 400)
 
+    def test_non_finite_loss_lines_never_poison_json_telemetry(self) -> None:
+        nan_train = self.tmp / "nan_train.py"
+        nan_train.write_text(
+            "import sys, pathlib\n"
+            "print('EPOCH 10/100 LOSS_G=12.5 LOSS_D=1.9 MEL_LOSS=16.0', flush=True)\n"
+            "print('EPOCH 20/100 LOSS_G=1e400 LOSS_D=-1e400 MEL_LOSS=1e500', flush=True)\n"
+            "pathlib.Path(sys.argv[1]).write_bytes(b'OK_PTH')\n",
+            encoding="utf-8",
+        )
+        cfg = server.RunnerConfig(
+            api_token="nan-key",
+            train_cmd=f"{sys.executable} {nan_train} {{model_out}}",
+            models_dir=self.tmp / "models",
+        )
+        base = self._start_server(cfg)
+        ds_dir = self.tmp / "ds_nan"
+        ds_dir.mkdir()
+        code, job = http_json(
+            f"{base}/v1/train",
+            method="POST",
+            payload={"voice_name": "NanGuard", "dataset_dir": str(ds_dir), "total_epochs": 100},
+            token="nan-key",
+        )
+        self.assertEqual(code, 200)
+        job_id = job["job_id"]
+        final_job = job
+        for _ in range(40):
+            code, final_job = http_json(f"{base}/v1/train/{job_id}", token="nan-key")
+            self.assertEqual(code, 200)
+            if final_job["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(final_job["state"], "completed")
+        self.assertAlmostEqual(final_job["loss_g"], 12.5, places=2)
+        self.assertAlmostEqual(final_job["loss_d"], 1.9, places=2)
+        self.assertAlmostEqual(final_job["mel_loss"], 16.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

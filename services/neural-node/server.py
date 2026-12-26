@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import re
 import shlex
@@ -117,6 +118,7 @@ def expand_argv_template(template: str, variables: Dict[str, Any]) -> List[str]:
 
 
 MAX_LOSS_HISTORY = 240
+MAX_TRACKED_JOBS = 128
 
 
 @dataclass
@@ -216,6 +218,13 @@ class NeuralNodeState:
             message="queued for GPU RVC v2 48k training",
         )
         with self._lock:
+            if len(self._jobs) >= MAX_TRACKED_JOBS:
+                for old_id in list(self._jobs.keys()):
+                    if len(self._jobs) < MAX_TRACKED_JOBS:
+                        break
+                    if self._jobs[old_id].state in ("completed", "failed", "cancelled"):
+                        self._jobs.pop(old_id, None)
+                        self._cancelled.discard(old_id)
             self._jobs[job_id] = job
             snapshot = asdict(job)
 
@@ -387,17 +396,23 @@ class NeuralNodeState:
                 m_mel = re.search(r"(?:MEL_LOSS|LOSS_MEL)=([0-9.eE+-]+)", line, re.IGNORECASE)
                 if m_lg:
                     try:
-                        job.loss_g = float(m_lg.group(1))
+                        val = float(m_lg.group(1))
+                        if math.isfinite(val):
+                            job.loss_g = val
                     except ValueError:
                         pass
                 if m_ld:
                     try:
-                        job.loss_d = float(m_ld.group(1))
+                        val = float(m_ld.group(1))
+                        if math.isfinite(val):
+                            job.loss_d = val
                     except ValueError:
                         pass
                 if m_mel:
                     try:
-                        job.mel_loss = float(m_mel.group(1))
+                        val = float(m_mel.group(1))
+                        if math.isfinite(val):
+                            job.mel_loss = val
                     except ValueError:
                         pass
                 if job.loss_g is not None or job.loss_d is not None or job.mel_loss is not None:
@@ -438,7 +453,7 @@ def make_handler(state: NeuralNodeState):
             super().log_message(format, *args)
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
