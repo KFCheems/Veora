@@ -617,6 +617,7 @@ export interface DatasetCurationOutcome {
   manifest_path: string;
   exported_slice_paths: string[];
   vvoice_capsule_path: string | null;
+  pre_dereverb_backend?: string | null;
   curation: CurationReport;
 }
 
@@ -868,7 +869,9 @@ export interface AutonomousCoverRequest {
   reference_clip_path: string | null;
   raw_source_paths: string[];
   allow_online_lookup: boolean;
+  allow_public_sourcing?: boolean;
   allow_auto_train: boolean;
+  pre_dereverb?: boolean;
   train_epochs: number | null;
   run_post_qc: boolean;
 }

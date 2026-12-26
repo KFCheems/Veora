@@ -179,6 +179,7 @@ export function ThreeModeStudioDrawer({
   const [autoOutDir, setAutoOutDir] = useState("");
   const [autoRawSources, setAutoRawSources] = useState<string[]>([]);
   const [allowPublicSourcing, setAllowPublicSourcing] = useState(false);
+  const [autoPreDereverb, setAutoPreDereverb] = useState(false);
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
@@ -1212,6 +1213,7 @@ export function ThreeModeStudioDrawer({
           allow_online_lookup: allowOnline,
           allow_public_sourcing: allowPublicSourcing,
           allow_auto_train: allowAutoTrain,
+          pre_dereverb: autoPreDereverb,
           train_epochs: 200,
           run_post_qc: true,
         },
@@ -2224,9 +2226,18 @@ export function ThreeModeStudioDrawer({
               <div className="tm-card">
                 <div className="lab-section-title">
                   <span>提纯战报 · {curateOutcome.voice_name}</span>
-                  <span className="tm-badge neon">
-                    {curateOutcome.curation.accepted_slices}/{curateOutcome.curation.candidate_slices} 保留
-                  </span>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    {curateOutcome.pre_dereverb_backend && (
+                      <span className="tm-badge">
+                        {curateOutcome.pre_dereverb_backend === "uvr-dereverb-neural"
+                          ? "UVR-DeReverb 神经去混响"
+                          : "DSP 谱去混响"}
+                      </span>
+                    )}
+                    <span className="tm-badge neon">
+                      {curateOutcome.curation.accepted_slices}/{curateOutcome.curation.candidate_slices} 保留
+                    </span>
+                  </div>
                 </div>
                 <div className="meter-grid">
                   <div className="meter-box">
@@ -2566,6 +2577,14 @@ export function ThreeModeStudioDrawer({
                       onChange={(e) => setAllowAutoTrain(e.target.checked)}
                     />
                     L3 自动提纯+GPU 自训+入库
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={autoPreDereverb}
+                      onChange={(e) => setAutoPreDereverb(e.target.checked)}
+                    />
+                    L3 前置去混响 (UVR/DSP)
                   </label>
                   <button className="cta-cyan" onClick={runAutonomousCover} disabled={autoBusy}>
                     <Sparkles size={12} /> {autoBusy ? "全自动编排执行中..." : "一键全自动寻声并翻唱"}

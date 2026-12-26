@@ -324,16 +324,24 @@ pub fn curate_speaker_slices(
         embedding: Option<Vec<f32>>,
     }
 
-    let mut total_input_sec = 0.0_f32;
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut breakdown = RejectionBreakdown::default();
+    struct SourceCurationBatch {
+        dur_sec: f32,
+        breakdown: RejectionBreakdown,
+        candidates: Vec<Candidate>,
+    }
 
-    for (label, raw) in sources {
+    let process_one_source = |label: &str, raw: &AudioBuffer| -> Result<SourceCurationBatch, DspError> {
+        let mut local_breakdown = RejectionBreakdown::default();
+        let mut local_candidates: Vec<Candidate> = Vec::new();
         if raw.num_frames() == 0 {
-            continue;
+            return Ok(SourceCurationBatch {
+                dur_sec: 0.0,
+                breakdown: local_breakdown,
+                candidates: local_candidates,
+            });
         }
         let sr = raw.sample_rate.max(1);
-        total_input_sec += raw.num_frames() as f32 / sr as f32;
+        let dur_sec = raw.num_frames() as f32 / sr as f32;
 
         let owned_cleaned: Option<AudioBuffer> = if cfg.separate_vocals && cfg.dereverb_lead {
             let sep = separate_stems_dsp(raw)?.vocal;
@@ -356,11 +364,11 @@ pub fn curate_speaker_slices(
             let dur = end_sec - start_sec;
 
             if dur < cfg.min_slice_sec {
-                breakdown.too_short += 1;
-                candidates.push(Candidate {
+                local_breakdown.too_short += 1;
+                local_candidates.push(Candidate {
                     meta: CuratedSliceMeta {
                         id: 0,
-                        source_label: label.clone(),
+                        source_label: label.to_string(),
                         start_sec,
                         end_sec,
                         duration_sec: dur,
@@ -382,23 +390,23 @@ pub fn curate_speaker_slices(
                 estimate_slice_metrics(&slice_buf);
 
             let reject = if clipped_samples >= 12 || peak_dbfs > cfg.max_peak_dbfs {
-                breakdown.hard_clipped += 1;
+                local_breakdown.hard_clipped += 1;
                 Some(SliceRejectReason::HardClipped)
             } else if snr_db < cfg.min_snr_db {
-                breakdown.low_snr += 1;
+                local_breakdown.low_snr += 1;
                 Some(SliceRejectReason::LowSnr)
             } else if voiced_ratio < cfg.min_voiced_ratio {
-                breakdown.low_voicing += 1;
+                local_breakdown.low_voicing += 1;
                 Some(SliceRejectReason::LowVoicing)
             } else {
                 None
             };
 
             if let Some(reason) = reject {
-                candidates.push(Candidate {
+                local_candidates.push(Candidate {
                     meta: CuratedSliceMeta {
                         id: 0,
-                        source_label: label.clone(),
+                        source_label: label.to_string(),
                         start_sec,
                         end_sec,
                         duration_sec: dur,
@@ -414,10 +422,10 @@ pub fn curate_speaker_slices(
                 });
             } else {
                 let emb = build_speaker_embedding(&slice_buf);
-                candidates.push(Candidate {
+                local_candidates.push(Candidate {
                     meta: CuratedSliceMeta {
                         id: 0,
-                        source_label: label.clone(),
+                        source_label: label.to_string(),
                         start_sec,
                         end_sec,
                         duration_sec: dur,
@@ -433,6 +441,66 @@ pub fn curate_speaker_slices(
                 });
             }
         }
+        Ok(SourceCurationBatch {
+            dur_sec,
+            breakdown: local_breakdown,
+            candidates: local_candidates,
+        })
+    };
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(sources.len().max(1));
+
+    let per_source_results: Vec<Result<SourceCurationBatch, DspError>> =
+        if worker_count <= 1 || sources.len() < 2 {
+            sources
+                .iter()
+                .map(|(label, raw)| process_one_source(label, raw))
+                .collect()
+        } else {
+            let chunk_size = sources.len().div_ceil(worker_count);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = sources
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|(label, raw)| process_one_source(label, raw))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut merged = Vec::with_capacity(sources.len());
+                for h in handles {
+                    match h.join() {
+                        Ok(batch) => merged.extend(batch),
+                        Err(_) => {
+                            merged.push(Err(DspError::Decode(
+                                "parallel curation worker panicked".to_string(),
+                            )));
+                        }
+                    }
+                }
+                merged
+            })
+        };
+
+    let mut total_input_sec = 0.0_f32;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut breakdown = RejectionBreakdown::default();
+    for res in per_source_results {
+        let batch = res?;
+        total_input_sec += batch.dur_sec;
+        breakdown.too_short += batch.breakdown.too_short;
+        breakdown.low_snr += batch.breakdown.low_snr;
+        breakdown.low_voicing += batch.breakdown.low_voicing;
+        breakdown.hard_clipped += batch.breakdown.hard_clipped;
+        breakdown.off_speaker_outlier += batch.breakdown.off_speaker_outlier;
+        candidates.extend(batch.candidates);
     }
 
     // Medoid-seeded dominant-speaker cosine clustering across all hygiene-passing candidates.

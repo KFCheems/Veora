@@ -30,7 +30,9 @@ use veora_dsp::{
     MasteringQcReport, MixRackParams, VocalQualityReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 
-use crate::dataset::{curate_dataset_files, DatasetCurationOutcome};
+use crate::dataset::{
+    curate_dataset_files_with_node, DatasetCurationOutcome,
+};
 use crate::neural_bridge::{
     poll_neural_train, probe_neural_node, register_trained_voice_to_vault, request_neural_convert,
     request_neural_separate, submit_neural_train, FallbackPolicy, NeuralConvertRequest,
@@ -1713,6 +1715,9 @@ pub struct AutonomousCoverRequest {
     pub train_poll_interval_ms: Option<u64>,
     #[serde(default)]
     pub train_max_wait_secs: Option<u64>,
+    /// Optional pre-dereverb pass during L3 dataset curation (uses remote UVR-DeReverb when online, or transparent pure-Rust spectral dereverb).
+    #[serde(default)]
+    pub pre_dereverb: bool,
     /// Automatically run `veora-dsp::qc` on the converted vocal stem so cracks are flagged immediately.
     #[serde(default = "default_true")]
     pub run_post_qc: bool,
@@ -2101,10 +2106,17 @@ where
         let t_curate = Instant::now();
         let curate_cfg = CurationConfig {
             separate_vocals: false,
-            dereverb_lead: false,
+            dereverb_lead: req.pre_dereverb,
             ..CurationConfig::default()
         };
-        let curated = curate_dataset_files(&raw_paths, &curated_dir, &voice_name, &curate_cfg, false)?;
+        let curated = curate_dataset_files_with_node(
+            &raw_paths,
+            &curated_dir,
+            &voice_name,
+            &curate_cfg,
+            false,
+            Some(data_dir),
+        )?;
         let accepted = curated.curation.accepted_slices;
         let slices_dir = curated.slices_dir.clone();
         let manifest_path = curated.manifest_path.clone();
@@ -2889,6 +2901,7 @@ mod tests {
                 train_epochs: None,
                 train_poll_interval_ms: None,
                 train_max_wait_secs: None,
+                pre_dereverb: false,
                 run_post_qc: true,
             },
             &tmp,
@@ -2926,6 +2939,7 @@ mod tests {
                 train_epochs: None,
                 train_poll_interval_ms: None,
                 train_max_wait_secs: None,
+                pre_dereverb: false,
                 run_post_qc: true,
             },
             &tmp,
@@ -2985,6 +2999,7 @@ mod tests {
                 train_epochs: Some(200),
                 train_poll_interval_ms: Some(15),
                 train_max_wait_secs: Some(10),
+                pre_dereverb: false,
                 run_post_qc: true,
             },
             &tmp,
@@ -3048,6 +3063,7 @@ mod tests {
                 train_epochs: None,
                 train_poll_interval_ms: None,
                 train_max_wait_secs: None,
+                pre_dereverb: false,
                 run_post_qc: false,
             },
             &tmp,
@@ -3176,6 +3192,7 @@ mod tests {
                 train_epochs: Some(100),
                 train_poll_interval_ms: Some(10),
                 train_max_wait_secs: Some(10),
+                pre_dereverb: false,
                 run_post_qc: false,
             },
             &tmp,
@@ -3405,6 +3422,7 @@ exit /b 0\r\n",
                 train_epochs: Some(50),
                 train_poll_interval_ms: Some(10),
                 train_max_wait_secs: Some(10),
+                pre_dereverb: false,
                 run_post_qc: true,
             },
             &data_dir,
@@ -3600,6 +3618,7 @@ exit /b 0\r\n",
             sourcing_config: None,
             allow_auto_train: false,
             train_epochs: None,
+            pre_dereverb: false,
             run_post_qc: true,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,

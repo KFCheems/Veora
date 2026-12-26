@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    build_stem_audition_window_from_paths, build_waveform_peaks, curate_dataset_files,
+    build_stem_audition_window_from_paths, build_waveform_peaks, curate_dataset_files_with_node,
     diagnose_neural_node, encode_wav_window_pcm16_b64, prune_curated_dataset_slices,
     StemAuditionWindow,
     download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
@@ -891,12 +891,14 @@ pub async fn batch_auto_patch_vocal(
 #[tauri::command]
 pub async fn curate_voice_dataset(
     app: AppHandle,
+    state: State<'_, AppState>,
     input_paths: Vec<String>,
     output_dir: String,
     voice_name: String,
     config: Option<CurationConfig>,
     forge_vvoice: bool,
 ) -> Result<DatasetCurationOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
         let file_count = input_paths.len();
@@ -907,18 +909,19 @@ pub async fn curate_voice_dataset(
                 stage: "dataset_curation".to_string(),
                 status: "running".to_string(),
                 progress: 0.15,
-                detail: format!("正在解码与 67-D 声纹聚类提纯 {file_count} 个原始素材 ({voice_name})"),
+                detail: format!("正在并行解码与 67-D 声纹聚类提纯 {file_count} 个原始素材 ({voice_name})"),
                 elapsed_ms: 0,
             },
         );
         let paths: Vec<PathBuf> = input_paths.into_iter().map(PathBuf::from).collect();
         let cfg = config.unwrap_or_default();
-        let res = curate_dataset_files(
+        let res = curate_dataset_files_with_node(
             &paths,
             std::path::Path::new(&output_dir),
             &voice_name,
             &cfg,
             forge_vvoice,
+            Some(&data_dir),
         )
         .map_err(|e| e.to_string());
         let elapsed_ms = t0.elapsed().as_millis() as u64;

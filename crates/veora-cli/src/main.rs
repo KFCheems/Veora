@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    batch_auto_patch_vocal_buffer_with_node, curate_dataset_files, default_data_dir,
+    batch_auto_patch_vocal_buffer_with_node, curate_dataset_files_with_node, default_data_dir,
     diagnose_neural_node, download_community_rvc_model, execute_autonomous_cover,
     hunt_voice_waterfall, native_simd_profile, poll_neural_train, probe_local_onnx,
     probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
@@ -51,7 +51,7 @@ fn print_usage() {
 USAGE:
   veora direct (--song <audio> | --demo | --void) [OPTIONS]
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
-  veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [OPTIONS]
+  veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [--separate] [--pre-dereverb|--dereverb] [--json] [OPTIONS]
   veora curate-prune --manifest <curation_manifest.json> --exclude <slice.wav> [--exclude ...] [--json]
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
@@ -672,10 +672,14 @@ fn run_curate(args: &[String]) {
         parse_arg(args, "--output-dir").unwrap_or_else(|| format!("./outputs/curated_{name}")),
     );
     let forge_vvoice = args.iter().any(|a| a == "--forge-vvoice");
+    let as_json = args.iter().any(|a| a == "--json");
+    let data_dir = parse_arg(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
 
     let mut cfg = CurationConfig {
         separate_vocals: args.iter().any(|a| a == "--separate"),
-        dereverb_lead: args.iter().any(|a| a == "--dereverb"),
+        dereverb_lead: args.iter().any(|a| a == "--dereverb" || a == "--pre-dereverb"),
         ..Default::default()
     };
     if let Some(v) = parse_arg(args, "--min-sim").and_then(|s| s.parse().ok()) {
@@ -685,17 +689,34 @@ fn run_curate(args: &[String]) {
         cfg.min_snr_db = v;
     }
 
-    println!(
-        "[Veora Curate] Purifying {} input path(s) for '{}' -> {} ...",
-        inputs.len(),
-        name,
-        output_dir.display()
-    );
-    let outcome = curate_dataset_files(&inputs, &output_dir, &name, &cfg, forge_vvoice)
-        .unwrap_or_else(|e| {
-            eprintln!("Dataset curation failed: {e}");
-            std::process::exit(1);
-        });
+    if !as_json {
+        println!(
+            "[Veora Curate] Purifying {} input path(s) for '{}' -> {} (pre_dereverb={}) ...",
+            inputs.len(),
+            name,
+            output_dir.display(),
+            cfg.dereverb_lead
+        );
+    }
+    let outcome = curate_dataset_files_with_node(
+        &inputs,
+        &output_dir,
+        &name,
+        &cfg,
+        forge_vvoice,
+        Some(&data_dir),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Dataset curation failed: {e}");
+        std::process::exit(1);
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).expect("serialize curation outcome")
+        );
+        return;
+    }
     let r = &outcome.curation;
     println!(
         "[Veora Curate] Done: {} files ({:.1}s) -> {} accepted slices ({:.1}s, mean SNR {:.1} dB, mean speaker sim {:.2}) | {} rejected (short={}, snr={}, voiced={}, clip={}, off_speaker={})",
@@ -712,6 +733,9 @@ fn run_curate(args: &[String]) {
         r.rejection_breakdown.hard_clipped,
         r.rejection_breakdown.off_speaker_outlier
     );
+    if let Some(ref db) = outcome.pre_dereverb_backend {
+        println!("  Pre-DeReverb: {db}");
+    }
     println!("  Slices dir: {}", outcome.slices_dir);
     println!("  Manifest:   {}", outcome.manifest_path);
     if let Some(cap) = &outcome.vvoice_capsule_path {
@@ -757,6 +781,7 @@ fn run_hunt(args: &[String]) {
             None
         };
         let allow_auto_train = args.iter().any(|a| a == "--auto-train");
+        let pre_dereverb = args.iter().any(|a| a == "--pre-dereverb" || a == "--dereverb");
         let train_epochs = parse_arg(args, "--epochs").and_then(|v| v.parse::<u32>().ok());
         let run_post_qc = !args.iter().any(|a| a == "--no-qc");
         let auto_req = AutonomousCoverRequest {
@@ -774,6 +799,7 @@ fn run_hunt(args: &[String]) {
             train_epochs,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,
+            pre_dereverb,
             run_post_qc,
         };
         let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
@@ -1643,7 +1669,9 @@ mod tests {
             min_speaker_similarity: 0.72,
             ..Default::default()
         };
-        let outcome = curate_dataset_files(&[in_dir], &out_dir, "CliStar", &cfg, false).unwrap();
+        let outcome =
+            curate_dataset_files_with_node(&[in_dir], &out_dir, "CliStar", &cfg, false, None)
+                .unwrap();
         assert_eq!(outcome.exported_slice_paths.len(), 3);
 
         let target = outcome.exported_slice_paths[0].clone();

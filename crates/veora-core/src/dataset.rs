@@ -15,9 +15,21 @@ use veora_dsp::{
 };
 use veora_nn::{distill_voice_capsule, DistillationReport};
 
+use crate::neural_bridge::{
+    probe_neural_node, request_neural_separate, FallbackPolicy, NeuralNodeConfig,
+    NeuralSeparateRequest,
+};
 use crate::CoreError;
 
 const AUDIO_EXTS: &[&str] = &["wav", "flac", "mp3", "ogg", "m4a", "aac"];
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetCurationOutcome {
@@ -28,6 +40,8 @@ pub struct DatasetCurationOutcome {
     pub exported_slice_paths: Vec<String>,
     pub vvoice_capsule_path: Option<String>,
     pub vvoice_report: Option<DistillationReport>,
+    #[serde(default)]
+    pub pre_dereverb_backend: Option<String>,
     pub curation: CurationReport,
 }
 
@@ -88,6 +102,20 @@ pub fn curate_dataset_files(
     cfg: &CurationConfig,
     forge_vvoice: bool,
 ) -> Result<DatasetCurationOutcome, CoreError> {
+    curate_dataset_files_with_node(inputs, output_dir, voice_name, cfg, forge_vvoice, None)
+}
+
+/// Batch-curate raw audio files/folders with parallel decoding/resampling and optional remote
+/// UVR-DeReverb neural pre-cleaning when `cfg.dereverb_lead` is enabled and a GPU neural node
+/// with `uvr_dereverb` capability is online.
+pub fn curate_dataset_files_with_node(
+    inputs: &[PathBuf],
+    output_dir: &Path,
+    voice_name: &str,
+    cfg: &CurationConfig,
+    forge_vvoice: bool,
+    data_dir: Option<&Path>,
+) -> Result<DatasetCurationOutcome, CoreError> {
     let audio_files = collect_audio_files(inputs);
     if audio_files.is_empty() {
         return Err(CoreError::Other(
@@ -95,8 +123,7 @@ pub fn curate_dataset_files(
         ));
     }
 
-    let mut decoded_sources = Vec::with_capacity(audio_files.len());
-    for path in &audio_files {
+    let decode_one = |path: &Path| -> Result<(String, AudioBuffer), CoreError> {
         let raw = decode_audio_file(path)?;
         let normalized = if raw.sample_rate != INTERNAL_SAMPLE_RATE {
             resample_buffer(&raw, INTERNAL_SAMPLE_RATE)?
@@ -108,10 +135,127 @@ pub fn curate_dataset_files(
             .and_then(|n| n.to_str())
             .unwrap_or("audio")
             .to_string();
-        decoded_sources.push((label, normalized));
+        Ok((label, normalized))
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(audio_files.len());
+
+    let mut decoded_sources: Vec<(String, AudioBuffer)> =
+        if workers <= 1 || audio_files.len() < 2 {
+            let mut out = Vec::with_capacity(audio_files.len());
+            for path in &audio_files {
+                out.push(decode_one(path)?);
+            }
+            out
+        } else {
+            let chunk_size = audio_files.len().div_ceil(workers);
+            let batches = std::thread::scope(|scope| {
+                let handles: Vec<_> = audio_files
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|p| decode_one(p))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut merged = Vec::with_capacity(audio_files.len());
+                for h in handles {
+                    match h.join() {
+                        Ok(b) => merged.extend(b),
+                        Err(_) => merged.push(Err(CoreError::Other(
+                            "parallel dataset decode worker panicked".to_string(),
+                        ))),
+                    }
+                }
+                merged
+            });
+            let mut out = Vec::with_capacity(audio_files.len());
+            for item in batches {
+                out.push(item?);
+            }
+            out
+        };
+
+    let mut effective_cfg = cfg.clone();
+    let mut pre_dereverb_backend: Option<String> = None;
+    let mut extra_warnings: Vec<String> = Vec::new();
+
+    if cfg.dereverb_lead {
+        if let Some(dd) = data_dir {
+            let node_cfg = NeuralNodeConfig::load(dd).unwrap_or_default();
+            let status = probe_neural_node(&node_cfg);
+            let has_uvr_dereverb = status.reachable
+                && status
+                    .health
+                    .as_ref()
+                    .is_some_and(|h| h.capabilities.uvr_dereverb);
+            if has_uvr_dereverb {
+                let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!(
+                    "veora_curate_dereverb_{}",
+                    uuid::Uuid::new_v4().simple()
+                )));
+                fs::create_dir_all(&tmp_guard.0)?;
+                for (idx, (_label, buf)) in decoded_sources.iter_mut().enumerate() {
+                    let item_dir = tmp_guard.0.join(format!("item_{idx:04}"));
+                    fs::create_dir_all(&item_dir)?;
+                    let in_wav = item_dir.join("raw.wav");
+                    export_wav(buf, &in_wav, WavBitDepth::Float32, INTERNAL_SAMPLE_RATE)?;
+                    let resp = request_neural_separate(
+                        &node_cfg,
+                        &NeuralSeparateRequest {
+                            input_wav_path: in_wav.to_string_lossy().into_owned(),
+                            output_dir: item_dir.to_string_lossy().into_owned(),
+                            model: "uvr-dereverb".to_string(),
+                        },
+                    )?;
+                    let dry_raw = decode_audio_file(Path::new(&resp.vocal_path))?;
+                    *buf = if dry_raw.sample_rate != INTERNAL_SAMPLE_RATE {
+                        resample_buffer(&dry_raw, INTERNAL_SAMPLE_RATE)?
+                    } else {
+                        dry_raw
+                    };
+                    extra_warnings.extend(resp.warnings);
+                }
+                effective_cfg.dereverb_lead = false;
+                pre_dereverb_backend = Some("uvr-dereverb-neural".to_string());
+            } else {
+                let reason = if !status.reachable {
+                    format!(
+                        "remote neural node ({}) unreachable",
+                        status.configured_url
+                    )
+                } else {
+                    format!(
+                        "remote neural node ({}) does not advertise uvr_dereverb capability",
+                        status.configured_url
+                    )
+                };
+                if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                    return Err(CoreError::Other(format!(
+                        "StrictStudio policy blocked --pre-dereverb pure-Rust spectral fallback: {reason}"
+                    )));
+                }
+                pre_dereverb_backend = Some("dsp-spectral-dereverb-v1".to_string());
+                extra_warnings.push(format!(
+                    "Pre-DeReverb fell back to pure-Rust spectral dereverb ({reason}); connect a GPU node with UVR-DeReverb for studio-grade dry vocal cleaning."
+                ));
+            }
+        } else {
+            pre_dereverb_backend = Some("dsp-spectral-dereverb-v1".to_string());
+        }
     }
 
-    let (accepted_pairs, mut curation) = curate_speaker_slices(&decoded_sources, cfg)?;
+    let (accepted_pairs, mut curation) = curate_speaker_slices(&decoded_sources, &effective_cfg)?;
+    if !extra_warnings.is_empty() {
+        curation.warnings.extend(extra_warnings);
+    }
 
     let slices_dir = output_dir.join("slices");
     fs::create_dir_all(&slices_dir)?;
@@ -163,6 +307,7 @@ pub fn curate_dataset_files(
         exported_slice_paths,
         vvoice_capsule_path,
         vvoice_report,
+        pre_dereverb_backend,
         curation,
     };
 
@@ -410,6 +555,184 @@ mod tests {
         )
         .expect_err("pruning all slices must be rejected");
         assert!(err_all.to_string().contains("at least 1 clean slice"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_dereverb_dispatches_to_remote_uvr_dereverb_node_when_online() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "veora_curate_uvr_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let in_dir = tmp.join("raw");
+        let out_dir = tmp.join("curated");
+        let data_dir = tmp.join("data");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let sr = INTERNAL_SAMPLE_RATE;
+        let n = (sr as f32 * 2.0) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.24 * (0.6 * (2.0 * PI * 440.0 * t).sin() + 0.3 * (2.0 * PI * 880.0 * t).sin())
+            })
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+        export_wav(&buf, &in_dir.join("take01.wav"), WavBitDepth::Int24, sr).unwrap();
+        export_wav(&buf, &in_dir.join("take02.wav"), WavBitDepth::Int24, sr).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = vec![0u8; 8192];
+                let n = stream.read(&mut raw).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&raw[..n]);
+                let body = if req_str.starts_with("GET /health") {
+                    r#"{"status":"ok","device":"MockGPU","vram_gb":24.0,"version":"test","capabilities":{"bs_roformer":true,"rmvpe":true,"rvc_v2_48k":true,"seed_vc":true,"uvr_dereverb":true,"rvc_v2_train":false}}"#.to_string()
+                } else {
+                    let body_start = req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req_str.len());
+                    let parsed: NeuralSeparateRequest =
+                        serde_json::from_str(&req_str[body_start..]).unwrap();
+                    assert_eq!(parsed.model, "uvr-dereverb");
+                    let dry_out = PathBuf::from(&parsed.output_dir).join("dry_uvr.wav");
+                    fs::copy(&parsed.input_wav_path, &dry_out).unwrap();
+                    serde_json::json!({
+                        "vocal_path": dry_out.to_string_lossy(),
+                        "backing_path": parsed.input_wav_path,
+                        "model_used": "uvr-dereverb",
+                        "elapsed_ms": 5,
+                        "warnings": []
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let node_cfg = NeuralNodeConfig {
+            endpoint_url: format!("http://{addr}"),
+            api_token: None,
+            timeout_secs: 10,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        node_cfg.save(&data_dir).unwrap();
+
+        let cfg = CurationConfig {
+            dereverb_lead: true,
+            min_speaker_similarity: 0.70,
+            ..Default::default()
+        };
+        let outcome = curate_dataset_files_with_node(
+            &[in_dir],
+            &out_dir,
+            "UvrStar",
+            &cfg,
+            false,
+            Some(&data_dir),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            outcome.pre_dereverb_backend.as_deref(),
+            Some("uvr-dereverb-neural")
+        );
+        assert_eq!(outcome.curation.accepted_slices, 2);
+        assert!(
+            outcome
+                .curation
+                .warnings
+                .iter()
+                .all(|w| !w.contains("spectral dereverb")),
+            "UVR-DeReverb neural run should not emit DSP fallback warnings: {:?}",
+            outcome.curation.warnings
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_dereverb_strict_studio_blocks_when_offline_and_preview_warns_transparently() {
+        let tmp = std::env::temp_dir().join(format!(
+            "veora_curate_strict_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let in_dir = tmp.join("raw");
+        let out_dir = tmp.join("curated");
+        let data_dir = tmp.join("data");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let sr = INTERNAL_SAMPLE_RATE;
+        let n = (sr as f32 * 2.0) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (2.0 * PI * 440.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+        export_wav(&buf, &in_dir.join("take01.wav"), WavBitDepth::Int24, sr).unwrap();
+
+        let strict_cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:1".to_string(),
+            api_token: None,
+            timeout_secs: 1,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        strict_cfg.save(&data_dir).unwrap();
+
+        let cfg = CurationConfig {
+            dereverb_lead: true,
+            ..Default::default()
+        };
+        let err = curate_dataset_files_with_node(
+            std::slice::from_ref(&in_dir),
+            &out_dir,
+            "StrictStar",
+            &cfg,
+            false,
+            Some(&data_dir),
+        )
+        .expect_err("StrictStudio must block DSP dereverb fallback when node offline");
+        assert!(err.to_string().contains("StrictStudio"));
+
+        let preview_cfg = NeuralNodeConfig {
+            fallback_policy: FallbackPolicy::AllowPreviewWithWarning,
+            ..strict_cfg
+        };
+        preview_cfg.save(&data_dir).unwrap();
+
+        let outcome = curate_dataset_files_with_node(
+            &[in_dir],
+            &out_dir,
+            "PreviewStar",
+            &cfg,
+            false,
+            Some(&data_dir),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.pre_dereverb_backend.as_deref(),
+            Some("dsp-spectral-dereverb-v1")
+        );
+        assert!(
+            outcome
+                .curation
+                .warnings
+                .iter()
+                .any(|w| w.contains("spectral dereverb")),
+            "preview fallback must emit explicit warning"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
