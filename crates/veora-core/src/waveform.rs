@@ -1,10 +1,28 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use veora_dsp::{decode_audio_file, AudioBuffer};
+use veora_dsp::{decode_audio_file, extract_f0_yin_fft, AudioBuffer};
 
+use crate::local_onnx::{extract_f0_rmvpe_local_onnx, probe_local_onnx, LocalOnnxConfig};
 use crate::types::WaveformPeaks;
 use crate::CoreError;
+
+/// Compact downsampled F0 pitch trajectory overlay (in MIDI notes) aligned to the Mode 1 waveform Canvas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaveformPitchOverlay {
+    pub num_bins: usize,
+    pub duration_seconds: f64,
+    /// Per-bin median voiced MIDI note (`0.0` = unvoiced / silence).
+    pub midi_bins: Vec<f32>,
+    /// Auto-scaled Y-axis lower MIDI bound (at least 12 semitones span with `max_midi`).
+    pub min_midi: f32,
+    /// Auto-scaled Y-axis upper MIDI bound.
+    pub max_midi: f32,
+    /// Fraction of bins containing voiced pitch (`0.0..=1.0`).
+    pub voiced_ratio: f32,
+    /// Extraction backend label (`"local-onnx:rmvpe:..."` or `"dsp:yin-fft"`).
+    pub backend: String,
+}
 
 /// Synchronized multi-stem audition bundle (Master / Converted Vocal / Backing) for zero-drift
 /// Web Audio API instant solo switching in Mode 3 and Mode 1 handoff.
@@ -67,6 +85,115 @@ pub fn build_waveform_peaks(buffer: &AudioBuffer, num_bins: usize) -> WaveformPe
         num_bins: bins,
         duration_seconds: buffer.duration_seconds(),
         min_max,
+    }
+}
+
+/// Extract a compact MIDI pitch contour aligned to `num_bins` for Mode 1 defect waveform overlay.
+///
+/// Uses local RMVPE ONNX when configured and ready; otherwise uses fast pure-Rust YIN-FFT
+/// (transparently labeled in `backend`).
+pub fn build_waveform_pitch_overlay(
+    buffer: &AudioBuffer,
+    num_bins: usize,
+    local_onnx_cfg: Option<&LocalOnnxConfig>,
+) -> WaveformPitchOverlay {
+    let bins = num_bins.clamp(64, 1024);
+    let frames = buffer.num_frames();
+    let sr = buffer.sample_rate.max(1);
+    if frames == 0 || buffer.num_channels() == 0 {
+        return WaveformPitchOverlay {
+            num_bins: bins,
+            duration_seconds: 0.0,
+            midi_bins: vec![0.0; bins],
+            min_midi: 48.0,
+            max_midi: 72.0,
+            voiced_ratio: 0.0,
+            backend: "dsp:yin-fft".to_string(),
+        };
+    }
+
+    let mono: Vec<f32> = buffer
+        .to_mono_vec()
+        .into_iter()
+        .map(|s| if s.is_finite() { s } else { 0.0 })
+        .collect();
+    // 20 ms hop gives fast (<50 ms) visualization tracking even on full 4-minute tracks.
+    let hop_samples = ((sr as usize) / 50).max(160);
+
+    let (f0_hz, backend) = if let Some(cfg) = local_onnx_cfg {
+        if probe_local_onnx(cfg).can_run_rmvpe() {
+            match extract_f0_rmvpe_local_onnx(&mono, sr, hop_samples, cfg) {
+                Ok(res) => (res.f0_hz, res.backend),
+                Err(_) => {
+                    let yin = extract_f0_yin_fft(&mono, sr, hop_samples, 65.0, 1100.0);
+                    (yin.f0_hz, "dsp:yin-fft".to_string())
+                }
+            }
+        } else {
+            let yin = extract_f0_yin_fft(&mono, sr, hop_samples, 65.0, 1100.0);
+            (yin.f0_hz, "dsp:yin-fft".to_string())
+        }
+    } else {
+        let yin = extract_f0_yin_fft(&mono, sr, hop_samples, 65.0, 1100.0);
+        (yin.f0_hz, "dsp:yin-fft".to_string())
+    };
+
+    let n_f0 = f0_hz.len();
+    let mut midi_bins = vec![0.0_f32; bins];
+    let mut voiced_bins = 0usize;
+    let mut min_m = f32::INFINITY;
+    let mut max_m = f32::NEG_INFINITY;
+
+    if n_f0 > 0 {
+        let mut scratch = Vec::with_capacity(16);
+        for (b, slot) in midi_bins.iter_mut().enumerate() {
+            let start = b * n_f0 / bins;
+            let end = ((b + 1) * n_f0 / bins).max(start + 1).min(n_f0);
+            scratch.clear();
+            for &hz in &f0_hz[start..end] {
+                if hz.is_finite() && (50.0..=1400.0).contains(&hz) {
+                    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                    if midi.is_finite() {
+                        scratch.push(midi);
+                    }
+                }
+            }
+            if !scratch.is_empty() {
+                scratch.sort_by(|a, b| a.total_cmp(b));
+                let med = scratch[scratch.len() / 2];
+                *slot = med;
+                voiced_bins += 1;
+                if med < min_m {
+                    min_m = med;
+                }
+                if med > max_m {
+                    max_m = med;
+                }
+            }
+        }
+    }
+
+    let (min_midi, max_midi) = if min_m.is_finite() && max_m.is_finite() {
+        let lo = (min_m - 2.0).max(24.0);
+        let hi = (max_m + 2.0).min(108.0);
+        if hi - lo < 12.0 {
+            let mid = 0.5 * (lo + hi);
+            ((mid - 6.0).max(24.0), (mid + 6.0).min(108.0))
+        } else {
+            (lo, hi)
+        }
+    } else {
+        (48.0, 72.0)
+    };
+
+    WaveformPitchOverlay {
+        num_bins: bins,
+        duration_seconds: buffer.duration_seconds(),
+        midi_bins,
+        min_midi,
+        max_midi,
+        voiced_ratio: voiced_bins as f32 / bins as f32,
+        backend,
     }
 }
 
@@ -386,5 +513,49 @@ mod tests {
         assert_eq!(win.master_peaks.as_ref().unwrap().num_bins, 128);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pitch_overlay_tracks_a4_and_a5_octave_jump_accurately() {
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2;
+        let ch: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let freq = if t < 1.0 { 440.0 } else { 880.0 };
+                0.35 * (2.0 * std::f32::consts::PI * freq * t).sin()
+            })
+            .collect();
+        let buf = AudioBuffer::from_planar(sr, vec![ch]).unwrap();
+
+        let overlay = build_waveform_pitch_overlay(&buf, 128, None);
+        assert_eq!(overlay.num_bins, 128);
+        assert_eq!(overlay.midi_bins.len(), 128);
+        assert!(overlay.voiced_ratio > 0.75, "voiced_ratio={}", overlay.voiced_ratio);
+        // Bin ~32 is around 0.5s (A4 = MIDI 69), bin ~96 is around 1.5s (A5 = MIDI 81)
+        assert!(
+            (overlay.midi_bins[32] - 69.0).abs() < 1.0,
+            "expected ~69.0 MIDI at 0.5s, got {}",
+            overlay.midi_bins[32]
+        );
+        assert!(
+            (overlay.midi_bins[96] - 81.0).abs() < 1.0,
+            "expected ~81.0 MIDI at 1.5s, got {}",
+            overlay.midi_bins[96]
+        );
+        assert!(overlay.max_midi >= overlay.min_midi + 12.0);
+        assert_eq!(overlay.backend, "dsp:yin-fft");
+    }
+
+    #[test]
+    fn pitch_overlay_survives_nan_silence_and_tiny_buffer() {
+        let buf = AudioBuffer::from_planar(48_000, vec![vec![f32::NAN, f32::INFINITY, 0.0, -0.0]]).unwrap();
+        let overlay = build_waveform_pitch_overlay(&buf, 16, None);
+        // num_bins clamped to >= 64
+        assert_eq!(overlay.num_bins, 64);
+        assert!(overlay.midi_bins.iter().all(|v| v.is_finite() && *v == 0.0));
+        assert!(overlay.min_midi.is_finite() && overlay.max_midi.is_finite());
+        assert!(overlay.max_midi >= overlay.min_midi + 12.0);
+        assert_eq!(overlay.voiced_ratio, 0.0);
     }
 }

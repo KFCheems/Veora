@@ -71,7 +71,8 @@ pub use types::*;
 pub use video::{render_music_video, VideoExportRequest, VideoExportResult};
 pub use waveform::{
     build_stem_audition_window, build_stem_audition_window_from_paths, build_waveform_peaks,
-    encode_wav_window_pcm16_b64, StemAuditionWindow,
+    build_waveform_pitch_overlay, encode_wav_window_pcm16_b64, StemAuditionWindow,
+    WaveformPitchOverlay,
 };
 
 /// Detect native SIMD acceleration profile at compile/runtime.

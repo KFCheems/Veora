@@ -35,6 +35,6 @@
 - [x] **[Mode 2/3 Dataset Augmentation & De-Reverb Pre-Clean] 人工喂料/全网拉源前置去混响与静音切分加速**：在 `veora-core::dataset::curate_dataset_files` 增加可选 `--pre-dereverb` 开关（联动远端 UVR-DeReverb 或纯 Rust 谱去混响）与批量并行提纯，进一步提升 RVC v2 48k 炼丹底噪纯净度。 — Round 31
 - [x] **[Red-Team / Prune] Round 32 红队压测与瘦身剪枝轮**：审查桌面端 Local ONNX 配置、母带导出与数据集前置去混响链路的峰值内存、静默降级与全链路 RTF/RSS 复测。 — Round 32
 - [x] **[Local ONNX RVC v2] 纯 Rust 本地 ONNX 声学转换链路（ContentVec + RVC v2 ONNX）**：扩展 `veora-core::local_onnx`，在 Mel-Band RoFormer + RMVPE 基础上接入本地 ContentVec/HuBERT 特征提取与 RVC v2 ONNX 推理后端，向零 Python 离线录音棚级翻唱闭环推进。 — Round 33
-- [ ] **[Mode 1 Pitch Curve & Per-Window Controls] 破音波形 F0 音高曲线叠加与单窗参数微调**：在 Mode 1 交互波形上叠加提取的 F0 音高轨迹以直观识别跑调/八度跳变，并支持在局部神经重绘前针对当前破音窗口微调半音移调、共振峰偏移与辅音保护系数。
+- [x] **[Mode 1 Pitch Curve & Per-Window Controls] 破音波形 F0 音高曲线叠加与单窗参数微调**：在 Mode 1 交互波形上叠加提取的 F0 音高轨迹以直观识别跑调/八度跳变，并支持在局部神经重绘前针对当前破音窗口微调半音移调、共振峰偏移与辅音保护系数。 — Round 34
 - [ ] **[Mode 2/3 Live Training Telemetry & Cancel] 远程 GPU 炼丹实时 Loss 曲线与取消控制**：在 `services/neural-node`、`veora-core::neural_bridge`、Tauri IPC 与桌面端 Mode 2/3 面板补齐 `/v1/train` 生成器/判别器 Loss、ETA 回报、迷你收敛曲线及安全中止训练能力。
 - [ ] **[Red-Team / Prune] Round 36 红队压测与瘦身剪枝轮**：审查本地 ONNX RVC 推理峰值内存、F0 曲线渲染与训练中止状态机边界，复测全链路 RTF/RSS 与死代码零容忍审计。

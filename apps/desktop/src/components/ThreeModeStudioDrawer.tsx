@@ -48,6 +48,7 @@ import type {
   LocalOnnxStatus,
   VoiceHuntPlan,
   WaveformPeaks,
+  WaveformPitchOverlay,
 } from "../types";
 
 export type StudioModeTab = "qc_patch" | "curate" | "hunter";
@@ -59,6 +60,15 @@ interface Props {
   onToast: (msg: string, err?: boolean) => void;
   onClose: () => void;
 }
+
+const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const midiToNoteLabel = (midi: number): string => {
+  if (!Number.isFinite(midi) || midi <= 0) return "--";
+  const rounded = Math.round(midi);
+  const name = NOTE_NAMES[((rounded % 12) + 12) % 12];
+  const octave = Math.floor(rounded / 12) - 1;
+  return `${name}${octave}`;
+};
 
 const DEFECT_LABEL: Record<DefectKind, string> = {
   hard_clip: "削波爆音",
@@ -116,6 +126,8 @@ export function ThreeModeStudioDrawer({
   >([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [vocalPeaks, setVocalPeaks] = useState<WaveformPeaks | null>(null);
+  const [vocalPitchOverlay, setVocalPitchOverlay] = useState<WaveformPitchOverlay | null>(null);
+  const [showPitchOverlay, setShowPitchOverlay] = useState<boolean>(true);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const abSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -693,7 +705,7 @@ export function ThreeModeStudioDrawer({
     if (!canvas || !qcReport) return;
     const dpr = window.devicePixelRatio || 1;
     const cssW = Math.max(240, canvas.clientWidth || 420);
-    const cssH = 74;
+    const cssH = 96;
     if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
       canvas.width = Math.round(cssW * dpr);
       canvas.height = Math.round(cssH * dpr);
@@ -745,6 +757,31 @@ export function ThreeModeStudioDrawer({
       ctx.fillRect(x0, 0, w, cssH);
     }
 
+    // F0 pitch contour overlay (golden curve; bright magenta highlight on octave jumps >= 10 st)
+    if (showPitchOverlay && vocalPitchOverlay && vocalPitchOverlay.midi_bins.length > 0) {
+      const bins = vocalPitchOverlay.midi_bins;
+      const span = Math.max(12, vocalPitchOverlay.max_midi - vocalPitchOverlay.min_midi);
+      const padY = 8;
+      const plotH = cssH - padY * 2;
+      const yForMidi = (m: number) =>
+        padY + plotH * (1 - Math.min(1, Math.max(0, (m - vocalPitchOverlay.min_midi) / span)));
+
+      ctx.lineWidth = 1.6;
+      for (let b = 1; b < bins.length; b++) {
+        const prev = bins[b - 1];
+        const curr = bins[b];
+        if (prev <= 0 || curr <= 0) continue;
+        const x0 = ((b - 1) / bins.length) * cssW;
+        const x1 = (b / bins.length) * cssW;
+        const isJump = Math.abs(curr - prev) >= 10;
+        ctx.strokeStyle = isJump ? "rgba(244, 114, 182, 0.95)" : "rgba(251, 191, 36, 0.88)";
+        ctx.beginPath();
+        ctx.moveTo(x0, yForMidi(prev));
+        ctx.lineTo(x1, yForMidi(curr));
+        ctx.stroke();
+      }
+    }
+
     // Active surgical patch window bracket (neon green)
     const px0 = (Math.max(0, patchReq.start_sec) / dur) * cssW;
     const px1 = (Math.min(dur, patchReq.end_sec) / dur) * cssW;
@@ -753,7 +790,15 @@ export function ThreeModeStudioDrawer({
     ctx.strokeStyle = "#7dffb0";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(px0 + 0.5, 1, Math.max(2, px1 - px0) - 1, cssH - 2);
-  }, [qcReport, vocalPeaks, selectedDefectId, patchReq.start_sec, patchReq.end_sec]);
+  }, [
+    qcReport,
+    vocalPeaks,
+    vocalPitchOverlay,
+    showPitchOverlay,
+    selectedDefectId,
+    patchReq.start_sec,
+    patchReq.end_sec,
+  ]);
 
   const decodeB64Wav = async (ctx: AudioContext, b64: string): Promise<AudioBuffer> => {
     const bin = atob(b64);
@@ -849,12 +894,14 @@ export function ThreeModeStudioDrawer({
     setQcBusy(true);
     setPatchResult(null);
     try {
-      const [report, peaks] = await Promise.all([
+      const [report, peaks, pitchOverlay] = await Promise.all([
         invoke<VocalQualityReport>("inspect_vocal_qc", { audioPath: p }),
         invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: p, numBins: 480 }).catch(() => null),
+        invoke<WaveformPitchOverlay>("get_audio_pitch_overlay", { audioPath: p, numBins: 480 }).catch(() => null),
       ]);
       setQcReport(report);
       setVocalPeaks(peaks);
+      setVocalPitchOverlay(pitchOverlay);
       setBatchPatchResult(null);
       setPatchHistory([{ path: p, label: "原始干声", report }]);
       setHistoryIdx(0);
@@ -924,6 +971,13 @@ export function ThreeModeStudioDrawer({
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
       setAbRevealed(false);
+      Promise.all([
+        invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 }).catch(() => null),
+        invoke<WaveformPitchOverlay>("get_audio_pitch_overlay", { audioPath: outPath, numBins: 480 }).catch(() => null),
+      ]).then(([pk, po]) => {
+        if (pk) setVocalPeaks(pk);
+        if (po) setVocalPitchOverlay(po);
+      });
       onToast(
         `局部精修已导出：健康度 ${res.before.health_score.toFixed(1)} → ${res.after.health_score.toFixed(1)}`
       );
@@ -945,6 +999,9 @@ export function ThreeModeStudioDrawer({
     setAbRevealed(false);
     invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: snap.path, numBins: 480 })
       .then((pk) => setVocalPeaks(pk))
+      .catch(() => {});
+    invoke<WaveformPitchOverlay>("get_audio_pitch_overlay", { audioPath: snap.path, numBins: 480 })
+      .then((po) => setVocalPitchOverlay(po))
       .catch(() => {});
     onToast(`已切换快照：${snap.label}（健康度 ${snap.report.health_score.toFixed(1)}）`);
   };
@@ -1001,6 +1058,9 @@ export function ThreeModeStudioDrawer({
       setAbRevealed(false);
       invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 })
         .then((pk) => setVocalPeaks(pk))
+        .catch(() => {});
+      invoke<WaveformPitchOverlay>("get_audio_pitch_overlay", { audioPath: outPath, numBins: 480 })
+        .then((po) => setVocalPitchOverlay(po))
         .catch(() => {});
       onToast(
         `批量精修完成（${res.defects_patched}/${res.defects_targeted} 处）：健康度 ${res.before.health_score.toFixed(1)} → ${res.after.health_score.toFixed(1)}`
@@ -1827,7 +1887,7 @@ export function ThreeModeStudioDrawer({
                       ref={waveCanvasRef}
                       style={{
                         width: "100%",
-                        height: 74,
+                        height: 96,
                         borderRadius: 6,
                         cursor: "crosshair",
                         border: "1px solid var(--line-subtle)",
@@ -1853,9 +1913,24 @@ export function ThreeModeStudioDrawer({
                         }
                       }}
                     />
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "var(--ink-muted)" }}>
-                      <span>青色：干声峰值 · 红/橙：破音/齿音标红 · 绿框：当前精修窗</span>
-                      <span className="mono">{fmtSec(patchReq.start_sec)} – {fmtSec(patchReq.end_sec)}</span>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 10, color: "var(--ink-muted)", flexWrap: "wrap" }}>
+                      <span>青：峰值 · 金：F0 音高 · 玫红：八度跳变 · 红/橙：破音 · 绿框：精修窗</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={showPitchOverlay}
+                            onChange={(e) => setShowPitchOverlay(e.target.checked)}
+                          />
+                          <span>F0 曲线</span>
+                        </label>
+                        {vocalPitchOverlay && vocalPitchOverlay.voiced_ratio > 0 && (
+                          <span className="mono" style={{ color: "#fbbf24" }}>
+                            {midiToNoteLabel(vocalPitchOverlay.min_midi + 2)}–{midiToNoteLabel(vocalPitchOverlay.max_midi - 2)} ({vocalPitchOverlay.backend})
+                          </span>
+                        )}
+                        <span className="mono">{fmtSec(patchReq.start_sec)} – {fmtSec(patchReq.end_sec)}</span>
+                      </div>
                     </div>
                   </div>
 
@@ -1944,7 +2019,21 @@ export function ThreeModeStudioDrawer({
                   />
                 </label>
                 <label style={{ fontSize: 11 }}>
-                  局部移调 ({patchReq.pitch_shift_semitones.toFixed(1)} st)
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span>局部移调 ({patchReq.pitch_shift_semitones.toFixed(1)} st)</span>
+                    <span style={{ display: "inline-flex", gap: 3 }}>
+                      {[-12, 0, 12].map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setPatchReq({ ...patchReq, pitch_shift_semitones: st })}
+                          style={{ fontSize: 9.5, padding: "1px 4px", lineHeight: 1.2 }}
+                        >
+                          {st > 0 ? `+${st}` : `${st}`}
+                        </button>
+                      ))}
+                    </span>
+                  </div>
                   <input
                     type="range"
                     min={-12}
@@ -1966,6 +2055,30 @@ export function ThreeModeStudioDrawer({
                     step={0.5}
                     value={patchReq.gain_db}
                     onChange={(e) => setPatchReq({ ...patchReq, gain_db: Number(e.target.value) })}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  共振峰偏移 ({patchReq.formant_shift.toFixed(2)}×)
+                  <input
+                    type="range"
+                    min={0.75}
+                    max={1.25}
+                    step={0.01}
+                    value={patchReq.formant_shift}
+                    onChange={(e) => setPatchReq({ ...patchReq, formant_shift: Number(e.target.value) })}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+                <label style={{ fontSize: 11 }}>
+                  辅音保护 ({patchReq.protect.toFixed(2)}) · 淡变 {patchReq.crossfade_ms.toFixed(0)}ms
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.5}
+                    step={0.02}
+                    value={patchReq.protect}
+                    onChange={(e) => setPatchReq({ ...patchReq, protect: Number(e.target.value) })}
                     style={{ width: "100%" }}
                   />
                 </label>
@@ -2843,6 +2956,12 @@ export function ThreeModeStudioDrawer({
                               numBins: 480,
                             })
                               .then(setVocalPeaks)
+                              .catch(() => undefined);
+                            invoke<WaveformPitchOverlay>("get_audio_pitch_overlay", {
+                              audioPath: vp,
+                              numBins: 480,
+                            })
+                              .then(setVocalPitchOverlay)
                               .catch(() => undefined);
                           }
                           setTab("qc_patch");

@@ -8,9 +8,9 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    build_stem_audition_window_from_paths, build_waveform_peaks, curate_dataset_files_with_node,
-    diagnose_neural_node, encode_wav_window_pcm16_b64, prune_curated_dataset_slices,
-    StemAuditionWindow,
+    build_stem_audition_window_from_paths, build_waveform_peaks, build_waveform_pitch_overlay,
+    curate_dataset_files_with_node, diagnose_neural_node, encode_wav_window_pcm16_b64,
+    prune_curated_dataset_slices, StemAuditionWindow, WaveformPitchOverlay,
     download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, CommunityDownloadOutcome,
     CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_local_onnx,
@@ -760,6 +760,27 @@ pub async fn get_audio_waveform_peaks(
 }
 
 #[tauri::command]
+pub async fn get_audio_pitch_overlay(
+    state: State<'_, AppState>,
+    audio_path: String,
+    num_bins: Option<usize>,
+) -> Result<WaveformPitchOverlay, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let audio = decode_audio_file(std::path::Path::new(&audio_path))
+            .map_err(|e| e.to_string())?;
+        let onnx_cfg = LocalOnnxConfig::load(&data_dir).ok();
+        Ok(build_waveform_pitch_overlay(
+            &audio,
+            num_bins.unwrap_or(480).clamp(64, 1024),
+            onnx_cfg.as_ref(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn read_audio_window_wav_b64(
     audio_path: String,
     start_sec: f32,
@@ -1500,5 +1521,22 @@ mod tests {
         assert_eq!(req.format, veora_dsp::ExportBitDepth::Flac24);
         assert_eq!(req.preset, veora_dsp::LoudnessPreset::AppleMusic);
         assert_eq!(req.target_sample_rate, Some(48_000));
+    }
+
+    #[test]
+    fn waveform_pitch_overlay_ipc_serialization_matches_ui_schema() {
+        let overlay = WaveformPitchOverlay {
+            num_bins: 64,
+            duration_seconds: 2.0,
+            midi_bins: vec![69.0; 64],
+            min_midi: 63.0,
+            max_midi: 75.0,
+            voiced_ratio: 1.0,
+            backend: "dsp:yin-fft".to_string(),
+        };
+        let json = serde_json::to_string(&overlay).unwrap();
+        assert!(json.contains("\"midi_bins\""));
+        assert!(json.contains("\"min_midi\":63.0"));
+        assert!(json.contains("\"backend\":\"dsp:yin-fft\""));
     }
 }

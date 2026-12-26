@@ -933,6 +933,16 @@ export interface MasterExportResult {
   qc: MasteringQcReport;
 }
 
+export interface WaveformPitchOverlay {
+  num_bins: number;
+  duration_seconds: number;
+  midi_bins: number[];
+  min_midi: number;
+  max_midi: number;
+  voiced_ratio: number;
+  backend: string;
+}
+
 export type LocalOnnxExecutionProvider = "auto" | "cpu" | "cuda" | "coreml" | "directml";
 
 export interface LocalOnnxStatus {
