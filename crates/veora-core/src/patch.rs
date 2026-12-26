@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
     align_sub_sample_gcc_phat, apply_fractional_shift, apply_local_dsp_patch_in_place,
-    decode_audio_file, export_wav, extract_f0_yin_fft, inspect_vocal_quality, resample_buffer,
-    splice_patched_window_in_place, AudioBuffer, DefectKind, ExpressionParams, SurgicalPatchParams,
-    VocalQualityReport, WavBitDepth, F0_HOP_SAMPLES,
+    decode_audio_file, export_wav, extract_f0_yin_fft, inspect_vocal_quality,
+    match_patch_loudness_and_true_peak, resample_buffer, splice_patched_window_in_place,
+    AudioBuffer, DefectKind, ExpressionParams, SurgicalPatchParams, VocalQualityReport,
+    WavBitDepth, F0_HOP_SAMPLES,
 };
 use veora_nn::{synthesize_hnm_phrase, HnmSynthParams, VoiceDnaCapsule};
 
@@ -300,7 +301,10 @@ fn apply_surgical_patch_in_place(
                     .iter()
                     .map(|ch| ch[rel_start..rel_end].to_vec())
                     .collect();
-                let sub_buf = AudioBuffer::from_planar(sr, sub_channels)?;
+                let mut sub_buf = AudioBuffer::from_planar(sr, sub_channels)?;
+                // Calibrate patched slice loudness to surrounding vocal context & enforce <= -1.0 dBTP ceiling
+                // so neural/HNM local repair never introduces volume jumps or intersample clipping.
+                let _ = match_patch_loudness_and_true_peak(&ctx_buf, &mut sub_buf, -1.0);
                 splice_patched_window_in_place(working, &sub_buf, patch_start, xf_frames)?;
                 used_voice_resynth = true;
                 remaining_pitch = 0.0;

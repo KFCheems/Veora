@@ -27,6 +27,6 @@
 - [x] **[Mode 3 Vault Health & Asset Manager] 角色资产库完整性巡检与全生命周期管理**：为 `CharacterAssetVault` 增加删除/编辑别名/校验本地 `.pth` 与 `.index` 路径存活及 SHA-256 指纹的后端与桌面端 UI，并支持一键设为 Mode 1 局部重绘目标音色。 — Round 23
 - [x] **[Red-Team / Prune] Round 24 红队压测与瘦身剪枝轮**：审查多轨音频解码内存峰值、切片复核路径安全与 Vault 原子持久化一致性，全链路 RTF/RSS 复测与死代码零容忍审计。 — Round 24
 - [ ] **[Local ONNX Backend] 基于 ort 2.0 的纯 Rust 本地神经推理后端（Mel-Band RoFormer + RMVPE ONNX）**（Radar 2026-12-26）：在 `veora-core` 新增可选 `local-onnx` feature，基于 `ort 2.0` + ONNX Runtime（CUDA / CoreML / DirectML / CPU EP）实现与 `neural_bridge` 同构的本地离线推理接口，支持零 Python 单二进制本地执行高精度人声分离与 F0 提取。
-- [ ] **[Mastering QC] ITU-R BS.1770-4 集成响度（LUFS）与 4x True-Peak 真峰值纯 Rust 母带归一化**（Radar 2026-12-26）：在 `veora-dsp` 实现零依赖纯 Rust K-weighting 响度计与 4x 过采样 True-Peak 限幅器，接入 Mode 3 混音母带导出与 Mode 1 局部修补后响度一致性校准（目标 -14 LUFS / <= -1.0 dBTP），杜绝高音削波与修补段音量跳变。
+- [x] **[Mastering QC] ITU-R BS.1770-4 集成响度（LUFS）与 4x True-Peak 真峰值纯 Rust 母带归一化**（Radar 2026-12-26）：在 `veora-dsp` 实现零依赖纯 Rust K-weighting 响度计与 4x 过采样 True-Peak 限幅器，接入 Mode 3 混音母带导出与 Mode 1 局部修补后响度一致性校准（目标 -14 LUFS / <= -1.0 dBTP），杜绝高音削波与修补段音量跳变。 — Round 25
 - [ ] **[CLI Vault & Slice Manager] CLI 全生命周期资产管理与切片剔除子命令 (`veora vault` / `veora curate-prune`)**：在 `veora-cli` 补齐 `veora vault list|health|update|remove` 与 `veora curate-prune` 子命令及 `--json` 输出，实现纯终端无头自动化运维与桌面端 100% 能力对齐。
 - [ ] **[Red-Team / Prune] Round 28 红队压测与瘦身剪枝轮**：审查新增本地推理/母带响度与 CLI 资产管理链路的峰值内存、跨平台兼容、静默降级零容忍审计及全链路 RTF/RSS 复测。

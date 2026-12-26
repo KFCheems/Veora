@@ -896,6 +896,17 @@ export interface PublicSourcingOutcome {
   warnings: string[];
 }
 
+export interface MasteringQcReport {
+  before_lufs: number;
+  after_lufs: number;
+  before_true_peak_dbtp: number;
+  after_true_peak_dbtp: number;
+  target_lufs: number;
+  true_peak_ceiling_dbtp: number;
+  applied_gain_db: number;
+  compliant: boolean;
+}
+
 export interface AutonomousCoverOutcome {
   plan: VoiceHuntPlan;
   executed_tier: HuntTier;
@@ -905,6 +916,7 @@ export interface AutonomousCoverOutcome {
   backing_stem_path: string | null;
   converted_vocal_path: string | null;
   master_mix_path: string | null;
+  master_qc?: MasteringQcReport | null;
   qc_report: VocalQualityReport | null;
   sourcing_outcome: PublicSourcingOutcome | null;
   curation_outcome: DatasetCurationOutcome | null;

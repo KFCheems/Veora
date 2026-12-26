@@ -25,9 +25,9 @@ use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
-    decode_audio_file, export_wav, inspect_vocal_quality, render_master_offline, resample_buffer,
-    separate_stems_dsp, AudioBuffer, CurationConfig, MixRackParams, VocalQualityReport,
-    WavBitDepth, INTERNAL_SAMPLE_RATE,
+    decode_audio_file, export_wav, inspect_vocal_quality, normalize_master_lufs_true_peak,
+    render_master_offline, resample_buffer, separate_stems_dsp, AudioBuffer, CurationConfig,
+    MasteringQcReport, MixRackParams, VocalQualityReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{curate_dataset_files, DatasetCurationOutcome};
@@ -1728,6 +1728,8 @@ pub struct AutonomousCoverOutcome {
     pub backing_stem_path: Option<String>,
     pub converted_vocal_path: Option<String>,
     pub master_mix_path: Option<String>,
+    #[serde(default)]
+    pub master_qc: Option<MasteringQcReport>,
     pub qc_report: Option<VocalQualityReport>,
     pub sourcing_outcome: Option<PublicSourcingOutcome>,
     pub curation_outcome: Option<DatasetCurationOutcome>,
@@ -2304,6 +2306,7 @@ where
             backing_stem_path: None,
             converted_vocal_path: None,
             master_mix_path: None,
+            master_qc: None,
             qc_report: None,
             sourcing_outcome,
             curation_outcome,
@@ -2418,6 +2421,7 @@ where
             backing_stem_path: Some(backing_stem_path),
             converted_vocal_path: None,
             master_mix_path: None,
+            master_qc: None,
             qc_report: None,
             sourcing_outcome,
             curation_outcome,
@@ -2518,19 +2522,27 @@ where
         "Rendering 24-bit/48kHz studio master mixdown".to_string(),
         0,
     );
-    let (master_buf, lufs) = render_master_offline(
+    let mix_params = MixRackParams::default();
+    let (mut master_buf, _trim_db) = render_master_offline(
         &orig_aligned,
         &conv_aligned,
         &dry_aligned,
         &back_aligned,
         &silence_harmony,
-        &MixRackParams::default(),
+        &mix_params,
+    )?;
+    let master_qc = normalize_master_lufs_true_peak(
+        &mut master_buf,
+        mix_params.master_target_lufs,
+        mix_params.true_peak_ceiling_dbtp,
     )?;
     let master_path = out_dir.join("master_cover.wav");
     export_wav(&master_buf, &master_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
     let mix_detail = format!(
-        "exported 24-bit/48kHz master ({:.1} LUFS) -> {}",
-        lufs,
+        "exported 24-bit/48kHz master ({:.1} LUFS / {:.2} dBTP, BS.1770-4 {}) -> {}",
+        master_qc.after_lufs,
+        master_qc.after_true_peak_dbtp,
+        if master_qc.compliant { "OK" } else { "WARN" },
         master_path.display()
     );
     let mix_ms = t_mix.elapsed().as_millis() as u64;
@@ -2542,8 +2554,6 @@ where
         elapsed_ms: mix_ms,
     });
 
-
-
     Ok(AutonomousCoverOutcome {
         plan,
         executed_tier,
@@ -2553,6 +2563,7 @@ where
         backing_stem_path: Some(backing_stem_path),
         converted_vocal_path: Some(converted_vocal_path),
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
+        master_qc: Some(master_qc),
         qc_report,
         sourcing_outcome,
         curation_outcome,

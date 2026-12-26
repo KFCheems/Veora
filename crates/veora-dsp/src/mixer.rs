@@ -6,7 +6,7 @@ use crate::dynamics::{
 };
 use crate::eq::{default_vocal_eq_bands, EqBandParams, ParametricEq4Band};
 use crate::fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter, SPECTRUM_BANDS};
-use crate::limiter::TruePeakLimiter;
+use crate::limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 use crate::loudness::{measure_loudness, RealtimeLoudnessTracker};
 use crate::reverb::{HadamardFdnReverb, ReverbParams};
 use crate::{db_to_linear, AudioBuffer, DspError};
@@ -414,4 +414,275 @@ pub fn render_master_offline(
         final_buf = run_pass(&pass2_params, true);
     }
     Ok((final_buf, trim_db))
+}
+
+/// Verified ITU-R BS.1770-4 integrated loudness & 4x oversampled True-Peak mastering QC report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasteringQcReport {
+    pub before_lufs: f32,
+    pub after_lufs: f32,
+    pub before_true_peak_dbtp: f32,
+    pub after_true_peak_dbtp: f32,
+    pub target_lufs: f32,
+    pub true_peak_ceiling_dbtp: f32,
+    pub applied_gain_db: f32,
+    pub compliant: bool,
+}
+
+fn apply_true_peak_limiter_in_place(buffer: &mut AudioBuffer, ceiling_dbtp: f32) {
+    let frames = buffer.num_frames();
+    if frames == 0 || buffer.num_channels() == 0 {
+        return;
+    }
+    let sr = buffer.sample_rate.max(1);
+    let mut limiter = TruePeakLimiter::new(sr, ceiling_dbtp);
+    let latency = limiter.latency_samples();
+    let stereo = buffer.num_channels() >= 2;
+    let mut out_l = Vec::with_capacity(frames);
+    let mut out_r = if stereo {
+        Vec::with_capacity(frames)
+    } else {
+        Vec::new()
+    };
+
+    for i in 0..(frames + latency) {
+        let mut il = if i < frames {
+            let s = buffer.channels[0][i];
+            if s.is_finite() { s } else { 0.0 }
+        } else {
+            0.0
+        };
+        let mut ir = if stereo && i < frames {
+            let s = buffer.channels[1][i];
+            if s.is_finite() { s } else { 0.0 }
+        } else {
+            il
+        };
+        limiter.process_stereo(&mut il, &mut ir);
+        if i >= latency {
+            out_l.push(il);
+            if stereo {
+                out_r.push(ir);
+            }
+        }
+    }
+    buffer.channels[0] = out_l;
+    if stereo {
+        buffer.channels[1] = out_r;
+    }
+
+    // Final safety ceiling trim in case an ultra-sharp intersample transient exceeded ceiling by >0.05 dB.
+    let tp = measure_true_peak_dbtp(buffer);
+    if tp.is_finite() && tp > ceiling_dbtp + 0.05 {
+        let trim_lin = db_to_linear(ceiling_dbtp - tp);
+        for ch in &mut buffer.channels {
+            for s in ch.iter_mut() {
+                *s *= trim_lin;
+            }
+        }
+    }
+}
+
+/// Normalize an audio buffer in-place to ITU-R BS.1770-4 `target_lufs` (e.g. `-14.0 LUFS`)
+/// with a strict 4x oversampled True-Peak ceiling (e.g. `-1.0 dBTP`), returning a verified
+/// [`MasteringQcReport`].
+pub fn normalize_master_lufs_true_peak(
+    buffer: &mut AudioBuffer,
+    target_lufs: f32,
+    true_peak_ceiling_dbtp: f32,
+) -> Result<MasteringQcReport, DspError> {
+    let target = if target_lufs.is_finite() {
+        target_lufs.clamp(-30.0, -5.0)
+    } else {
+        -14.0
+    };
+    let ceiling = if true_peak_ceiling_dbtp.is_finite() {
+        true_peak_ceiling_dbtp.clamp(-6.0, -0.1)
+    } else {
+        -1.0
+    };
+
+    let before_lufs = measure_loudness(buffer)?.integrated_lufs;
+    let before_true_peak_dbtp = measure_true_peak_dbtp(buffer);
+
+    let gain_db = if before_lufs.is_finite() && before_lufs > -60.0 {
+        (target - before_lufs).clamp(-24.0, 18.0)
+    } else {
+        0.0
+    };
+    if gain_db.abs() > 0.05 {
+        let lin = db_to_linear(gain_db);
+        for ch in &mut buffer.channels {
+            for s in ch.iter_mut() {
+                if s.is_finite() {
+                    *s *= lin;
+                } else {
+                    *s = 0.0;
+                }
+            }
+        }
+    }
+
+    if measure_true_peak_dbtp(buffer) > ceiling {
+        apply_true_peak_limiter_in_place(buffer, ceiling);
+    }
+
+    // Second pass if limiting pulled loudness off target by > 0.5 LU and headroom remains.
+    let mid_lufs = measure_loudness(buffer)?.integrated_lufs;
+    let mut total_gain_db = gain_db;
+    if mid_lufs.is_finite() && mid_lufs > -60.0 && (mid_lufs - target).abs() > 0.5 {
+        let delta = (target - mid_lufs).clamp(-12.0, 12.0);
+        let lin = db_to_linear(delta);
+        for ch in &mut buffer.channels {
+            for s in ch.iter_mut() {
+                *s *= lin;
+            }
+        }
+        total_gain_db += delta;
+        if measure_true_peak_dbtp(buffer) > ceiling {
+            apply_true_peak_limiter_in_place(buffer, ceiling);
+        }
+    }
+
+    let after_lufs = measure_loudness(buffer)?.integrated_lufs;
+    let after_true_peak_dbtp = measure_true_peak_dbtp(buffer);
+    let compliant = after_true_peak_dbtp <= ceiling + 0.15
+        && (after_lufs <= -60.0 || (after_lufs - target).abs() <= 1.2);
+
+    Ok(MasteringQcReport {
+        before_lufs,
+        after_lufs,
+        before_true_peak_dbtp,
+        after_true_peak_dbtp,
+        target_lufs: target,
+        true_peak_ceiling_dbtp: ceiling,
+        applied_gain_db: total_gain_db,
+        compliant,
+    })
+}
+
+/// Calibrate a locally re-synthesized surgical patch slice so its perceived loudness matches the
+/// surrounding vocal context (eliminating splice volume jumps) while strictly enforcing a 4x
+/// oversampled True-Peak ceiling (`<= true_peak_ceiling_dbtp`). Returns the applied gain in dB.
+pub fn match_patch_loudness_and_true_peak(
+    reference_ctx: &AudioBuffer,
+    patched_sub: &mut AudioBuffer,
+    true_peak_ceiling_dbtp: f32,
+) -> Result<f32, DspError> {
+    if patched_sub.num_frames() == 0 || reference_ctx.num_frames() == 0 {
+        return Ok(0.0);
+    }
+    let ceiling = if true_peak_ceiling_dbtp.is_finite() {
+        true_peak_ceiling_dbtp.clamp(-6.0, -0.1)
+    } else {
+        -1.0
+    };
+
+    let ref_lufs = measure_loudness(reference_ctx)?.integrated_lufs;
+    let sub_lufs = measure_loudness(patched_sub)?.integrated_lufs;
+
+    let gain_db = if ref_lufs.is_finite()
+        && sub_lufs.is_finite()
+        && ref_lufs > -55.0
+        && sub_lufs > -55.0
+    {
+        (ref_lufs - sub_lufs).clamp(-18.0, 18.0)
+    } else {
+        // Ultra-short slice fallback: match RMS energy cleanly.
+        let rms = |b: &AudioBuffer| -> f32 {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for ch in &b.channels {
+                for &s in ch {
+                    if s.is_finite() {
+                        sum += (s as f64) * (s as f64);
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt == 0 { 0.0 } else { (sum / cnt as f64).sqrt() as f32 }
+        };
+        let r_ref = rms(reference_ctx);
+        let r_sub = rms(patched_sub);
+        if r_ref > 1e-4 && r_sub > 1e-4 {
+            (20.0 * (r_ref / r_sub).log10()).clamp(-18.0, 18.0)
+        } else {
+            0.0
+        }
+    };
+
+    if gain_db.abs() > 0.05 {
+        let lin = db_to_linear(gain_db);
+        for ch in &mut patched_sub.channels {
+            for s in ch.iter_mut() {
+                if s.is_finite() {
+                    *s *= lin;
+                } else {
+                    *s = 0.0;
+                }
+            }
+        }
+    }
+
+    if measure_true_peak_dbtp(patched_sub) > ceiling {
+        apply_true_peak_limiter_in_place(patched_sub, ceiling);
+    }
+    Ok(gain_db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    fn make_stereo_sine(sr: u32, secs: f32, freq: f32, amp: f32) -> AudioBuffer {
+        let n = (sr as f32 * secs) as usize;
+        let ch: Vec<f32> = (0..n)
+            .map(|i| amp * (2.0 * PI * freq * (i as f32 / sr as f32)).sin())
+            .collect();
+        AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap()
+    }
+
+    #[test]
+    fn normalize_master_lufs_and_true_peak_enforces_streaming_spec() {
+        // Case 1: Quiet -26 LUFS track -> should rise to -14.0 LUFS with true peak <= -1.0 dBTP
+        let mut quiet = make_stereo_sine(48_000, 1.5, 440.0, 0.08);
+        let rep1 = normalize_master_lufs_true_peak(&mut quiet, -14.0, -1.0).unwrap();
+        assert!(rep1.compliant, "quiet master report not compliant: {rep1:?}");
+        assert!((rep1.after_lufs - (-14.0)).abs() <= 0.8, "after_lufs={}", rep1.after_lufs);
+        assert!(
+            rep1.after_true_peak_dbtp <= -0.95,
+            "after_tp={}",
+            rep1.after_true_peak_dbtp
+        );
+
+        // Case 2: Hot clipped track (+3 dBFS peak) -> must clamp <= -1.0 dBTP and hit -14.0 LUFS
+        let mut hot = make_stereo_sine(48_000, 1.5, 1000.0, 1.4);
+        let rep2 = normalize_master_lufs_true_peak(&mut hot, -14.0, -1.0).unwrap();
+        assert!(rep2.compliant, "hot master report not compliant: {rep2:?}");
+        assert!(
+            rep2.after_true_peak_dbtp <= -0.95,
+            "hot track true peak leaked: {}",
+            rep2.after_true_peak_dbtp
+        );
+        assert!((rep2.after_lufs - (-14.0)).abs() <= 0.8, "after_lufs={}", rep2.after_lufs);
+    }
+
+    #[test]
+    fn match_patch_loudness_eliminates_volume_jump_and_caps_true_peak() {
+        let ctx = make_stereo_sine(48_000, 1.2, 330.0, 0.22);
+        let mut hot_patch = make_stereo_sine(48_000, 0.8, 330.0, 1.25);
+
+        let ref_lufs = measure_loudness(&ctx).unwrap().integrated_lufs;
+        let applied = match_patch_loudness_and_true_peak(&ctx, &mut hot_patch, -1.0).unwrap();
+        assert!(applied < -6.0, "expected strong attenuation, got {applied}");
+
+        let after_lufs = measure_loudness(&hot_patch).unwrap().integrated_lufs;
+        let after_tp = measure_true_peak_dbtp(&hot_patch);
+        assert!(
+            (after_lufs - ref_lufs).abs() <= 1.0,
+            "patched loudness mismatch: ref={ref_lufs}, after={after_lufs}"
+        );
+        assert!(after_tp <= -0.95, "patched true peak exceeded ceiling: {after_tp}");
+    }
 }

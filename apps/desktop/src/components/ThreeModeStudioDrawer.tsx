@@ -2270,8 +2270,30 @@ export function ThreeModeStudioDrawer({
                   </div>
                 )}
                 {autoOutcome.master_mix_path && (
-                  <div className="mono" style={{ fontSize: 10.5, color: "#7dffb0" }}>
-                    成品母带: {autoOutcome.master_mix_path}
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 10.5,
+                      color: "#7dffb0",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>成品母带: {autoOutcome.master_mix_path}</span>
+                    {autoOutcome.master_qc && (
+                      <span
+                        className={`tm-badge ${autoOutcome.master_qc.compliant ? "neon" : ""}`}
+                        style={{
+                          color: autoOutcome.master_qc.compliant ? "#7dffb0" : "#fbbf24",
+                        }}
+                      >
+                        {autoOutcome.master_qc.after_lufs.toFixed(1)} LUFS ·{" "}
+                        {autoOutcome.master_qc.after_true_peak_dbtp.toFixed(2)} dBTP
+                      </span>
+                    )}
                   </div>
                 )}
                 {(autoOutcome.master_mix_path ||
