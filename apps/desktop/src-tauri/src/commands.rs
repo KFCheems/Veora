@@ -1329,6 +1329,10 @@ pub struct ConfigureLocalOnnxPayload {
     pub contentvec_model_path: Option<String>,
     #[serde(default)]
     pub rvc_model_path: Option<String>,
+    #[serde(default)]
+    pub rvc_index_path: Option<String>,
+    #[serde(default)]
+    pub rvc_index_rate: Option<f32>,
     pub execution_provider: LocalOnnxExecutionProvider,
 }
 
@@ -1347,6 +1351,11 @@ fn apply_local_onnx_payload(
     base: LocalOnnxConfig,
     payload: ConfigureLocalOnnxPayload,
 ) -> LocalOnnxConfig {
+    let rvc_index_rate = payload
+        .rvc_index_rate
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(base.rvc_index_rate);
     LocalOnnxConfig {
         enabled: payload.enabled,
         ort_dylib_path: normalize_opt_path(payload.ort_dylib_path),
@@ -1354,6 +1363,8 @@ fn apply_local_onnx_payload(
         rmvpe_model_path: normalize_opt_path(payload.rmvpe_model_path),
         contentvec_model_path: normalize_opt_path(payload.contentvec_model_path),
         rvc_model_path: normalize_opt_path(payload.rvc_model_path),
+        rvc_index_path: normalize_opt_path(payload.rvc_index_path),
+        rvc_index_rate,
         execution_provider: payload.execution_provider,
         ..base
     }

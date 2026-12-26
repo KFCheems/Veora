@@ -1106,9 +1106,8 @@ impl PipelineOrchestrator {
             None if local_onnx_status.can_run_rvc_with_override(onnx_override_str) => {
                 let rvc_req = LocalOnnxRvcRequest {
                     rvc_model_path: onnx_override,
-                    semitone_shift: 0.0,
-                    speaker_id: None,
                     f0_override_10ms: Some(edited_f0),
+                    ..LocalOnnxRvcRequest::default()
                 };
                 match convert_vocal_rvc_local_onnx(lead_dry, &rvc_req, local_onnx_cfg) {
                     Ok(res) => Some((res.audio, res.backend)),

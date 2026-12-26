@@ -1589,6 +1589,18 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
             if let Some(rvc) = parse_arg(args, "--rvc-model") {
                 cfg.rvc_model_path = if rvc.trim().is_empty() { None } else { Some(rvc) };
             }
+            if let Some(idx) = parse_arg(args, "--rvc-index") {
+                cfg.rvc_index_path = if idx.trim().is_empty() { None } else { Some(idx) };
+            }
+            if let Some(rate_str) = parse_arg(args, "--index-rate") {
+                let rate = rate_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --index-rate '{rate_str}'"))?;
+                if !rate.is_finite() {
+                    return Err(format!("invalid --index-rate '{rate_str}'"));
+                }
+                cfg.rvc_index_rate = rate.clamp(0.0, 1.0);
+            }
             if let Some(sr_str) = parse_arg(args, "--rvc-sr") {
                 cfg.rvc_sample_rate = sr_str
                     .parse::<u32>()
@@ -1636,14 +1648,16 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             Ok(format!(
-                "[Veora Local ONNX] Saved config -> enabled={} ep={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={}",
+                "[Veora Local ONNX] Saved config -> enabled={} ep={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2}",
                 status.enabled,
                 status.execution_provider.as_str(),
                 status.ort_dylib_exists,
                 status.separator_model_ready,
                 status.rmvpe_model_ready,
                 status.contentvec_model_ready,
-                status.rvc_model_ready
+                status.rvc_model_ready,
+                status.rvc_index_ready,
+                status.rvc_index_rate
             ))
         }
         other => Err(format!(

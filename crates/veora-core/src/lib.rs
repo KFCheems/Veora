@@ -55,7 +55,7 @@ pub use local_onnx::{
     quantize_rvc_f0_coarse, resample_f0_contour_to_grid, resolve_ort_dylib_path,
     separate_stems_local_onnx, separate_wav_file_local_onnx, upsample_contentvec_2x,
     LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result, LocalOnnxRvcRequest,
-    LocalOnnxRvcResult, LocalOnnxStatus, RvcChunkWindow,
+    LocalOnnxRvcResult, LocalOnnxStatus, RvcChunkWindow, RvcFeatureIndex,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

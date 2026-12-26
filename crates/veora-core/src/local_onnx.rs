@@ -57,6 +57,10 @@ fn default_rvc_overlap_secs() -> f32 {
     2.0
 }
 
+fn default_rvc_index_rate() -> f32 {
+    0.5
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalOnnxExecutionProvider {
@@ -115,6 +119,12 @@ pub struct LocalOnnxConfig {
     /// Default local RVC v2 `.onnx` voice synthesizer checkpoint.
     #[serde(default)]
     pub rvc_model_path: Option<String>,
+    /// Optional local RVC v2 feature index file (`.veora_index` or NumPy `.npy` 2D float32 matrix).
+    #[serde(default)]
+    pub rvc_index_path: Option<String>,
+    /// Feature index retrieval blend weight (`0.0` = disabled, `0.5..=0.75` = typical RVC v2 timbre blend).
+    #[serde(default = "default_rvc_index_rate")]
+    pub rvc_index_rate: f32,
     /// Output sample rate of the local RVC v2 `.onnx` checkpoint (default: 48000 Hz).
     #[serde(default = "default_rvc_sample_rate")]
     pub rvc_sample_rate: u32,
@@ -149,6 +159,8 @@ impl Default for LocalOnnxConfig {
             rmvpe_model_path: None,
             contentvec_model_path: None,
             rvc_model_path: None,
+            rvc_index_path: None,
+            rvc_index_rate: default_rvc_index_rate(),
             rvc_sample_rate: default_rvc_sample_rate(),
             rvc_speaker_id: 0,
             rvc_chunk_secs: default_rvc_chunk_secs(),
@@ -220,6 +232,12 @@ pub struct LocalOnnxStatus {
     pub rvc_model_ready: bool,
     #[serde(default)]
     pub rvc_model_path: Option<String>,
+    #[serde(default)]
+    pub rvc_index_ready: bool,
+    #[serde(default)]
+    pub rvc_index_path: Option<String>,
+    #[serde(default = "default_rvc_index_rate")]
+    pub rvc_index_rate: f32,
     pub warnings: Vec<String>,
 }
 
@@ -261,6 +279,10 @@ impl LocalOnnxStatus {
 pub struct LocalOnnxRvcRequest<'a> {
     /// Optional per-request RVC v2 `.onnx` checkpoint overriding `LocalOnnxConfig::rvc_model_path`.
     pub rvc_model_path: Option<&'a Path>,
+    /// Optional per-request RVC feature index (`.veora_index` or `.npy`) overriding `LocalOnnxConfig::rvc_index_path`.
+    pub rvc_index_path: Option<&'a Path>,
+    /// Optional per-request feature index blend rate (`0.0..=1.0`) overriding `LocalOnnxConfig::rvc_index_rate`.
+    pub index_rate: Option<f32>,
     /// Pitch transposition in semitones applied before RVC synthesis.
     pub semitone_shift: f32,
     /// Optional speaker ID overriding `LocalOnnxConfig::rvc_speaker_id`.
@@ -273,6 +295,8 @@ impl Default for LocalOnnxRvcRequest<'_> {
     fn default() -> Self {
         Self {
             rvc_model_path: None,
+            rvc_index_path: None,
+            index_rate: None,
             semitone_shift: 0.0,
             speaker_id: None,
             f0_override_10ms: None,
@@ -393,6 +417,17 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         .map(Path::new)
         .map(non_empty_file_exists)
         .unwrap_or(false);
+    let rvc_index_ready = cfg
+        .rvc_index_path
+        .as_deref()
+        .map(Path::new)
+        .map(non_empty_file_exists)
+        .unwrap_or(false);
+    let rvc_index_rate = if cfg.rvc_index_rate.is_finite() {
+        cfg.rvc_index_rate.clamp(0.0, 1.0)
+    } else {
+        default_rvc_index_rate()
+    };
 
     if !compiled_in {
         warnings.push(
@@ -426,6 +461,12 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
     if cfg.rvc_model_path.is_some() && !rvc_ready {
         warnings.push("Configured RVC v2 `.onnx` checkpoint does not exist or is empty.".to_string());
     }
+    if cfg.rvc_index_path.is_some() && !rvc_index_ready {
+        warnings.push(
+            "Configured RVC v2 feature index (`.veora_index` / `.npy`) does not exist or is empty."
+                .to_string(),
+        );
+    }
 
     LocalOnnxStatus {
         compiled_in,
@@ -441,7 +482,382 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         contentvec_model_path: cfg.contentvec_model_path.clone(),
         rvc_model_ready: rvc_ready,
         rvc_model_path: cfg.rvc_model_path.clone(),
+        rvc_index_ready,
+        rvc_index_path: cfg.rvc_index_path.clone(),
+        rvc_index_rate,
         warnings,
+    }
+}
+
+// ============================================================================
+// Pure-Rust RVC v2 Feature Index Retrieval & k-NN Blending (Zero FAISS/Python)
+// ============================================================================
+
+const VEORA_INDEX_MAGIC: &[u8; 4] = b"VRI1";
+const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
+const MAX_RVC_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+const RVC_INDEX_DEFAULT_K: usize = 8;
+
+/// Pure-Rust contiguous float32 feature bank for RVC v2 ContentVec k-NN timbre retrieval.
+///
+/// Supports:
+/// - `.veora_index` (`VRI1` + `u32 num_vectors` + `u32 dim` + LE `f32` matrix)
+/// - NumPy `.npy` v1.0 / v2.0 2-D C-contiguous `float32` (`<f4`) matrices exported from any
+///   FAISS `.index` via `np.save("singer.npy", faiss.read_index("added.index").reconstruct_n(0, n))`.
+#[derive(Debug, Clone)]
+pub struct RvcFeatureIndex {
+    dim: usize,
+    num_vectors: usize,
+    vectors: Vec<f32>,
+    sq_norms: Vec<f32>,
+}
+
+impl RvcFeatureIndex {
+    pub fn from_vectors(mut vectors: Vec<f32>, dim: usize) -> Result<Self, CoreError> {
+        if dim == 0 || dim > 4096 {
+            return Err(CoreError::Other(format!(
+                "invalid RVC feature index dimension: {dim} (expected 1..=4096)"
+            )));
+        }
+        if vectors.is_empty() || !vectors.len().is_multiple_of(dim) {
+            return Err(CoreError::Other(format!(
+                "RVC feature index length {} is not a positive multiple of dim {dim}",
+                vectors.len()
+            )));
+        }
+        let num_vectors = vectors.len() / dim;
+        for v in &mut vectors {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        let mut sq_norms = Vec::with_capacity(num_vectors);
+        for row in vectors.chunks_exact(dim) {
+            let mut sum = 0.0_f32;
+            for &x in row {
+                sum += x * x;
+            }
+            sq_norms.push(sum);
+        }
+        Ok(Self {
+            dim,
+            num_vectors,
+            vectors,
+            sq_norms,
+        })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn num_vectors(&self) -> usize {
+        self.num_vectors
+    }
+
+    /// Save in compact little-endian `.veora_index` (`VRI1`) format atomically.
+    pub fn save_veora_index(&self, path: &Path) -> Result<(), CoreError> {
+        let mut bytes = Vec::with_capacity(12 + self.vectors.len() * 4);
+        bytes.extend_from_slice(VEORA_INDEX_MAGIC);
+        bytes.extend_from_slice(&(self.num_vectors as u32).to_le_bytes());
+        bytes.extend_from_slice(&(self.dim as u32).to_le_bytes());
+        for &v in &self.vectors {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension(format!("vri.{}.tmp", Uuid::new_v4().simple()));
+        if let Err(e) = fs::write(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(CoreError::Io(e));
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(CoreError::Io(e));
+        }
+        Ok(())
+    }
+
+    /// Load a `.veora_index` (`VRI1`) or NumPy `.npy` (2D C-order `<f4`) feature index.
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let meta = fs::metadata(path).map_err(|e| {
+            CoreError::ModelNotFound(format!(
+                "RVC feature index not readable ({}): {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() || meta.len() < 12 {
+            return Err(CoreError::Other(format!(
+                "RVC feature index is empty or truncated: {}",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_RVC_INDEX_BYTES {
+            return Err(CoreError::Other(format!(
+                "RVC feature index exceeds 256 MiB safety cap ({} bytes): {}",
+                meta.len(),
+                path.display()
+            )));
+        }
+        let raw = fs::read(path)?;
+        if raw.starts_with(VEORA_INDEX_MAGIC) {
+            return Self::parse_vri1(&raw);
+        }
+        if raw.starts_with(NPY_MAGIC) {
+            return Self::parse_npy(&raw);
+        }
+        if raw.len() >= 4 && matches!(&raw[..4], b"IxFI" | b"IxIV" | b"IxPQ" | b"IxF2") {
+            return Err(CoreError::Other(
+                "Raw FAISS `.index` binaries require C++ libfaiss; export to `.npy` via `python3 -c \"import faiss,numpy as np; ix=faiss.read_index('added.index'); np.save('singer.npy', ix.reconstruct_n(0, ix.ntotal).astype('float32'))\"` or use `.veora_index`."
+                    .to_string(),
+            ));
+        }
+        Err(CoreError::Other(format!(
+            "Unsupported RVC feature index format (expected .veora_index VRI1 or NumPy .npy float32): {}",
+            path.display()
+        )))
+    }
+
+    fn parse_vri1(raw: &[u8]) -> Result<Self, CoreError> {
+        if raw.len() < 12 {
+            return Err(CoreError::Other("truncated VRI1 header".to_string()));
+        }
+        let num_vectors = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        let dim = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let expected_floats = num_vectors
+            .checked_mul(dim)
+            .ok_or_else(|| CoreError::Other("VRI1 dimensions overflow".to_string()))?;
+        let expected_bytes = expected_floats
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(12))
+            .ok_or_else(|| CoreError::Other("VRI1 byte size overflow".to_string()))?;
+        if raw.len() != expected_bytes {
+            return Err(CoreError::Other(format!(
+                "VRI1 payload size mismatch: expected {expected_bytes} bytes, got {}",
+                raw.len()
+            )));
+        }
+        let mut vectors = Vec::with_capacity(expected_floats);
+        for chunk in raw[12..].as_chunks::<4>().0 {
+            vectors.push(f32::from_le_bytes(*chunk));
+        }
+        Self::from_vectors(vectors, dim)
+    }
+
+    fn parse_npy(raw: &[u8]) -> Result<Self, CoreError> {
+        if raw.len() < 10 {
+            return Err(CoreError::Other("truncated .npy header".to_string()));
+        }
+        let major = raw[6];
+        let (header_len, header_start) = match major {
+            1 => (u16::from_le_bytes([raw[8], raw[9]]) as usize, 10usize),
+            2 => {
+                if raw.len() < 12 {
+                    return Err(CoreError::Other("truncated .npy v2 header".to_string()));
+                }
+                (
+                    u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize,
+                    12usize,
+                )
+            }
+            other => {
+                return Err(CoreError::Other(format!(
+                    "unsupported .npy major version {other} (expected 1 or 2)"
+                )));
+            }
+        };
+        let data_start = header_start
+            .checked_add(header_len)
+            .ok_or_else(|| CoreError::Other(".npy header length overflow".to_string()))?;
+        if data_start > raw.len() {
+            return Err(CoreError::Other("truncated .npy header dict".to_string()));
+        }
+        let header = std::str::from_utf8(&raw[header_start..data_start])
+            .map_err(|_| CoreError::Other("non-UTF8 .npy header".to_string()))?;
+        if !header.contains("'<f4'") && !header.contains("\"<f4\"") && !header.contains("'f4'") {
+            return Err(CoreError::Other(
+                ".npy index must use little-endian float32 ('<f4') dtype".to_string(),
+            ));
+        }
+        if header.contains("fortran_order': True") || header.contains("fortran_order\": True") {
+            return Err(CoreError::Other(
+                ".npy index must be C-contiguous (fortran_order: False)".to_string(),
+            ));
+        }
+        let shape_pos = header
+            .find("shape")
+            .ok_or_else(|| CoreError::Other("missing shape in .npy header".to_string()))?;
+        let after_shape = &header[shape_pos..];
+        let open_paren = after_shape
+            .find('(')
+            .ok_or_else(|| CoreError::Other("malformed shape tuple in .npy header".to_string()))?;
+        let close_paren = after_shape[open_paren..]
+            .find(')')
+            .ok_or_else(|| CoreError::Other("unclosed shape tuple in .npy header".to_string()))?;
+        let dims: Vec<usize> = after_shape[open_paren + 1..open_paren + close_paren]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| CoreError::Other(format!("invalid .npy shape dim '{s}'")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if dims.len() != 2 {
+            return Err(CoreError::Other(format!(
+                ".npy index must be 2-D [N, D], got {}D",
+                dims.len()
+            )));
+        }
+        let (num_vectors, dim) = (dims[0], dims[1]);
+        let expected_floats = num_vectors
+            .checked_mul(dim)
+            .ok_or_else(|| CoreError::Other(".npy dimensions overflow".to_string()))?;
+        let payload = &raw[data_start..];
+        if payload.len() != expected_floats.saturating_mul(4) {
+            return Err(CoreError::Other(format!(
+                ".npy payload size mismatch: expected {} bytes, got {}",
+                expected_floats.saturating_mul(4),
+                payload.len()
+            )));
+        }
+        let mut vectors = Vec::with_capacity(expected_floats);
+        for chunk in payload.as_chunks::<4>().0 {
+            vectors.push(f32::from_le_bytes(*chunk));
+        }
+        Self::from_vectors(vectors, dim)
+    }
+
+    /// Blend `[num_frames, dim]` ContentVec features in-place with canonical RVC v2 k-NN
+    /// inverse-squared-distance-weighted nearest neighbors (`k = 8`).
+    pub fn blend_features_in_place(
+        &self,
+        features: &mut [f32],
+        dim: usize,
+        index_rate: f32,
+        top_k: usize,
+    ) -> Result<(), CoreError> {
+        if dim != self.dim {
+            return Err(CoreError::Other(format!(
+                "RVC feature index dim mismatch: index has {}D, ContentVec produced {}D",
+                self.dim, dim
+            )));
+        }
+        if !features.len().is_multiple_of(dim) {
+            return Err(CoreError::Other(format!(
+                "ContentVec feature slice length {} is not a multiple of dim {dim}",
+                features.len()
+            )));
+        }
+        let alpha = if index_rate.is_finite() {
+            index_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if alpha <= 1e-4 || features.is_empty() {
+            return Ok(());
+        }
+        let k = top_k.clamp(1, RVC_INDEX_DEFAULT_K).min(self.num_vectors);
+        let num_frames = features.len() / dim;
+        let threads = if num_frames >= 16 && self.num_vectors >= 256 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(num_frames / 8)
+                .max(1)
+        } else {
+            1
+        };
+
+        if threads <= 1 {
+            self.blend_frame_slice(features, alpha, k);
+        } else {
+            let frames_per_chunk = num_frames.div_ceil(threads);
+            let floats_per_chunk = frames_per_chunk * dim;
+            std::thread::scope(|scope| {
+                for chunk in features.chunks_mut(floats_per_chunk) {
+                    scope.spawn(move || {
+                        self.blend_frame_slice(chunk, alpha, k);
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn blend_frame_slice(&self, slice: &mut [f32], alpha: f32, k: usize) {
+        let dim = self.dim;
+        let inv_alpha = 1.0 - alpha;
+        let mut best = [(f32::INFINITY, 0usize); RVC_INDEX_DEFAULT_K];
+        let mut retrieved = vec![0.0_f32; dim];
+
+        for frame in slice.chunks_exact_mut(dim) {
+            let mut q_norm = 0.0_f32;
+            for x in frame.iter_mut() {
+                if !x.is_finite() {
+                    *x = 0.0;
+                }
+                q_norm += *x * *x;
+            }
+            for slot in &mut best[..k] {
+                *slot = (f32::INFINITY, 0);
+            }
+            let mut worst_dist = f32::INFINITY;
+            let mut worst_pos = 0usize;
+
+            for (vec_idx, (&v_norm, v_row)) in self
+                .sq_norms
+                .iter()
+                .zip(self.vectors.chunks_exact(dim))
+                .enumerate()
+            {
+                let mut dot = 0.0_f32;
+                for i in 0..dim {
+                    dot += frame[i] * v_row[i];
+                }
+                let dist = (q_norm + v_norm - 2.0 * dot).max(0.0);
+                if dist < worst_dist {
+                    best[worst_pos] = (dist, vec_idx);
+                    worst_dist = best[0].0;
+                    worst_pos = 0;
+                    for (j, &(d, _)) in best[..k].iter().enumerate().skip(1) {
+                        if d > worst_dist {
+                            worst_dist = d;
+                            worst_pos = j;
+                        }
+                    }
+                }
+            }
+
+            // Canonical RVC v2 inverse-squared-distance weighting: w_j = (1 / max(d_j, 1e-6))^2.
+            let mut weights = [0.0_f32; RVC_INDEX_DEFAULT_K];
+            let mut w_sum = 0.0_f32;
+            for j in 0..k {
+                let d = best[j].0.max(1e-6);
+                let inv = 1.0 / d;
+                let w = inv * inv;
+                weights[j] = w;
+                w_sum += w;
+            }
+            if !w_sum.is_finite() || w_sum <= 0.0 {
+                continue;
+            }
+            retrieved.fill(0.0);
+            for j in 0..k {
+                let w = weights[j] / w_sum;
+                let v_row = &self.vectors[best[j].1 * dim..(best[j].1 + 1) * dim];
+                for i in 0..dim {
+                    retrieved[i] += w * v_row[i];
+                }
+            }
+            for i in 0..dim {
+                frame[i] = inv_alpha * frame[i] + alpha * retrieved[i];
+            }
+        }
     }
 }
 
@@ -1418,6 +1834,27 @@ mod runtime {
 
         let env = get_or_init_ort_env(cfg)?;
         let (mut cv_session, _cv_ep) = build_session(&env, Path::new(contentvec_path), cfg)?;
+        let effective_index_rate = req
+            .index_rate
+            .unwrap_or(cfg.rvc_index_rate);
+        let effective_index_rate = if effective_index_rate.is_finite() {
+            effective_index_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let feature_index = if effective_index_rate > 1e-4 {
+            let idx_path = req
+                .rvc_index_path
+                .map(Path::to_path_buf)
+                .or_else(|| cfg.rvc_index_path.as_deref().map(PathBuf::from));
+            if let Some(p) = idx_path {
+                Some(RvcFeatureIndex::load(&p)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut rmvpe_session = if req.f0_override_10ms.is_none() {
             let rmvpe_path = cfg.rmvpe_model_path.as_deref().ok_or_else(|| {
                 CoreError::ModelNotFound("local_onnx.rmvpe_model_path is not configured".to_string())
@@ -1440,8 +1877,16 @@ mod runtime {
 
         for win in &windows {
             let chunk_16k_slice = &mono_16k[win.start_16k..win.end_16k];
-            let (cv_feats, cv_frames, hidden_dim) =
+            let (mut cv_feats, cv_frames, hidden_dim) =
                 run_contentvec_session(&mut cv_session, chunk_16k_slice)?;
+            if let Some(ref idx) = feature_index {
+                idx.blend_features_in_place(
+                    &mut cv_feats,
+                    hidden_dim,
+                    effective_index_rate,
+                    RVC_INDEX_DEFAULT_K,
+                )?;
+            }
             let rvc_frames = cv_frames.saturating_mul(2).max(1);
             let phone_flat = upsample_contentvec_2x(&cv_feats, cv_frames, hidden_dim, rvc_frames);
             drop(cv_feats);
@@ -1890,5 +2335,86 @@ mod tests {
             max_err < 1e-5,
             "expected <1e-5 reconstruction on short-tail track, got max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn rvc_feature_index_vri1_and_npy_roundtrip_and_knn_blending() {
+        let tmp = std::env::temp_dir().join(format!("veora_vri1_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build a 3-vector 4-D feature bank where vector 0 = [1,0,0,0], vector 1 = [0,1,0,0], vector 2 = [0,0,1,0].
+        let bank = vec![
+            1.0_f32, 0.0, 0.0, 0.0, // v0
+            0.0, 1.0, 0.0, 0.0,     // v1
+            0.0, 0.0, 1.0, 0.0,     // v2
+        ];
+        let idx = RvcFeatureIndex::from_vectors(bank.clone(), 4).unwrap();
+        assert_eq!(idx.num_vectors(), 3);
+        assert_eq!(idx.dim(), 4);
+
+        // 1) Roundtrip .veora_index (VRI1)
+        let vri_path = tmp.join("singer.veora_index");
+        idx.save_veora_index(&vri_path).unwrap();
+        let loaded_vri = RvcFeatureIndex::load(&vri_path).unwrap();
+        assert_eq!(loaded_vri.num_vectors(), 3);
+        assert_eq!(loaded_vri.dim(), 4);
+
+        // 2) Load NumPy .npy v1.0 2D float32 C-order matrix
+        let header_dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (3, 4), }\n";
+        let mut npy_bytes = Vec::new();
+        npy_bytes.extend_from_slice(NPY_MAGIC);
+        npy_bytes.push(1);
+        npy_bytes.push(0);
+        npy_bytes.extend_from_slice(&(header_dict.len() as u16).to_le_bytes());
+        npy_bytes.extend_from_slice(header_dict.as_bytes());
+        for &v in &bank {
+            npy_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let npy_path = tmp.join("singer.npy");
+        fs::write(&npy_path, &npy_bytes).unwrap();
+        let loaded_npy = RvcFeatureIndex::load(&npy_path).unwrap();
+        assert_eq!(loaded_npy.num_vectors(), 3);
+        assert_eq!(loaded_npy.dim(), 4);
+
+        // 3) Query close to v0 with index_rate=0.5 & top_k=1 blends halfway toward [1,0,0,0].
+        let mut feats = vec![0.8_f32, 0.2, 0.0, 0.0, f32::NAN, 0.9, 0.0, 0.0];
+        loaded_npy
+            .blend_features_in_place(&mut feats, 4, 0.5, 1)
+            .unwrap();
+        assert!((feats[0] - 0.9).abs() < 1e-5);
+        assert!((feats[1] - 0.1).abs() < 1e-5);
+        // Frame 1 had NaN at dim 0 (sanitized to 0.0), nearest neighbor is v1 = [0,1,0,0].
+        assert!(feats.iter().all(|v| v.is_finite()));
+        assert!((feats[5] - 0.95).abs() < 1e-5);
+
+        // 4) index_rate=0.0 is an exact no-op.
+        let before = feats.clone();
+        loaded_vri
+            .blend_features_in_place(&mut feats, 4, 0.0, 8)
+            .unwrap();
+        assert_eq!(feats, before);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rvc_feature_index_rejects_raw_faiss_and_corrupt_headers_honestly() {
+        let tmp = std::env::temp_dir().join(format!("veora_vri_err_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let faiss_path = tmp.join("added.index");
+        fs::write(&faiss_path, b"IxFI0000000000000000").unwrap();
+        let err = RvcFeatureIndex::load(&faiss_path).expect_err("raw FAISS must fail honestly");
+        assert!(err.to_string().contains("reconstruct_n"));
+
+        let bad_vri = tmp.join("corrupt.veora_index");
+        fs::write(&bad_vri, b"VRI1\x05\x00\x00\x00\x04\x00\x00\x00short").unwrap();
+        assert!(RvcFeatureIndex::load(&bad_vri).is_err());
+
+        let idx = RvcFeatureIndex::from_vectors(vec![1.0, 2.0, 3.0, 4.0], 4).unwrap();
+        let mut wrong_dim = vec![0.0_f32; 6];
+        assert!(idx.blend_features_in_place(&mut wrong_dim, 3, 0.5, 4).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -290,6 +290,8 @@ export function ThreeModeStudioDrawer({
     rmvpe_model_path: null,
     contentvec_model_path: null,
     rvc_model_path: null,
+    rvc_index_path: null,
+    rvc_index_rate: 0.5,
     execution_provider: "auto",
   });
 
@@ -484,6 +486,8 @@ export function ThreeModeStudioDrawer({
           rmvpe_model_path: s.rmvpe_model_path,
           contentvec_model_path: s.contentvec_model_path,
           rvc_model_path: s.rvc_model_path,
+          rvc_index_path: s.rvc_index_path ?? null,
+          rvc_index_rate: s.rvc_index_rate ?? 0.5,
           execution_provider: s.execution_provider,
         });
       })
@@ -496,7 +500,8 @@ export function ThreeModeStudioDrawer({
       | "separator_model_path"
       | "rmvpe_model_path"
       | "contentvec_model_path"
-      | "rvc_model_path",
+      | "rvc_model_path"
+      | "rvc_index_path",
   ) => {
     try {
       const selected = await open({
@@ -504,7 +509,9 @@ export function ThreeModeStudioDrawer({
         filters:
           field === "ort_dylib_path"
             ? [{ name: "ONNX Runtime Library", extensions: ["so", "dll", "dylib"] }]
-            : [{ name: "ONNX Checkpoint", extensions: ["onnx"] }],
+            : field === "rvc_index_path"
+              ? [{ name: "RVC Feature Index", extensions: ["veora_index", "npy"] }]
+              : [{ name: "ONNX Checkpoint", extensions: ["onnx"] }],
       });
       if (typeof selected === "string" && selected.trim()) {
         setOnnxForm((prev) => ({ ...prev, [field]: selected }));
@@ -2507,6 +2514,41 @@ export function ThreeModeStudioDrawer({
               </button>
             </div>
 
+            <div className="tm-row" style={{ gap: 6, flexWrap: "wrap" }}>
+              <input
+                type="text"
+                placeholder="可选 RVC 特征索引 (.veora_index / .npy)"
+                value={onnxForm.rvc_index_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, rvc_index_path: e.target.value || null })
+                }
+                style={{ flex: 1, minWidth: 160, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("rvc_index_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选索引
+              </button>
+              <label
+                className="mono"
+                style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10 }}
+              >
+                <span>index_rate {(onnxForm.rvc_index_rate ?? 0.5).toFixed(2)}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={onnxForm.rvc_index_rate ?? 0.5}
+                  onChange={(e) =>
+                    setOnnxForm({ ...onnxForm, rvc_index_rate: parseFloat(e.target.value) })
+                  }
+                  style={{ width: 68 }}
+                />
+              </label>
+            </div>
+
             {onnxStatus && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 10 }}>
                 <span
@@ -2544,6 +2586,13 @@ export function ThreeModeStudioDrawer({
                   style={{ color: onnxStatus.rvc_model_ready ? "#7dffb0" : "var(--ink-secondary)" }}
                 >
                   [{onnxStatus.rvc_model_ready ? "READY" : "NONE"}] RVC v2
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.rvc_index_ready ? "#38bdf8" : "var(--ink-secondary)" }}
+                >
+                  [{onnxStatus.rvc_index_ready ? "READY" : "NONE"}] Index (
+                  {(onnxStatus.rvc_index_rate ?? 0.5).toFixed(2)})
                 </span>
               </div>
             )}

@@ -1057,6 +1057,9 @@ export interface LocalOnnxStatus {
   contentvec_model_path: string | null;
   rvc_model_ready: boolean;
   rvc_model_path: string | null;
+  rvc_index_ready?: boolean;
+  rvc_index_path?: string | null;
+  rvc_index_rate?: number;
   warnings: string[];
 }
 
@@ -1067,6 +1070,8 @@ export interface ConfigureLocalOnnxPayload {
   rmvpe_model_path: string | null;
   contentvec_model_path: string | null;
   rvc_model_path: string | null;
+  rvc_index_path?: string | null;
+  rvc_index_rate?: number;
   execution_provider: LocalOnnxExecutionProvider;
 }
 

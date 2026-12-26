@@ -335,10 +335,8 @@ fn apply_surgical_patch_in_place(
                     let mut conv = convert_vocal_rvc_local_onnx(
                         &ctx_buf,
                         &LocalOnnxRvcRequest {
-                            rvc_model_path: None,
-                            semitone_shift: 0.0,
-                            speaker_id: None,
                             f0_override_10ms: Some(&sculpted_f0),
+                            ..LocalOnnxRvcRequest::default()
                         },
                         &onnx_cfg,
                     )?;
