@@ -399,6 +399,7 @@ pub fn render_master_offline(
     pass1_params.master_trim_db = 0.0;
     let first = run_pass(&pass1_params, false);
     let measured = measure_loudness(&first)?.integrated_lufs;
+    drop(first);
     let mut trim_db = if measured > -55.0 {
         (params.master_target_lufs - measured).clamp(-24.0, 14.0)
     } else {
@@ -413,6 +414,7 @@ pub fn render_master_offline(
     // Optional corrective Pass 3 if limiter compression shifted loudness by > 0.45 LU.
     let lufs2 = measure_loudness(&final_buf)?.integrated_lufs;
     if lufs2 > -55.0 && (lufs2 - params.master_target_lufs).abs() > 0.45 {
+        drop(final_buf);
         trim_db = (trim_db + (params.master_target_lufs - lufs2)).clamp(-24.0, 14.0);
         pass2_params.master_trim_db = trim_db;
         final_buf = run_pass(&pass2_params, true);
@@ -640,8 +642,16 @@ pub fn remix_vocal_with_backing_file(
         backing = resample_buffer(&backing, target_sr)?;
     }
 
-    let mut vocal_stereo = vocal.to_stereo();
-    let mut backing_stereo = backing.to_stereo();
+    let mut vocal_stereo = if vocal.num_channels() == 2 {
+        vocal
+    } else {
+        vocal.to_stereo()
+    };
+    let mut backing_stereo = if backing.num_channels() == 2 {
+        backing
+    } else {
+        backing.to_stereo()
+    };
     let frames = vocal_stereo.num_frames().max(backing_stereo.num_frames());
     vocal_stereo.resize_frames(frames);
     backing_stereo.resize_frames(frames);
@@ -686,7 +696,11 @@ pub fn remix_vocal_with_backing_file(
     params.reverb.enabled = reverb_wet > 1e-4;
     params.reverb.mix = reverb_wet;
 
-    let silence = AudioBuffer::zeros(target_sr, 2, frames)?;
+    // Zero-allocation empty harmony stem: render_master_offline reads missing frames as 0.0.
+    let silence = AudioBuffer {
+        sample_rate: target_sr,
+        channels: vec![Vec::new(), Vec::new()],
+    };
     let (mut mixed, _) = render_master_offline(
         &backing_stereo,
         &vocal_stereo,
@@ -695,6 +709,8 @@ pub fn remix_vocal_with_backing_file(
         &silence,
         &params,
     )?;
+    drop(vocal_stereo);
+    drop(backing_stereo);
 
     let qc = normalize_master_lufs_true_peak(&mut mixed, target_lufs, ceiling_dbtp)?;
 

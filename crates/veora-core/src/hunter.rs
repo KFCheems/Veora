@@ -2874,16 +2874,34 @@ const BATCH_ITEM_CHECKPOINT_FILE: &str = ".veora_item_done.json";
 struct BatchItemCheckpoint {
     song_audio_path: String,
     output_path: String,
+    #[serde(default)]
+    export_preset: Option<LoudnessPreset>,
+    #[serde(default)]
+    export_format: Option<ExportBitDepth>,
 }
 
-fn try_load_completed_batch_item(item_dir: &Path, song_audio_path: &str) -> Option<String> {
+fn try_load_completed_batch_item(
+    item_dir: &Path,
+    song_audio_path: &str,
+    export_preset: Option<LoudnessPreset>,
+    export_format: Option<ExportBitDepth>,
+) -> Option<String> {
     let ckpt_path = item_dir.join(BATCH_ITEM_CHECKPOINT_FILE);
     let raw = fs::read_to_string(&ckpt_path).ok()?;
     let ckpt: BatchItemCheckpoint = serde_json::from_str(&raw).ok()?;
-    if ckpt.song_audio_path != song_audio_path || ckpt.output_path.trim().is_empty() {
+    if ckpt.song_audio_path != song_audio_path
+        || ckpt.output_path.trim().is_empty()
+        || ckpt.export_preset != export_preset
+        || ckpt.export_format != export_format
+    {
         return None;
     }
-    let meta = fs::metadata(&ckpt.output_path).ok()?;
+    let canon_dir = fs::canonicalize(item_dir).ok()?;
+    let canon_out = fs::canonicalize(&ckpt.output_path).ok()?;
+    if !canon_out.starts_with(&canon_dir) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_out).ok()?;
     if meta.is_file() && meta.len() > 0 {
         Some(ckpt.output_path)
     } else {
@@ -2891,10 +2909,18 @@ fn try_load_completed_batch_item(item_dir: &Path, song_audio_path: &str) -> Opti
     }
 }
 
-fn write_batch_item_checkpoint(item_dir: &Path, song_audio_path: &str, output_path: &str) {
+fn write_batch_item_checkpoint(
+    item_dir: &Path,
+    song_audio_path: &str,
+    output_path: &str,
+    export_preset: Option<LoudnessPreset>,
+    export_format: Option<ExportBitDepth>,
+) {
     let ckpt = BatchItemCheckpoint {
         song_audio_path: song_audio_path.to_string(),
         output_path: output_path.to_string(),
+        export_preset,
+        export_format,
     };
     if let Ok(json) = serde_json::to_string(&ckpt) {
         let tmp_path = item_dir.join(format!("{BATCH_ITEM_CHECKPOINT_FILE}.{}.tmp", Uuid::new_v4()));
@@ -2977,9 +3003,12 @@ where
         let item_dir = root.join(format!("{:02}_{}", idx + 1, slug));
 
         if req.skip_completed {
-            if let Some(existing_output) =
-                try_load_completed_batch_item(&item_dir, &item.song_audio_path)
-            {
+            if let Some(existing_output) = try_load_completed_batch_item(
+                &item_dir,
+                &item.song_audio_path,
+                req.export_preset,
+                req.export_format,
+            ) {
                 succeeded_items += 1;
                 skipped_items += 1;
                 on_progress(&AutonomousProgressEvent {
@@ -3083,7 +3112,13 @@ where
                         .as_deref()
                         .or(outcome.master_mix_path.as_deref())
                     {
-                        write_batch_item_checkpoint(&item_dir, &item.song_audio_path, final_out);
+                        write_batch_item_checkpoint(
+                            &item_dir,
+                            &item.song_audio_path,
+                            final_out,
+                            req.export_preset,
+                            req.export_format,
+                        );
                     }
                 } else {
                     failed_items += 1;
@@ -4507,6 +4542,8 @@ exit /b 0\r\n",
             &item1_dir,
             &song1.to_string_lossy(),
             &fake_master.to_string_lossy(),
+            None,
+            None,
         );
 
         let req = BatchCoverQueueRequest {
@@ -4551,7 +4588,62 @@ exit /b 0\r\n",
 
         // If the checkpointed master file was deleted, resume must NOT blindly skip it.
         fs::remove_file(&fake_master).unwrap();
-        assert!(try_load_completed_batch_item(&item1_dir, &song1.to_string_lossy()).is_none());
+        assert!(
+            try_load_completed_batch_item(&item1_dir, &song1.to_string_lossy(), None, None)
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_batch_checkpoint_blocks_traversal_and_preset_mismatch() {
+        let tmp = std::env::temp_dir().join(format!("veora_batch_ckpt_rt_{}", Uuid::new_v4()));
+        let item_dir = tmp.join("01_song");
+        fs::create_dir_all(&item_dir).unwrap();
+        let outside_file = tmp.join("unrelated_secret.wav");
+        fs::write(&outside_file, b"RIFF_OUTSIDE_DATA").unwrap();
+        let inside_file = item_dir.join("master_export.flac");
+        fs::write(&inside_file, b"fLaC_INSIDE_DATA").unwrap();
+
+        // 1) Checkpoint pointing outside item_dir must be rejected even if the file exists.
+        write_batch_item_checkpoint(
+            &item_dir,
+            "/tmp/song.wav",
+            &outside_file.to_string_lossy(),
+            Some(LoudnessPreset::Spotify),
+            Some(ExportBitDepth::Flac24),
+        );
+        assert!(try_load_completed_batch_item(
+            &item_dir,
+            "/tmp/song.wav",
+            Some(LoudnessPreset::Spotify),
+            Some(ExportBitDepth::Flac24),
+        )
+        .is_none());
+
+        // 2) Valid inside-dir checkpoint matches exact preset/format, but rejects mismatched preset.
+        write_batch_item_checkpoint(
+            &item_dir,
+            "/tmp/song.wav",
+            &inside_file.to_string_lossy(),
+            Some(LoudnessPreset::Spotify),
+            Some(ExportBitDepth::Flac24),
+        );
+        assert!(try_load_completed_batch_item(
+            &item_dir,
+            "/tmp/song.wav",
+            Some(LoudnessPreset::Spotify),
+            Some(ExportBitDepth::Flac24),
+        )
+        .is_some());
+        assert!(try_load_completed_batch_item(
+            &item_dir,
+            "/tmp/song.wav",
+            Some(LoudnessPreset::AppleMusic),
+            Some(ExportBitDepth::Flac24),
+        )
+        .is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

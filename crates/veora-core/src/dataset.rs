@@ -212,6 +212,16 @@ pub fn evaluate_dataset_readiness(
 
     let suggested_config = if score < 75 {
         let mut tuned = current_cfg.cloned().unwrap_or_default();
+        let defaults = CurationConfig::default();
+        if !tuned.min_snr_db.is_finite() {
+            tuned.min_snr_db = defaults.min_snr_db;
+        }
+        if !tuned.min_speaker_similarity.is_finite() {
+            tuned.min_speaker_similarity = defaults.min_speaker_similarity;
+        }
+        if !tuned.min_slice_sec.is_finite() {
+            tuned.min_slice_sec = defaults.min_slice_sec;
+        }
         let mut changed = false;
         if snr < 16.0 || report.rejection_breakdown.low_snr > report.accepted_slices {
             if !tuned.dereverb_lead {
@@ -1063,5 +1073,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_readiness_gate_sanitizes_nan_inf_report_and_config() {
+        let poisoned = CurationReport {
+            total_input_files: 1,
+            total_input_sec: f32::NAN,
+            candidate_slices: 2,
+            accepted_slices: 1,
+            rejected_slices: 1,
+            accepted_duration_sec: f32::INFINITY,
+            mean_snr_db: f32::NEG_INFINITY,
+            mean_speaker_similarity: f32::NAN,
+            rejection_breakdown: Default::default(),
+            warnings: vec![],
+            slices: vec![],
+        };
+        let poisoned_cfg = CurationConfig {
+            min_snr_db: f32::NAN,
+            min_speaker_similarity: f32::INFINITY,
+            min_slice_sec: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        let res = evaluate_dataset_readiness(&poisoned, Some(&poisoned_cfg));
+        assert!(res.score <= 25);
+        assert_eq!(res.grade, DatasetReadinessGrade::NotRecommended);
+        if let Some(cfg) = res.suggested_config {
+            assert!(cfg.min_snr_db.is_finite());
+            assert!(cfg.min_speaker_similarity.is_finite());
+            assert!(cfg.min_slice_sec.is_finite());
+        }
     }
 }

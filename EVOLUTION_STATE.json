@@ -1,24 +1,26 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 43,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-26T20:50:00Z",
+  "round_count": 44,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-26T21:40:00Z",
   "baseline": {
-    "workspace_tests_passed": 119,
+    "workspace_tests_passed": 121,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 729,
+    "desktop_vite_build_ms": 741,
     "curate_114s_audio_ms": 70,
     "curate_114s_max_rss_kb": 61648,
     "curate_114s_dereverb_ms": 190,
-    "inspect_qc_214s_stereo_ms": 430,
-    "inspect_qc_214s_stereo_max_rss_kb": 110724,
-    "surgical_patch_214s_stereo_8defects_ms": 910,
-    "master_wav24_214s_stereo_ms": 840,
-    "master_wav24_214s_stereo_max_rss_kb": 76000,
-    "master_flac24_214s_stereo_ms": 980
+    "inspect_qc_214s_stereo_ms": 490,
+    "inspect_qc_214s_stereo_max_rss_kb": 128196,
+    "surgical_patch_214s_stereo_8defects_ms": 1070,
+    "master_wav24_214s_stereo_ms": 980,
+    "master_wav24_214s_stereo_max_rss_kb": 87912,
+    "master_flac24_214s_stereo_ms": 1130,
+    "remix_flac24_214s_stereo_ms": 5130,
+    "remix_flac24_214s_stereo_max_rss_kb": 435192
   },
   "completed_milestones": [
     "R1: veora-dsp::qc + veora-core::patch (vocal crack inspector & surgical Hann-crossfade window patcher)",
@@ -63,6 +65,7 @@
     "R40: Red-Team & Prune (fixed triple-overlap & self-overlapping Hann fade-ramp bug in plan_rvc_chunk_windows on short-tail tracks preserving <1e-5 unity-gain reconstruction; closed silent RMVPE->YIN-FFT fallback in patch::try_local_onnx_patch with StrictStudio fail-closed & explicit preview warnings; capped sanitize_slug to 48 chars & enforced MAX_BATCH_COVER_QUEUE_ITEMS=64 in execute_batch_cover_queue_with_progress; added bounded MAX_MODE1_SNAPSHOTS=24 retention pruning in quick_patch_vocal_window preventing multi-GB disk bloat; verified 0 TODO/FIXME, 112/112 Rust + 64/64 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 747ms, 214s inspect-qc 430ms / 110.7 MB RSS, WAV24 master 840ms / 76.0 MB RSS, FLAC24 980ms, 8-defect patch 910ms)",
     "R41: Mode 1 Backing-Context Audition & Instant Remix (added VocalBackingRemixRequest/Result & remix_vocal_with_backing_file in veora-dsp::mixer with sample-rate/stereo alignment, MasteringMixer vocal+FDN reverb+pocket-ducking bounce & verified BS.1770-4 LUFS/4x True-Peak WAV24/FLAC24 export; added CLI `veora remix --vocal --backing --output --vocal-gain-db --backing-gain-db --reverb-wet --preset --format --json`; added Tauri `remix_vocal_with_backing` IPC; upgraded Mode 1 Desktop UI with auto-handoff backing track from Mode 3, clock-locked A/B blind audition over live backing mix & one-click lossless remix master export; 116/116 Rust + 64/64 local-onnx + 4/4 Python tests, Vite 746ms)",
     "R42: Mode 2/3 Dataset Readiness Gate & Auto-Tuned Re-Curation (added DatasetReadinessGrade, DatasetReadinessReport & evaluate_dataset_readiness in veora-core::dataset with 0-100 weighted duration/SNR/purity/voicing scoring, NaN/Inf guards, recommended_epochs, actionable risks & auto-tuned CurationConfig suggestion; wired into curate_dataset_files_with_node & prune_curated_dataset_slices; surfaced in CLI `veora curate` & Desktop Mode 2 readiness gate card with one-click apply recommended epochs and one-click auto-tuned re-curation; 117/117 Rust + 65/65 local-onnx + 4/4 Python tests, Vite 732ms)",
-    "R43: Mode 3 Batch Queue Live Cancel & Resume (added atomic per-item completion checkpoint `.veora_item_done.json`, `skip_completed` resume mode & `skipped`/`skipped_items` telemetry in veora-core::hunter::execute_batch_cover_queue_with_progress; added CLI `veora batch-cover --resume`; wired shared `batch_queue_cancel`/`batch_queue_running` AtomicBools with CAS concurrency guard, RAII reset guard, window-close cancel hook & `cancel_batch_cover_queue` IPC in Tauri AppState; upgraded Desktop Mode 3 Batch Queue UI with live cancel button, one-click resume for failed/cancelled items & SKIP/CANCELLED status badges; 119/119 Rust + 66/66 local-onnx + 4/4 Python tests, Vite 729ms)"
+    "R43: Mode 3 Batch Queue Live Cancel & Resume (added atomic per-item completion checkpoint `.veora_item_done.json`, `skip_completed` resume mode & `skipped`/`skipped_items` telemetry in veora-core::hunter::execute_batch_cover_queue_with_progress; added CLI `veora batch-cover --resume`; wired shared `batch_queue_cancel`/`batch_queue_running` AtomicBools with CAS concurrency guard, RAII reset guard, window-close cancel hook & `cancel_batch_cover_queue` IPC in Tauri AppState; upgraded Desktop Mode 3 Batch Queue UI with live cancel button, one-click resume for failed/cancelled items & SKIP/CANCELLED status badges; 119/119 Rust + 66/66 local-onnx + 4/4 Python tests, Vite 729ms)",
+    "R44: Red-Team & Prune (eliminated ~368 MB transient stereo/silence peak allocations in veora-dsp::mixer render_master_offline & remix_vocal_with_backing_file via zero-alloc harmony buffer, zero-copy stereo move & early drop before Pass 2/3 and mastering/export; hardened BatchItemCheckpoint resume in hunter.rs with canonical item_dir path confinement & export_preset/format verification blocking traversal spoofing; sanitized non-finite CurationConfig thresholds in dataset::evaluate_dataset_readiness; added 2 red-team unit tests; verified 0 TODO/FIXME, 121/121 Rust + 68/68 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 741ms, 214s remix FLAC24 5.13s / 435.2 MB RSS, WAV24 master 980ms / 87.9 MB RSS, inspect-qc 490ms)"
   ]
 }
