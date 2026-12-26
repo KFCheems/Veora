@@ -656,6 +656,34 @@ export interface RegisterAssetInput {
   source_origin: string;
 }
 
+export interface UpdateAssetInput {
+  character_name?: string | null;
+  aliases?: string[] | null;
+  model_path?: string | null;
+  index_path?: string | null;
+}
+
+export interface VaultAssetHealthItem {
+  asset_id: string;
+  character_name: string;
+  model_tier: ModelTier;
+  model_path: string;
+  model_exists: boolean;
+  model_size_bytes: number;
+  model_sha256: string | null;
+  index_path: string | null;
+  index_exists: boolean | null;
+  healthy: boolean;
+  issues: string[];
+}
+
+export interface VaultHealthReport {
+  total_assets: number;
+  healthy_assets: number;
+  broken_assets: number;
+  items: VaultAssetHealthItem[];
+}
+
 export interface LocalModelCandidate {
   character_name: string;
   model_tier: ModelTier;

@@ -20,7 +20,8 @@ use veora_core::{
     HardwareStatus, LivingScene, ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig,
     NeuralNodeStatus, NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator,
     RegisterAssetInput, SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
-    VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
+    UpdateAssetInput, VaultHealthReport, VideoExportRequest, VideoExportResult, VoiceHuntPlan,
+    VoiceHuntRequest,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
@@ -1036,6 +1037,48 @@ pub fn register_character_asset(
     let card = vault.register_asset(input);
     vault.save(&state.orch.data_dir).map_err(|e| e.to_string())?;
     Ok(card)
+}
+
+#[tauri::command]
+pub async fn inspect_character_vault_health(
+    state: State<'_, AppState>,
+    compute_sha256: Option<bool>,
+) -> Result<VaultHealthReport, String> {
+    let data_dir = state.orch.data_dir.clone();
+    let do_sha = compute_sha256.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        let vault = CharacterAssetVault::load(&data_dir).map_err(|e| e.to_string())?;
+        Ok(vault.inspect_health(do_sha))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn update_character_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+    input: UpdateAssetInput,
+) -> Result<CharacterAssetCard, String> {
+    let mut vault = CharacterAssetVault::load(&state.orch.data_dir).map_err(|e| e.to_string())?;
+    let updated = vault
+        .update_asset(&asset_id, input)
+        .ok_or_else(|| format!("未找到角色资产: {asset_id}"))?;
+    vault.save(&state.orch.data_dir).map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn remove_character_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<CharacterAssetCard, String> {
+    let mut vault = CharacterAssetVault::load(&state.orch.data_dir).map_err(|e| e.to_string())?;
+    let removed = vault
+        .remove_asset(&asset_id)
+        .ok_or_else(|| format!("未找到角色资产: {asset_id}"))?;
+    vault.save(&state.orch.data_dir).map_err(|e| e.to_string())?;
+    Ok(removed)
 }
 
 #[tauri::command]

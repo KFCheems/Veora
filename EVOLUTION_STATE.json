@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 22,
+  "round_count": 23,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-25T23:39:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-26T00:55:00Z",
   "baseline": {
-    "workspace_tests_passed": 73,
+    "workspace_tests_passed": 75,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 734,
+    "desktop_vite_build_ms": 709,
     "curate_114s_audio_ms": 580,
     "inspect_qc_214s_audio_ms": 490,
     "inspect_qc_214s_max_rss_kb": 127512,
@@ -37,6 +37,7 @@
     "R19: Desktop Live Events & Neural Node Diagnostics (veora-core::neural_bridge::diagnose_neural_node end-to-end RTT/capability/0.25s synthetic /v1/separate round-trip probe, execute_autonomous_cover_with_progress live stage & epoch emitter, Tauri veora://studio-progress event stream + diagnose_neural_bridge IPC, CLI veora node diagnose, and Desktop Mode 2/3 live progress bars + one-click diagnostics matrix)",
     "R20: Red-Team & Prune (eliminated O(N) redundant full-track QC scans & track clones in batch_auto_patch_vocal_buffer_with_node via apply_surgical_patch_in_place, fixed CLI veora patch --auto-all requiring --start/--end, hardened community downloader against localhost-prefix hostname spoofing & HTTPS->HTTP/file:// redirect downgrades + RAII PartFileGuard cleanup, verified 0 TODO/FIXME and 214s 8-defect batch patch in 1.08s RTF 0.0050x)",
     "R21: Mode 1/3 Synchronized Multi-Stem Audition Player (veora-core::waveform::build_stem_audition_window bounded <=20s phase-locked Master/Vocal/Backing PCM16 bundle + peak pyramid, Tauri read_multi_stem_audition_window IPC, Web Audio API clock-locked instant solo crossfade player + interactive seek waveform in Mode 3 & auto-waveform Mode 1 handoff)",
-    "R22: Mode 2 Slice Audition & Manual Pruner (veora-core::dataset::prune_curated_dataset_slices with canonical slices_dir traversal guard, safe slices_excluded/ quarantine, atomic manifest rewrite & summary recomputation, Tauri prune_curated_slices IPC, Desktop Mode 2 per-slice Web Audio audition + mark/exclude review workflow)"
+    "R22: Mode 2 Slice Audition & Manual Pruner (veora-core::dataset::prune_curated_dataset_slices with canonical slices_dir traversal guard, safe slices_excluded/ quarantine, atomic manifest rewrite & summary recomputation, Tauri prune_curated_slices IPC, Desktop Mode 2 per-slice Web Audio audition + mark/exclude review workflow)",
+    "R23: Mode 3 Vault Health & Asset Manager (CharacterAssetVault::inspect_health streaming 64 KiB SHA-256 + .pth/.index path integrity check, update_asset alias dedup, non-destructive remove_asset, UUID-isolated atomic save, Tauri IPC & Desktop Mode 3 Vault inline edit/remove/health inspector + one-click set as Mode 1 target voice)"
   ]
 }

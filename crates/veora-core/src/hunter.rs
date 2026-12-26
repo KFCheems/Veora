@@ -92,6 +92,38 @@ pub struct RegisterAssetInput {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateAssetInput {
+    pub character_name: Option<String>,
+    pub aliases: Option<Vec<String>>,
+    pub model_path: Option<String>,
+    /// `Some("")` clears `index_path` to `None`; `Some(non_empty)` updates it; `None` leaves unchanged.
+    pub index_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultAssetHealthItem {
+    pub asset_id: String,
+    pub character_name: String,
+    pub model_tier: ModelTier,
+    pub model_path: String,
+    pub model_exists: bool,
+    pub model_size_bytes: u64,
+    pub model_sha256: Option<String>,
+    pub index_path: Option<String>,
+    pub index_exists: Option<bool>,
+    pub healthy: bool,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultHealthReport {
+    pub total_assets: usize,
+    pub healthy_assets: usize,
+    pub broken_assets: usize,
+    pub items: Vec<VaultAssetHealthItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CharacterAssetVault {
     pub version: u32,
     pub assets: Vec<CharacterAssetCard>,
@@ -364,7 +396,11 @@ impl CharacterAssetVault {
     pub fn save(&self, data_dir: &Path) -> Result<PathBuf, CoreError> {
         fs::create_dir_all(data_dir)?;
         let p = Self::vault_path(data_dir);
-        let tmp = data_dir.join(format!(".character_assets.tmp.{}", std::process::id()));
+        let tmp = data_dir.join(format!(
+            ".character_assets.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
         let bytes = serde_json::to_vec_pretty(self)?;
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, &p)?;
@@ -402,6 +438,131 @@ impl CharacterAssetVault {
         self.assets.push(card.clone());
         card
     }
+
+    /// Update metadata (character name, aliases, model/index path) for an existing Vault asset.
+    pub fn update_asset(
+        &mut self,
+        asset_id: &str,
+        input: UpdateAssetInput,
+    ) -> Option<CharacterAssetCard> {
+        let card = self.assets.iter_mut().find(|a| a.asset_id == asset_id)?;
+        if let Some(name) = input.character_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                card.character_name = trimmed.to_string();
+            }
+        }
+        if let Some(aliases) = input.aliases {
+            let mut seen = HashSet::new();
+            card.aliases = aliases
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && seen.insert(s.to_ascii_lowercase()))
+                .collect();
+        }
+        if let Some(model_path) = input.model_path {
+            let trimmed = model_path.trim();
+            if !trimmed.is_empty() {
+                card.model_path = trimmed.to_string();
+            }
+        }
+        if let Some(index_path) = input.index_path {
+            let trimmed = index_path.trim();
+            card.index_path = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        Some(card.clone())
+    }
+
+    /// Remove an asset entry from the Vault registry without touching or deleting model files on disk.
+    pub fn remove_asset(&mut self, asset_id: &str) -> Option<CharacterAssetCard> {
+        let pos = self.assets.iter().position(|a| a.asset_id == asset_id)?;
+        Some(self.assets.remove(pos))
+    }
+
+    /// Inspect every registered asset's local `.pth`/`.index`/`.vvoice` path integrity, file size,
+    /// and optional streaming SHA-256 fingerprint (64 KiB fixed stack buffer).
+    pub fn inspect_health(&self, compute_sha256: bool) -> VaultHealthReport {
+        let mut items = Vec::with_capacity(self.assets.len());
+        let mut healthy_assets = 0usize;
+        for card in &self.assets {
+            let model_p = Path::new(&card.model_path);
+            let mut issues = Vec::new();
+            let (model_exists, model_size_bytes) = match fs::metadata(model_p) {
+                Ok(meta) if meta.is_file() => (true, meta.len()),
+                _ => {
+                    issues.push(format!("模型文件缺失或不可读: {}", card.model_path));
+                    (false, 0)
+                }
+            };
+            if model_exists && model_size_bytes == 0 {
+                issues.push("模型文件为空 (0 bytes)".to_string());
+            }
+            let model_sha256 = if compute_sha256 && model_exists {
+                match compute_file_sha256_hex(model_p) {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        issues.push(format!("SHA-256 校验失败: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let index_exists = card.index_path.as_ref().map(|idx| {
+                let ok = Path::new(idx).is_file();
+                if !ok {
+                    issues.push(format!("FAISS .index 文件缺失: {idx}"));
+                }
+                ok
+            });
+            let healthy = model_exists
+                && model_size_bytes > 0
+                && index_exists.unwrap_or(true)
+                && issues.is_empty();
+            if healthy {
+                healthy_assets += 1;
+            }
+            items.push(VaultAssetHealthItem {
+                asset_id: card.asset_id.clone(),
+                character_name: card.character_name.clone(),
+                model_tier: card.model_tier,
+                model_path: card.model_path.clone(),
+                model_exists,
+                model_size_bytes,
+                model_sha256,
+                index_path: card.index_path.clone(),
+                index_exists,
+                healthy,
+                issues,
+            });
+        }
+        let total_assets = items.len();
+        VaultHealthReport {
+            total_assets,
+            healthy_assets,
+            broken_assets: total_assets.saturating_sub(healthy_assets),
+            items,
+        }
+    }
+}
+
+fn compute_file_sha256_hex(path: &Path) -> Result<String, CoreError> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn scan_models_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -3448,6 +3609,131 @@ exit /b 0\r\n",
                 w[1].progress
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vault_health_inspect_update_and_remove_lifecycle() {
+        let tmp = std::env::temp_dir().join(format!("veora_vault_mgr_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let pth = tmp.join("kokoro_48k.pth");
+        let idx = tmp.join("kokoro_48k.index");
+        fs::write(&pth, b"VEORA_RVC_V2_MOCK_WEIGHTS_48K").unwrap();
+        fs::write(&idx, b"FAISS_IDX_DATA").unwrap();
+
+        let mut vault = CharacterAssetVault::load(&tmp).unwrap();
+        let card = vault.register_asset(RegisterAssetInput {
+            character_name: "弦卷心".to_string(),
+            aliases: vec!["Kokoro".to_string()],
+            model_tier: ModelTier::StudioRvcV2,
+            model_path: pth.to_string_lossy().into_owned(),
+            index_path: Some(idx.to_string_lossy().into_owned()),
+            sample_preview_path: None,
+            source_origin: "unit-test".to_string(),
+        });
+        vault.save(&tmp).unwrap();
+
+        let health = vault.inspect_health(true);
+        assert_eq!(health.total_assets, 1);
+        assert_eq!(health.healthy_assets, 1);
+        assert_eq!(health.broken_assets, 0);
+        let item = &health.items[0];
+        assert!(item.healthy);
+        assert!(item.model_exists);
+        assert_eq!(item.index_exists, Some(true));
+        assert_eq!(item.model_size_bytes, 29);
+        assert_eq!(item.model_sha256.as_deref().map(str::len), Some(64));
+
+        // Update name & deduplicate aliases cleanly.
+        let updated = vault
+            .update_asset(
+                &card.asset_id,
+                UpdateAssetInput {
+                    character_name: Some("  弦卷心 (48k)  ".to_string()),
+                    aliases: Some(vec![
+                        "Kokoro".to_string(),
+                        "kokoro".to_string(),
+                        " 心心 ".to_string(),
+                        "".to_string(),
+                    ]),
+                    model_path: None,
+                    index_path: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.character_name, "弦卷心 (48k)");
+        assert_eq!(updated.aliases, vec!["Kokoro".to_string(), "心心".to_string()]);
+
+        // Remove .index on disk -> health inspector must detect broken index immediately.
+        fs::remove_file(&idx).unwrap();
+        let broken = vault.inspect_health(false);
+        assert_eq!(broken.healthy_assets, 0);
+        assert_eq!(broken.broken_assets, 1);
+        assert!(!broken.items[0].healthy);
+        assert_eq!(broken.items[0].index_exists, Some(false));
+        assert!(!broken.items[0].issues.is_empty());
+
+        // Clear index_path via empty string -> asset recovers to healthy.
+        vault
+            .update_asset(
+                &card.asset_id,
+                UpdateAssetInput {
+                    index_path: Some("".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let recovered = vault.inspect_health(false);
+        assert_eq!(recovered.healthy_assets, 1);
+        assert_eq!(recovered.items[0].index_path, None);
+
+        // Remove from Vault registry must NEVER delete the underlying .pth file on disk.
+        let removed = vault.remove_asset(&card.asset_id).unwrap();
+        assert_eq!(removed.asset_id, card.asset_id);
+        vault.save(&tmp).unwrap();
+        let reloaded = CharacterAssetVault::load(&tmp).unwrap();
+        assert!(reloaded.assets.is_empty());
+        assert!(pth.is_file(), "remove_asset must never delete model files on disk");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vault_health_flags_missing_and_zero_byte_models() {
+        let tmp = std::env::temp_dir().join(format!("veora_vault_zero_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let empty_pth = tmp.join("empty.pth");
+        fs::write(&empty_pth, b"").unwrap();
+
+        let mut vault = CharacterAssetVault::default();
+        vault.register_asset(RegisterAssetInput {
+            character_name: "EmptyModel".to_string(),
+            aliases: vec![],
+            model_tier: ModelTier::StudioRvcV2,
+            model_path: empty_pth.to_string_lossy().into_owned(),
+            index_path: None,
+            sample_preview_path: None,
+            source_origin: "unit-test".to_string(),
+        });
+        vault.register_asset(RegisterAssetInput {
+            character_name: "MissingModel".to_string(),
+            aliases: vec![],
+            model_tier: ModelTier::StudioRvcV2,
+            model_path: tmp.join("does_not_exist.pth").to_string_lossy().into_owned(),
+            index_path: None,
+            sample_preview_path: None,
+            source_origin: "unit-test".to_string(),
+        });
+
+        let report = vault.inspect_health(true);
+        assert_eq!(report.total_assets, 2);
+        assert_eq!(report.healthy_assets, 0);
+        assert_eq!(report.broken_assets, 2);
+        assert!(report.items[0].model_exists);
+        assert!(!report.items[0].healthy);
+        assert!(!report.items[1].model_exists);
+        assert_eq!(report.items[1].model_sha256, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -35,6 +35,7 @@ import type {
   BatchAutoPatchResult,
   SurgicalPatchResult,
   TrainPollOutcome,
+  VaultHealthReport,
   VocalDefect,
   VocalQualityReport,
   AutonomousCoverOutcome,
@@ -179,6 +180,13 @@ export function ThreeModeStudioDrawer({
     backing: AudioBuffer | null;
   }>({ master: null, vocal: null, backing: null });
   const [vaultAssets, setVaultAssets] = useState<CharacterAssetCard[]>([]);
+  const [vaultHealth, setVaultHealth] = useState<VaultHealthReport | null>(null);
+  const [vaultHealthBusy, setVaultHealthBusy] = useState(false);
+  const [editingAssetId, setEditingAssetId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editAliases, setEditAliases] = useState("");
+  const [editIndexPath, setEditIndexPath] = useState("");
+  const [vaultActionBusy, setVaultActionBusy] = useState(false);
   const [regName, setRegName] = useState("");
   const [regAliases, setRegAliases] = useState("");
   const [regModelPath, setRegModelPath] = useState("");
@@ -1077,6 +1085,112 @@ export function ThreeModeStudioDrawer({
     } catch (e) {
       onToast(`入库失败: ${e}`, true);
     }
+  };
+
+  const runVaultHealthCheck = async () => {
+    setVaultHealthBusy(true);
+    try {
+      const report = await invoke<VaultHealthReport>("inspect_character_vault_health", {
+        computeSha256: true,
+      });
+      setVaultHealth(report);
+      onToast(
+        report.broken_assets === 0
+          ? `资产库巡检全绿：${report.healthy_assets}/${report.total_assets} 个音模路径与 SHA-256 正常`
+          : `资产库巡检发现 ${report.broken_assets} 个异常音模，请检查缺失路径`,
+        report.broken_assets > 0
+      );
+    } catch (e) {
+      onToast(`资产库巡检失败: ${e}`, true);
+    } finally {
+      setVaultHealthBusy(false);
+    }
+  };
+
+  const startEditVaultAsset = (a: CharacterAssetCard) => {
+    setEditingAssetId(a.asset_id);
+    setEditName(a.character_name);
+    setEditAliases(a.aliases.join(", "));
+    setEditIndexPath(a.index_path ?? "");
+  };
+
+  const saveEditVaultAsset = async (assetId: string) => {
+    if (!editName.trim()) {
+      onToast("角色名不能为空", true);
+      return;
+    }
+    setVaultActionBusy(true);
+    try {
+      const aliases = editAliases
+        .split(/[,，/]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await invoke<CharacterAssetCard>("update_character_asset", {
+        assetId,
+        input: {
+          character_name: editName.trim(),
+          aliases,
+          index_path: editIndexPath.trim(),
+        },
+      });
+      setEditingAssetId(null);
+      refreshVault();
+      onToast("角色资产元数据已更新");
+    } catch (e) {
+      onToast(`更新角色资产失败: ${e}`, true);
+    } finally {
+      setVaultActionBusy(false);
+    }
+  };
+
+  const removeVaultAsset = async (a: CharacterAssetCard) => {
+    setVaultActionBusy(true);
+    try {
+      await invoke<CharacterAssetCard>("remove_character_asset", {
+        assetId: a.asset_id,
+      });
+      if (editingAssetId === a.asset_id) {
+        setEditingAssetId(null);
+      }
+      setVaultHealth((prev) => {
+        if (!prev) return null;
+        const items = prev.items.filter((i) => i.asset_id !== a.asset_id);
+        const healthy_assets = items.filter((i) => i.healthy).length;
+        return {
+          total_assets: items.length,
+          healthy_assets,
+          broken_assets: items.length - healthy_assets,
+          items,
+        };
+      });
+      refreshVault();
+      onToast(`已从资产库移除「${a.character_name}」（本地模型文件未删除）`);
+    } catch (e) {
+      onToast(`移除角色资产失败: ${e}`, true);
+    } finally {
+      setVaultActionBusy(false);
+    }
+  };
+
+  const useVaultAssetInMode1 = (a: CharacterAssetCard) => {
+    if (a.model_tier === "preview_vvoice") {
+      setCapsulePath(a.model_path);
+      setPatchReq((prev) => ({
+        ...prev,
+        resynth_with_voice: true,
+        neural_model_path: null,
+        neural_index_path: null,
+      }));
+    } else {
+      setPatchReq((prev) => ({
+        ...prev,
+        resynth_with_voice: true,
+        neural_model_path: a.model_path,
+        neural_index_path: a.index_path ?? null,
+      }));
+    }
+    setTab("qc_patch");
+    onToast(`已将「${a.character_name}」设为 Mode 1 局部重绘目标音色`);
   };
 
   return (
@@ -2354,24 +2468,174 @@ export function ThreeModeStudioDrawer({
             <div className="tm-card">
               <div className="lab-section-title">
                 <span>本地角色音模资产库 (CharacterAssetVault)</span>
-                <span className="mono">{vaultAssets.length} 个角色</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {vaultHealth && (
+                    <span
+                      className={`tm-badge ${vaultHealth.broken_assets === 0 ? "neon" : ""}`}
+                      style={{
+                        color: vaultHealth.broken_assets === 0 ? "#7dffb0" : "#f87171",
+                      }}
+                    >
+                      健康 {vaultHealth.healthy_assets}/{vaultHealth.total_assets}
+                    </span>
+                  )}
+                  <span className="mono">{vaultAssets.length} 个角色</span>
+                  {vaultAssets.length > 0 && (
+                    <button
+                      onClick={runVaultHealthCheck}
+                      disabled={vaultHealthBusy}
+                      style={{ fontSize: 10.5, padding: "2px 7px" }}
+                    >
+                      {vaultHealthBusy ? "校验中..." : "巡检 SHA-256"}
+                    </button>
+                  )}
+                </div>
               </div>
               {vaultAssets.length > 0 ? (
-                <div className="tm-list" style={{ maxHeight: 140 }}>
-                  {vaultAssets.map((a) => (
-                    <div key={a.asset_id} className="tm-list-item">
-                      <div>
-                        <strong>{a.character_name}</strong>{" "}
-                        <span className="tm-badge">{a.model_tier}</span>
-                        <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
-                          {a.model_path}
+                <div className="tm-list" style={{ maxHeight: 220 }}>
+                  {vaultAssets.map((a) => {
+                    const h = vaultHealth?.items.find((it) => it.asset_id === a.asset_id);
+                    const isEditing = editingAssetId === a.asset_id;
+                    return (
+                      <div
+                        key={a.asset_id}
+                        className="tm-list-item"
+                        style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "flex-start",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                              <strong>{a.character_name}</strong>
+                              <span className="tm-badge">{a.model_tier}</span>
+                              {h && (
+                                <span
+                                  className="tm-badge"
+                                  style={{
+                                    color: h.healthy ? "#7dffb0" : "#f87171",
+                                  }}
+                                >
+                                  {h.healthy ? "健康" : "异常"}
+                                </span>
+                              )}
+                              {a.aliases.length > 0 && (
+                                <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                                  ({a.aliases.join(" / ")})
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className="mono"
+                              style={{
+                                fontSize: 10,
+                                color: "var(--ink-secondary)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={a.model_path}
+                            >
+                              {a.model_path}
+                            </div>
+                            {h && (
+                              <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-muted)" }}>
+                                {h.model_exists
+                                  ? `${(h.model_size_bytes / 1048576).toFixed(2)} MB`
+                                  : "文件缺失"}
+                                {h.model_sha256 ? ` · sha256:${h.model_sha256.slice(0, 12)}` : ""}
+                                {h.index_path
+                                  ? ` · index:${h.index_exists ? "OK" : "缺失"}`
+                                  : ""}
+                              </div>
+                            )}
+                            {h && h.issues.length > 0 && (
+                              <div style={{ fontSize: 10, color: "#f87171", marginTop: 2 }}>
+                                {h.issues.join("；")}
+                              </div>
+                            )}
+                          </div>
+                          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                            <button
+                              onClick={() => useVaultAssetInMode1(a)}
+                              disabled={vaultActionBusy}
+                              style={{ fontSize: 10, padding: "2px 6px", color: "#22d3ee" }}
+                              title="设为 Mode 1 破音局部神经重绘的目标音色"
+                            >
+                              设为 M1 音色
+                            </button>
+                            <button
+                              onClick={() =>
+                                isEditing ? setEditingAssetId(null) : startEditVaultAsset(a)
+                              }
+                              disabled={vaultActionBusy}
+                              style={{ fontSize: 10, padding: "2px 6px" }}
+                            >
+                              {isEditing ? "取消" : "编辑"}
+                            </button>
+                            <button
+                              onClick={() => removeVaultAsset(a)}
+                              disabled={vaultActionBusy}
+                              style={{ fontSize: 10, padding: "2px 6px", color: "#f87171" }}
+                              title="仅从资产库清单移除，不会删除硬盘上的本地模型文件"
+                            >
+                              移除
+                            </button>
+                          </div>
                         </div>
+                        {isEditing && (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 4,
+                              paddingTop: 4,
+                              borderTop: "1px dashed var(--border-subtle)",
+                            }}
+                          >
+                            <div className="tm-grid-2">
+                              <input
+                                type="text"
+                                value={editName}
+                                onChange={(e) => setEditName(e.target.value)}
+                                placeholder="角色名"
+                                style={{ padding: "3px 6px", fontSize: 11 }}
+                              />
+                              <input
+                                type="text"
+                                value={editAliases}
+                                onChange={(e) => setEditAliases(e.target.value)}
+                                placeholder="别名（逗号分隔）"
+                                style={{ padding: "3px 6px", fontSize: 11 }}
+                              />
+                            </div>
+                            <div className="tm-row">
+                              <input
+                                type="text"
+                                value={editIndexPath}
+                                onChange={(e) => setEditIndexPath(e.target.value)}
+                                placeholder="可选 FAISS .index 路径（留空清除）"
+                                style={{ flex: 1, padding: "3px 6px", fontSize: 11 }}
+                              />
+                              <button
+                                className="cta-cyan"
+                                onClick={() => saveEditVaultAsset(a.asset_id)}
+                                disabled={vaultActionBusy}
+                                style={{ fontSize: 10.5, padding: "2px 8px" }}
+                              >
+                                保存
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
-                      <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                        {a.aliases.join(" / ")}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>

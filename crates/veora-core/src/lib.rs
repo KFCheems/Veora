@@ -37,7 +37,8 @@ pub use hunter::{
     AutonomousStageStatus, AutonomousStepReport, CharacterAssetCard, CharacterAssetVault,
     CommunityDownloadOutcome, CommunityDownloadRequest, CommunityModelCandidate, CoverIntent,
     HuntTier, LocalModelCandidate, ModelTier, PublicSourcingConfig, PublicSourcingOutcome,
-    RegisterAssetInput, SourcingQuerySpec, VoiceHuntPlan, VoiceHuntRequest,
+    RegisterAssetInput, SourcingQuerySpec, UpdateAssetInput, VaultAssetHealthItem,
+    VaultHealthReport, VoiceHuntPlan, VoiceHuntRequest,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

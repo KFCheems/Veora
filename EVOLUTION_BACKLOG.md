@@ -24,5 +24,5 @@
 - [x] **[Red-Team / Prune] Round 20 红队压测与瘦身剪枝轮**：审查批量重绘内存峰值、社区下载路径穿越与磁盘配额隔离、全链路 RTF/RSS 复测与死代码零容忍审计。 — Round 20
 - [x] **[Mode 1/3 Multi-Stem Audition Player] 成品母带与分离人声/伴奏同步多轨试听器**：在桌面端 Mode 3 执行战报接入 Web Audio API 同步多轨切换（母带 / 翻唱干声 / 原曲伴奏即时独奏对比），一键无缝转交 Mode 1 局部精修。 — Round 21
 - [x] **[Mode 2 Slice Audition & Manual Pruner] 声纹提纯切片试听与人工复核剔除器**：在桌面端 Mode 2 提纯战报展示保留切片明细、支持单条片段即时试听与人工剔除重导出，在提交远程 GPU `/v1/train` 炼丹前实现 100% 人工把关。 — Round 22
-- [ ] **[Mode 3 Vault Health & Asset Manager] 角色资产库完整性巡检与全生命周期管理**：为 `CharacterAssetVault` 增加删除/编辑别名/校验本地 `.pth` 与 `.index` 路径存活及 SHA-256 指纹的后端与桌面端 UI，并支持一键设为 Mode 1 局部重绘目标音色。
+- [x] **[Mode 3 Vault Health & Asset Manager] 角色资产库完整性巡检与全生命周期管理**：为 `CharacterAssetVault` 增加删除/编辑别名/校验本地 `.pth` 与 `.index` 路径存活及 SHA-256 指纹的后端与桌面端 UI，并支持一键设为 Mode 1 局部重绘目标音色。 — Round 23
 - [ ] **[Red-Team / Prune] Round 24 红队压测与瘦身剪枝轮**：审查多轨音频解码内存峰值、切片复核路径安全与 Vault 原子持久化一致性，全链路 RTF/RSS 复测与死代码零容忍审计。
