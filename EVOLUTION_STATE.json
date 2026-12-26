@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 25,
+  "round_count": 26,
   "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-26T03:18:00Z",
+  "last_updated_utc": "2026-12-26T03:50:00Z",
   "baseline": {
-    "workspace_tests_passed": 78,
+    "workspace_tests_passed": 80,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 716,
+    "desktop_vite_build_ms": 729,
     "curate_114s_audio_ms": 480,
     "inspect_qc_214s_audio_ms": 440,
     "inspect_qc_214s_max_rss_kb": 127944,
@@ -40,6 +40,7 @@
     "R22: Mode 2 Slice Audition & Manual Pruner (veora-core::dataset::prune_curated_dataset_slices with canonical slices_dir traversal guard, safe slices_excluded/ quarantine, atomic manifest rewrite & summary recomputation, Tauri prune_curated_slices IPC, Desktop Mode 2 per-slice Web Audio audition + mark/exclude review workflow)",
     "R23: Mode 3 Vault Health & Asset Manager (CharacterAssetVault::inspect_health streaming 64 KiB SHA-256 + .pth/.index path integrity check, update_asset alias dedup, non-destructive remove_asset, UUID-isolated atomic save, Tauri IPC & Desktop Mode 3 Vault inline edit/remove/health inspector + one-click set as Mode 1 target voice)",
     "R24: Red-Team & Prune (eliminated 3x simultaneous full-track decode RSS spike in read_multi_stem_audition_window via sequential build_stem_audition_window_from_paths cutting peak RAM ~67%, replaced O(N*M) fs::canonicalize loop in prune_curated_dataset_slices with O(N+M) HashMap + UUID-isolated atomic manifest rewrite with error cleanup, hardened CharacterAssetVault::save temp cleanup on failure, verified 0 TODO/FIXME and 214s inspect-qc 440ms / 214s 8-defect patch 940ms / curate 480ms)",
-    "R25: Mastering QC — BS.1770-4 LUFS & 4x True-Peak Normalization (veora-dsp::mixer::{MasteringQcReport, normalize_master_lufs_true_peak, match_patch_loudness_and_true_peak}, wired Mode 1 surgical patch loudness-matching & <= -1.0 dBTP ceiling to eliminate splice volume jumps, wired Mode 3 master mixdown to verified -14.0 LUFS / <= -1.0 dBTP MasteringQcReport & Desktop UI compliance badge)"
+    "R25: Mastering QC — BS.1770-4 LUFS & 4x True-Peak Normalization (veora-dsp::mixer::{MasteringQcReport, normalize_master_lufs_true_peak, match_patch_loudness_and_true_peak}, wired Mode 1 surgical patch loudness-matching & <= -1.0 dBTP ceiling to eliminate splice volume jumps, wired Mode 3 master mixdown to verified -14.0 LUFS / <= -1.0 dBTP MasteringQcReport & Desktop UI compliance badge)",
+    "R26: CLI Vault & Slice Manager (veora vault list|health|register|update|remove with --no-sha256/--data-dir/--json and veora curate-prune --manifest --exclude ... --json in veora-cli, achieving 100% headless CLI parity with Desktop Mode 2 slice curation and Mode 3 CharacterAssetVault lifecycle management)"
   ]
 }

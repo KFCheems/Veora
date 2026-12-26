@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use veora_core::{
     curate_dataset_files, default_data_dir, diagnose_neural_node, download_community_rvc_model,
-    execute_autonomous_cover, hunt_voice_waterfall,
-    native_simd_profile,
-    poll_neural_train, probe_neural_node, register_trained_voice_to_vault, submit_neural_train,
-    batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
-    BatchAutoPatchRequest, ExportRequest, FallbackPolicy, NeuralNodeConfig,
-    NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, SceneDirector, SurgicalPatchRequest,
-    AutonomousCoverRequest, CommunityDownloadRequest, PublicSourcingConfig, TrainJobState,
-    VoiceHuntRequest, VoiceTargetConfig,
+    execute_autonomous_cover, hunt_voice_waterfall, native_simd_profile, poll_neural_train,
+    probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
+    submit_neural_train, batch_auto_patch_vocal_buffer_with_node,
+    surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest, BatchAutoPatchRequest,
+    CharacterAssetVault, CommunityDownloadRequest, ExportRequest, FallbackPolicy, ModelTier,
+    NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
+    PublicSourcingConfig, RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState,
+    UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -50,8 +50,10 @@ USAGE:
   veora direct (--song <audio> | --demo | --void) [OPTIONS]
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
   veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [OPTIONS]
+  veora curate-prune --manifest <curation_manifest.json> --exclude <slice.wav> [--exclude ...] [--json]
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
-  veora node (status [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
+  veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
+  veora node (status [--url <url>] [--json] | diagnose [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
   veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
@@ -109,7 +111,9 @@ async fn main() {
         }
         "forge" => run_forge(&args),
         "curate" => run_curate(&args),
+        "curate-prune" => run_curate_prune(&args),
         "hunt" => run_hunt(&args),
+        "vault" => run_vault(&args),
         "download-model" => run_download_model(&args),
         "node" => run_node(&args),
         "train" => run_train(&args),
@@ -1135,5 +1139,354 @@ fn run_download_model(args: &[String]) {
     );
     for w in &out.warnings {
         println!("  [WARN] {w}");
+    }
+}
+
+fn parse_csv_aliases(raw: &str) -> Vec<String> {
+    raw.split([',', '，', '/'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_model_tier(raw: &str) -> ModelTier {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vvoice" | "preview" | "preview_vvoice" => ModelTier::PreviewVvoice,
+        "safetensors" => ModelTier::Safetensors,
+        _ => ModelTier::StudioRvcV2,
+    }
+}
+
+fn execute_vault_command(args: &[String], data_dir: &Path) -> Result<String, String> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("list");
+    let as_json = args.iter().any(|a| a == "--json");
+
+    match sub {
+        "list" => {
+            let vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
+            if as_json {
+                return serde_json::to_string_pretty(&vault.assets).map_err(|e| e.to_string());
+            }
+            if vault.assets.is_empty() {
+                return Ok("[Veora Vault] 0 registered character assets.".to_string());
+            }
+            let mut lines = vec![format!(
+                "[Veora Vault] {} character asset(s):",
+                vault.assets.len()
+            )];
+            for a in &vault.assets {
+                let aliases = if a.aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", a.aliases.join(", "))
+                };
+                lines.push(format!(
+                    "  {} | {}{} | {:?} | {}",
+                    a.asset_id, a.character_name, aliases, a.model_tier, a.model_path
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        "health" => {
+            let no_sha = args.iter().any(|a| a == "--no-sha256");
+            let vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
+            let report = vault.inspect_health(!no_sha);
+            if as_json {
+                return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
+            }
+            let mut lines = vec![format!(
+                "[Veora Vault Health] {}/{} healthy ({} broken)",
+                report.healthy_assets, report.total_assets, report.broken_assets
+            )];
+            for item in &report.items {
+                let sha = item
+                    .model_sha256
+                    .as_deref()
+                    .map(|s| format!(" sha256:{}", &s[..12.min(s.len())]))
+                    .unwrap_or_default();
+                let status = if item.healthy { "OK" } else { "BROKEN" };
+                lines.push(format!(
+                    "  [{}] {} ({}) | {:.2} MB{} | {}",
+                    status,
+                    item.character_name,
+                    item.asset_id,
+                    item.model_size_bytes as f64 / 1_048_576.0,
+                    sha,
+                    item.model_path
+                ));
+                for issue in &item.issues {
+                    lines.push(format!("      ! {issue}"));
+                }
+            }
+            Ok(lines.join("\n"))
+        }
+        "register" => {
+            let name = parse_arg(args, "--name")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing --name <CharacterName>".to_string())?;
+            let model_path = parse_arg(args, "--model")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing --model <path>".to_string())?;
+            let tier = parse_arg(args, "--tier")
+                .map(|t| parse_model_tier(&t))
+                .unwrap_or(ModelTier::StudioRvcV2);
+            let aliases = parse_arg(args, "--aliases")
+                .map(|a| parse_csv_aliases(&a))
+                .unwrap_or_default();
+            let index_path = parse_arg(args, "--index").filter(|s| !s.trim().is_empty());
+
+            let mut vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
+            let card = vault.register_asset(RegisterAssetInput {
+                character_name: name,
+                aliases,
+                model_tier: tier,
+                model_path,
+                index_path,
+                sample_preview_path: None,
+                source_origin: "cli-register".to_string(),
+            });
+            vault.save(data_dir).map_err(|e| e.to_string())?;
+            if as_json {
+                return serde_json::to_string_pretty(&card).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Vault] Registered '{}' ({}) -> {}",
+                card.character_name, card.asset_id, card.model_path
+            ))
+        }
+        "update" => {
+            let asset_id = parse_arg(args, "--id")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing --id <asset_id>".to_string())?;
+            let input = UpdateAssetInput {
+                character_name: parse_arg(args, "--name"),
+                aliases: parse_arg(args, "--aliases").map(|a| parse_csv_aliases(&a)),
+                model_path: parse_arg(args, "--model"),
+                index_path: parse_arg(args, "--index"),
+            };
+            let mut vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
+            let updated = vault
+                .update_asset(&asset_id, input)
+                .ok_or_else(|| format!("Character asset not found: {asset_id}"))?;
+            vault.save(data_dir).map_err(|e| e.to_string())?;
+            if as_json {
+                return serde_json::to_string_pretty(&updated).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Vault] Updated '{}' ({}) | aliases={:?}",
+                updated.character_name, updated.asset_id, updated.aliases
+            ))
+        }
+        "remove" => {
+            let asset_id = parse_arg(args, "--id")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Missing --id <asset_id>".to_string())?;
+            let mut vault = CharacterAssetVault::load(data_dir).map_err(|e| e.to_string())?;
+            let removed = vault
+                .remove_asset(&asset_id)
+                .ok_or_else(|| format!("Character asset not found: {asset_id}"))?;
+            vault.save(data_dir).map_err(|e| e.to_string())?;
+            if as_json {
+                return serde_json::to_string_pretty(&removed).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Vault] Removed registry entry '{}' ({}) — local model files untouched.",
+                removed.character_name, removed.asset_id
+            ))
+        }
+        other => Err(format!(
+            "Unknown vault subcommand '{other}'. Expected: list | health | register | update | remove"
+        )),
+    }
+}
+
+fn run_vault(args: &[String]) {
+    let data_dir = parse_arg(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    match execute_vault_command(args, &data_dir) {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("Vault command failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn execute_curate_prune_command(args: &[String]) -> Result<String, String> {
+    let manifest = parse_arg(args, "--manifest")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Missing --manifest <curation_manifest.json>".to_string())?;
+    let excludes = parse_all_args(args, "--exclude");
+    if excludes.is_empty() {
+        return Err("Provide at least one --exclude <slice.wav> path".to_string());
+    }
+    let as_json = args.iter().any(|a| a == "--json");
+    let updated = prune_curated_dataset_slices(Path::new(&manifest), &excludes)
+        .map_err(|e| e.to_string())?;
+    if as_json {
+        return serde_json::to_string_pretty(&updated).map_err(|e| e.to_string());
+    }
+    Ok(format!(
+        "[Veora Curate Prune] Updated '{}' -> {} accepted slices ({:.1}s, mean SNR {:.1} dB, speaker sim {:.2})",
+        updated.voice_name,
+        updated.curation.accepted_slices,
+        updated.curation.accepted_duration_sec,
+        updated.curation.mean_snr_db,
+        updated.curation.mean_speaker_similarity
+    ))
+}
+
+fn run_curate_prune(args: &[String]) {
+    match execute_curate_prune_command(args) {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("Curate prune failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+    use veora_core::{CharacterAssetCard, DatasetCurationOutcome, VaultHealthReport};
+    use veora_dsp::{AudioBuffer, INTERNAL_SAMPLE_RATE};
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn unique_tmp_dir(prefix: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn cli_vault_register_health_update_remove_json_roundtrip() {
+        let tmp = unique_tmp_dir("veora_cli_vault");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pth = tmp.join("kokoro.pth");
+        std::fs::write(&pth, b"VEORA_CLI_VAULT_WEIGHTS").unwrap();
+
+        let reg_json = execute_vault_command(
+            &sv(&[
+                "vault",
+                "register",
+                "--name",
+                "弦卷心",
+                "--model",
+                &pth.to_string_lossy(),
+                "--aliases",
+                "Kokoro, 心心",
+                "--json",
+            ]),
+            &tmp,
+        )
+        .unwrap();
+        let card: CharacterAssetCard = serde_json::from_str(&reg_json).unwrap();
+        assert_eq!(card.character_name, "弦卷心");
+        assert_eq!(card.aliases, vec!["Kokoro".to_string(), "心心".to_string()]);
+
+        let health_json = execute_vault_command(&sv(&["vault", "health", "--json"]), &tmp).unwrap();
+        let health: VaultHealthReport = serde_json::from_str(&health_json).unwrap();
+        assert_eq!(health.healthy_assets, 1);
+        assert_eq!(health.items[0].model_sha256.as_deref().map(str::len), Some(64));
+
+        let upd_json = execute_vault_command(
+            &sv(&[
+                "vault",
+                "update",
+                "--id",
+                &card.asset_id,
+                "--name",
+                "弦卷心-48k",
+                "--aliases",
+                "Kokoro,kokoro,KKR",
+                "--json",
+            ]),
+            &tmp,
+        )
+        .unwrap();
+        let updated: CharacterAssetCard = serde_json::from_str(&upd_json).unwrap();
+        assert_eq!(updated.character_name, "弦卷心-48k");
+        assert_eq!(updated.aliases, vec!["Kokoro".to_string(), "KKR".to_string()]);
+
+        let rm_json = execute_vault_command(
+            &sv(&["vault", "remove", "--id", &card.asset_id, "--json"]),
+            &tmp,
+        )
+        .unwrap();
+        let removed: CharacterAssetCard = serde_json::from_str(&rm_json).unwrap();
+        assert_eq!(removed.asset_id, card.asset_id);
+        assert!(pth.is_file(), "CLI vault remove must never delete model files on disk");
+
+        let list_json = execute_vault_command(&sv(&["vault", "list", "--json"]), &tmp).unwrap();
+        let listed: Vec<CharacterAssetCard> = serde_json::from_str(&list_json).unwrap();
+        assert!(listed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_curate_prune_json_roundtrip_and_traversal_block() {
+        let tmp = unique_tmp_dir("veora_cli_prune");
+        let in_dir = tmp.join("raw");
+        let out_dir = tmp.join("curated");
+        std::fs::create_dir_all(&in_dir).unwrap();
+
+        let sr = INTERNAL_SAMPLE_RATE;
+        for (idx, f0) in [(1, 440.0_f32), (2, 466.16_f32), (3, 493.88_f32)] {
+            let n = (sr as f32 * 2.0) as usize;
+            let ch: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    0.28 * (0.6 * (2.0 * PI * f0 * t).sin() + 0.4 * (2.0 * PI * f0 * 2.0 * t).sin())
+                })
+                .collect();
+            let buf = AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap();
+            export_wav(&buf, &in_dir.join(format!("0{idx}_take.wav")), WavBitDepth::Int24, sr)
+                .unwrap();
+        }
+
+        let cfg = CurationConfig {
+            min_speaker_similarity: 0.72,
+            ..Default::default()
+        };
+        let outcome = curate_dataset_files(&[in_dir], &out_dir, "CliStar", &cfg, false).unwrap();
+        assert_eq!(outcome.exported_slice_paths.len(), 3);
+
+        let target = outcome.exported_slice_paths[0].clone();
+        let out_json = execute_curate_prune_command(&sv(&[
+            "curate-prune",
+            "--manifest",
+            &outcome.manifest_path,
+            "--exclude",
+            &target,
+            "--json",
+        ]))
+        .unwrap();
+        let pruned: DatasetCurationOutcome = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(pruned.curation.accepted_slices, 2);
+        assert_eq!(pruned.exported_slice_paths.len(), 2);
+
+        let outside = tmp.join("outside.wav");
+        std::fs::write(&outside, b"safe").unwrap();
+        let err = execute_curate_prune_command(&sv(&[
+            "curate-prune",
+            "--manifest",
+            &outcome.manifest_path,
+            "--exclude",
+            &outside.to_string_lossy(),
+        ]))
+        .expect_err("external path must be blocked");
+        assert!(err.contains("outside curated slices_dir"));
+        assert!(outside.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
