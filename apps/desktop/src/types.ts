@@ -945,6 +945,10 @@ export interface LocalOnnxStatus {
   separator_model_path: string | null;
   rmvpe_model_ready: boolean;
   rmvpe_model_path: string | null;
+  contentvec_model_ready: boolean;
+  contentvec_model_path: string | null;
+  rvc_model_ready: boolean;
+  rvc_model_path: string | null;
   warnings: string[];
 }
 
@@ -953,6 +957,8 @@ export interface ConfigureLocalOnnxPayload {
   ort_dylib_path: string | null;
   separator_model_path: string | null;
   rmvpe_model_path: string | null;
+  contentvec_model_path: string | null;
+  rvc_model_path: string | null;
   execution_provider: LocalOnnxExecutionProvider;
 }
 

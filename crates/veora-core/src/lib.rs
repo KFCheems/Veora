@@ -45,10 +45,12 @@ pub use hunter::{
     VaultHealthReport, VoiceHuntPlan, VoiceHuntRequest,
 };
 pub use local_onnx::{
-    compute_rmvpe_log_mel, decode_rmvpe_salience, extract_f0_rmvpe_local_onnx, probe_local_onnx,
-    resample_f0_contour_to_grid, resolve_ort_dylib_path, separate_stems_local_onnx,
-    separate_wav_file_local_onnx, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result,
-    LocalOnnxStatus,
+    compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx, decode_rmvpe_salience,
+    extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx, prepare_rvc_pitch_tensors,
+    probe_local_onnx, quantize_rvc_f0_coarse, resample_f0_contour_to_grid, resolve_ort_dylib_path,
+    separate_stems_local_onnx, separate_wav_file_local_onnx, upsample_contentvec_2x,
+    LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result, LocalOnnxRvcRequest,
+    LocalOnnxRvcResult, LocalOnnxStatus,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

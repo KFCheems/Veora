@@ -1,8 +1,8 @@
-//! Pure-Rust Local ONNX Neural Inference Backend (`Mel-Band / BS-RoFormer` + `RMVPE`).
+//! Pure-Rust Local ONNX Neural Inference Backend (`Mel-Band / BS-RoFormer` + `RMVPE` + `ContentVec` + `RVC v2`).
 //!
 //! Activated optionally via Cargo feature `local-onnx` (`ort 2.0` + `load-dynamic`), enabling
-//! single-binary, zero-Python offline studio stem separation and RMVPE F0 extraction using
-//! CUDA, CoreML, DirectML, or CPU Execution Providers.
+//! single-binary, zero-Python offline studio stem separation, RMVPE F0 extraction, and
+//! ContentVec + RVC v2 ONNX vocal conversion using CUDA, CoreML, DirectML, or CPU Execution Providers.
 //!
 //! Never degrades silently:
 //! - When compiled without `--features local-onnx`, `probe_local_onnx` reports `compiled_in: false`
@@ -19,7 +19,6 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-#[cfg(any(not(feature = "local-onnx"), test))]
 use veora_dsp::AudioBuffer;
 
 use crate::neural_bridge::{NeuralSeparateRequest, NeuralSeparateResponse};
@@ -38,6 +37,17 @@ pub const RMVPE_N_CLASS: usize = 360;
 pub const RMVPE_DEFAULT_THRESHOLD: f32 = 0.03;
 pub const RMVPE_CENT_OFFSET: f32 = 1997.3794;
 pub const RMVPE_CENT_STEP: f32 = 20.0;
+
+/// ContentVec / RVC v2 ONNX canonical constants (16 kHz feature extraction, 10 ms / 100 Hz F0 grid, 256 Mel F0 bins).
+pub const CONTENTVEC_SAMPLE_RATE: u32 = 16_000;
+pub const RVC_MEL_F0_MIN_HZ: f32 = 50.0;
+pub const RVC_MEL_F0_MAX_HZ: f32 = 1100.0;
+pub const RVC_F0_COARSE_BINS: usize = 256;
+pub const RVC_RND_CHANNELS: usize = 192;
+
+fn default_rvc_sample_rate() -> u32 {
+    48_000
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +101,18 @@ pub struct LocalOnnxConfig {
     pub separator_model_path: Option<String>,
     /// Local RMVPE `.onnx` pitch estimation checkpoint.
     pub rmvpe_model_path: Option<String>,
+    /// Local ContentVec / HuBERT 768-D `.onnx` speech feature extractor checkpoint.
+    #[serde(default)]
+    pub contentvec_model_path: Option<String>,
+    /// Default local RVC v2 `.onnx` voice synthesizer checkpoint.
+    #[serde(default)]
+    pub rvc_model_path: Option<String>,
+    /// Output sample rate of the local RVC v2 `.onnx` checkpoint (default: 48000 Hz).
+    #[serde(default = "default_rvc_sample_rate")]
+    pub rvc_sample_rate: u32,
+    /// Default speaker ID (`ds` tensor) for multi-speaker RVC v2 ONNX checkpoints (default: 0).
+    #[serde(default)]
+    pub rvc_speaker_id: i64,
     /// Preferred ONNX Runtime Execution Provider.
     pub execution_provider: LocalOnnxExecutionProvider,
     /// Target model sample rate for separator ONNX checkpoints (default: 44100 Hz).
@@ -110,6 +132,10 @@ impl Default for LocalOnnxConfig {
             ort_dylib_path: None,
             separator_model_path: None,
             rmvpe_model_path: None,
+            contentvec_model_path: None,
+            rvc_model_path: None,
+            rvc_sample_rate: default_rvc_sample_rate(),
+            rvc_speaker_id: 0,
             execution_provider: LocalOnnxExecutionProvider::Auto,
             separator_sample_rate: 44_100,
             separator_chunk_samples: 352_800,
@@ -169,6 +195,14 @@ pub struct LocalOnnxStatus {
     pub separator_model_path: Option<String>,
     pub rmvpe_model_ready: bool,
     pub rmvpe_model_path: Option<String>,
+    #[serde(default)]
+    pub contentvec_model_ready: bool,
+    #[serde(default)]
+    pub contentvec_model_path: Option<String>,
+    #[serde(default)]
+    pub rvc_model_ready: bool,
+    #[serde(default)]
+    pub rvc_model_path: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -180,6 +214,62 @@ impl LocalOnnxStatus {
     pub fn can_run_rmvpe(&self) -> bool {
         self.compiled_in && self.enabled && self.ort_dylib_exists && self.rmvpe_model_ready
     }
+
+    pub fn can_run_contentvec(&self) -> bool {
+        self.compiled_in && self.enabled && self.ort_dylib_exists && self.contentvec_model_ready
+    }
+
+    pub fn can_run_rvc(&self) -> bool {
+        self.can_run_contentvec() && self.rvc_model_ready
+    }
+
+    pub fn can_run_rvc_with_override(&self, override_model_path: Option<&str>) -> bool {
+        if !self.can_run_contentvec() {
+            return false;
+        }
+        if let Some(p) = override_model_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty()
+                && trimmed.to_ascii_lowercase().ends_with(".onnx")
+                && non_empty_file_exists(Path::new(trimmed))
+            {
+                return true;
+            }
+        }
+        self.rvc_model_ready
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalOnnxRvcRequest<'a> {
+    /// Optional per-request RVC v2 `.onnx` checkpoint overriding `LocalOnnxConfig::rvc_model_path`.
+    pub rvc_model_path: Option<&'a Path>,
+    /// Pitch transposition in semitones applied before RVC synthesis.
+    pub semitone_shift: f32,
+    /// Optional speaker ID overriding `LocalOnnxConfig::rvc_speaker_id`.
+    pub speaker_id: Option<i64>,
+    /// Optional pre-extracted 10 ms F0 contour (Hz) to reuse instead of re-running RMVPE.
+    pub f0_override_10ms: Option<&'a [f32]>,
+}
+
+impl Default for LocalOnnxRvcRequest<'_> {
+    fn default() -> Self {
+        Self {
+            rvc_model_path: None,
+            semitone_shift: 0.0,
+            speaker_id: None,
+            f0_override_10ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalOnnxRvcResult {
+    pub audio: AudioBuffer,
+    pub elapsed_ms: u64,
+    pub backend: String,
+    pub contentvec_frames: usize,
+    pub rvc_frames: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +364,18 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         .map(Path::new)
         .map(non_empty_file_exists)
         .unwrap_or(false);
+    let contentvec_ready = cfg
+        .contentvec_model_path
+        .as_deref()
+        .map(Path::new)
+        .map(non_empty_file_exists)
+        .unwrap_or(false);
+    let rvc_ready = cfg
+        .rvc_model_path
+        .as_deref()
+        .map(Path::new)
+        .map(non_empty_file_exists)
+        .unwrap_or(false);
 
     if !compiled_in {
         warnings.push(
@@ -299,6 +401,14 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
     if cfg.rmvpe_model_path.is_some() && !rmvpe_ready {
         warnings.push("Configured RMVPE `.onnx` checkpoint does not exist or is empty.".to_string());
     }
+    if cfg.contentvec_model_path.is_some() && !contentvec_ready {
+        warnings.push(
+            "Configured ContentVec/HuBERT `.onnx` checkpoint does not exist or is empty.".to_string(),
+        );
+    }
+    if cfg.rvc_model_path.is_some() && !rvc_ready {
+        warnings.push("Configured RVC v2 `.onnx` checkpoint does not exist or is empty.".to_string());
+    }
 
     LocalOnnxStatus {
         compiled_in,
@@ -310,6 +420,10 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         separator_model_path: cfg.separator_model_path.clone(),
         rmvpe_model_ready: rmvpe_ready,
         rmvpe_model_path: cfg.rmvpe_model_path.clone(),
+        contentvec_model_ready: contentvec_ready,
+        contentvec_model_path: cfg.contentvec_model_path.clone(),
+        rvc_model_ready: rvc_ready,
+        rvc_model_path: cfg.rvc_model_path.clone(),
         warnings,
     }
 }
@@ -542,6 +656,132 @@ pub fn resample_f0_contour_to_grid(
     }
 
     (out_f0, out_conf)
+}
+
+// ============================================================================
+// Pure-Rust ContentVec 2x Upsampling & RVC v2 Mel-Scale F0 Quantization
+// ============================================================================
+
+/// Quantize continuous F0 (Hz) into RVC v2 coarse Mel-scale pitch bins `[1..=255]`.
+///
+/// Follows the canonical RVC v2 formula:
+/// - `f0_mel = 1127 * ln(1 + f0 / 700)`
+/// - Voiced (`f0 > 0`): mapped linearly from `[50 Hz, 1100 Hz]` onto `[1, 255]`.
+/// - Unvoiced (`f0 <= 0` or non-finite): mapped to `1` (paired with `pitchf == 0.0`).
+pub fn quantize_rvc_f0_coarse(f0_hz: &[f32]) -> Vec<i64> {
+    let f0_mel_min = 1127.0_f32 * (1.0 + RVC_MEL_F0_MIN_HZ / 700.0).ln();
+    let f0_mel_max = 1127.0_f32 * (1.0 + RVC_MEL_F0_MAX_HZ / 700.0).ln();
+    let span = (f0_mel_max - f0_mel_min).max(1e-6);
+
+    f0_hz
+        .iter()
+        .map(|&hz| {
+            if !hz.is_finite() || hz <= 0.0 {
+                return 1_i64;
+            }
+            let f0_mel = 1127.0_f32 * (1.0 + hz / 700.0).ln();
+            if f0_mel <= f0_mel_min {
+                1_i64
+            } else {
+                let scaled = (f0_mel - f0_mel_min) * (RVC_F0_COARSE_BINS as f32 - 2.0) / span + 1.0;
+                scaled.round().clamp(1.0, (RVC_F0_COARSE_BINS - 1) as f32) as i64
+            }
+        })
+        .collect()
+}
+
+/// Repeat-interleave ContentVec features `[frames, dim]` by 2x (50 Hz -> 100 Hz) to `target_frames`.
+///
+/// Sanitizes any non-finite feature values to `0.0` so downstream RVC ONNX never sees `NaN`/`Inf`.
+pub fn upsample_contentvec_2x(
+    features: &[f32],
+    frames: usize,
+    dim: usize,
+    target_frames: usize,
+) -> Vec<f32> {
+    if frames == 0 || dim == 0 || target_frames == 0 {
+        return vec![0.0_f32; target_frames.saturating_mul(dim)];
+    }
+    let mut out = vec![0.0_f32; target_frames * dim];
+    for t in 0..target_frames {
+        let src_t = (t / 2).min(frames - 1);
+        let src_off = src_t * dim;
+        let dst_off = t * dim;
+        if src_off + dim <= features.len() {
+            for d in 0..dim {
+                let v = features[src_off + d];
+                out[dst_off + d] = if v.is_finite() { v } else { 0.0 };
+            }
+        }
+    }
+    out
+}
+
+/// Apply semitone transposition, align F0 contour to `target_frames`, and return `(pitch_coarse, pitchf)`.
+pub fn prepare_rvc_pitch_tensors(
+    f0_hz: &[f32],
+    semitone_shift: f32,
+    target_frames: usize,
+) -> (Vec<i64>, Vec<f32>) {
+    if target_frames == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let shift = if semitone_shift.is_finite() {
+        semitone_shift.clamp(-24.0, 24.0)
+    } else {
+        0.0
+    };
+    let ratio = 2.0_f32.powf(shift / 12.0);
+    let sanitized: Vec<f32> = f0_hz
+        .iter()
+        .map(|&hz| {
+            if hz.is_finite() && hz > 0.0 {
+                (hz * ratio).clamp(30.0, 2000.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let aligned_f0 = if sanitized.is_empty() {
+        vec![0.0_f32; target_frames]
+    } else if sanitized.len() == target_frames {
+        sanitized
+    } else {
+        let dummy_conf = vec![1.0_f32; sanitized.len()];
+        let src_hop = 1.0_f32 / sanitized.len().max(1) as f32;
+        let dst_hop = 1.0_f32 / target_frames.max(1) as f32;
+        resample_f0_contour_to_grid(&sanitized, &dummy_conf, src_hop, target_frames, dst_hop).0
+    };
+    let coarse = quantize_rvc_f0_coarse(&aligned_f0);
+    (coarse, aligned_f0)
+}
+
+#[cfg(any(feature = "local-onnx", test))]
+fn deterministic_rvc_rnd_tensor(channels: usize, frames: usize) -> Vec<f32> {
+    // Deterministic Box-Muller standard-normal latent noise (`[1, 192, T]`) for reproducible RVC v2 ONNX runs.
+    let total = channels.saturating_mul(frames);
+    let mut out = Vec::with_capacity(total);
+    let mut state: u64 = 0x5645_4F52_415F_5256; // "VEORA_RV"
+    let mut next_u01 = || -> f32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let v = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        (v as f32).clamp(1e-6, 1.0 - 1e-6)
+    };
+    let mut i = 0usize;
+    while i < total {
+        let u1 = next_u01();
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * PI * u2;
+        out.push(r * theta.cos());
+        if i + 1 < total {
+            out.push(r * theta.sin());
+        }
+        i += 2;
+    }
+    out
 }
 
 // ============================================================================
@@ -890,11 +1130,227 @@ mod runtime {
             backend: format!("local-onnx:rmvpe:{ep_label}"),
         })
     }
+
+    /// Extract 768-D ContentVec / HuBERT speech features from 16 kHz mono audio via local ONNX.
+    pub fn extract_contentvec_local_onnx(
+        mono_16k: &[f32],
+        cfg: &LocalOnnxConfig,
+    ) -> Result<(Vec<f32>, usize, usize, String), CoreError> {
+        if mono_16k.is_empty() {
+            return Err(CoreError::Other(
+                "cannot extract ContentVec features from empty audio".to_string(),
+            ));
+        }
+        let model_path = cfg.contentvec_model_path.as_deref().ok_or_else(|| {
+            CoreError::ModelNotFound(
+                "local_onnx.contentvec_model_path is not configured".to_string(),
+            )
+        })?;
+        let env = get_or_init_ort_env(cfg)?;
+        let (mut session, ep_label) = build_session(&env, Path::new(model_path), cfg)?;
+
+        let clean: Vec<f32> = mono_16k
+            .iter()
+            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+        let n = clean.len();
+
+        // Auto-detect `[1, 1, T]` (vec-768-layer-12) vs `[1, T]` (fairseq/hubert) input rank.
+        let rank = session
+            .inputs()
+            .first()
+            .and_then(|inp| match inp.dtype() {
+                ValueType::Tensor { shape, .. } => Some(shape.len()),
+                _ => None,
+            })
+            .unwrap_or(2);
+
+        let outputs = if rank == 3 {
+            let tensor = Tensor::from_array(([1usize, 1, n], clean))
+                .map_err(|e| CoreError::Other(format!("ort ContentVec [1,1,T] tensor failed: {e}")))?;
+            session
+                .run(ort::inputs![tensor])
+                .map_err(|e| CoreError::Other(format!("ort ContentVec inference failed: {e}")))?
+        } else {
+            let tensor = Tensor::from_array(([1usize, n], clean))
+                .map_err(|e| CoreError::Other(format!("ort ContentVec [1,T] tensor failed: {e}")))?;
+            session
+                .run(ort::inputs![tensor])
+                .map_err(|e| CoreError::Other(format!("ort ContentVec inference failed: {e}")))?
+        };
+
+        if outputs.len() == 0 {
+            return Err(CoreError::Other(
+                "ContentVec ONNX model returned zero outputs".to_string(),
+            ));
+        }
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CoreError::Other(format!("ort ContentVec output extract failed: {e}")))?;
+        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+        if dims.len() != 3 || dims[1] == 0 || dims[2] == 0 {
+            return Err(CoreError::Other(format!(
+                "unexpected ContentVec ONNX output shape {dims:?} (expected [1, T, D])"
+            )));
+        }
+        let frames = dims[1];
+        let dim = dims[2];
+        if data.len() < frames * dim {
+            return Err(CoreError::Other(format!(
+                "ContentVec ONNX output truncated: got {} floats for [{frames}, {dim}]",
+                data.len()
+            )));
+        }
+        Ok((
+            data[..frames * dim].to_vec(),
+            frames,
+            dim,
+            format!("local-onnx:contentvec:{ep_label}"),
+        ))
+    }
+
+    /// Execute pure-Rust offline RVC v2 ONNX vocal conversion (ContentVec + RMVPE/F0 + RVC v2 ONNX).
+    pub fn convert_vocal_rvc_local_onnx(
+        input: &AudioBuffer,
+        req: &LocalOnnxRvcRequest<'_>,
+        cfg: &LocalOnnxConfig,
+    ) -> Result<LocalOnnxRvcResult, CoreError> {
+        let t0 = Instant::now();
+        if input.num_frames() == 0 {
+            return Err(CoreError::Other(
+                "cannot run local ONNX RVC conversion on empty audio".to_string(),
+            ));
+        }
+        let rvc_path: PathBuf = match req.rvc_model_path {
+            Some(p) => p.to_path_buf(),
+            None => cfg
+                .rvc_model_path
+                .as_deref()
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    CoreError::ModelNotFound(
+                        "local_onnx.rvc_model_path is not configured and no per-request .onnx model was provided"
+                            .to_string(),
+                    )
+                })?,
+        };
+        if !non_empty_file_exists(&rvc_path) {
+            return Err(CoreError::ModelNotFound(format!(
+                "RVC v2 ONNX checkpoint not found or empty: {}",
+                rvc_path.display()
+            )));
+        }
+
+        // 1. Prepare 16 kHz mono vocal for ContentVec (+ RMVPE if no F0 override supplied).
+        let mono_src = input.to_mono_vec();
+        let mono_16k = if input.sample_rate != CONTENTVEC_SAMPLE_RATE {
+            let buf = AudioBuffer::from_planar(input.sample_rate, vec![mono_src])?;
+            resample_buffer(&buf, CONTENTVEC_SAMPLE_RATE)?.channels[0].clone()
+        } else {
+            mono_src
+        };
+
+        // 2. ContentVec 768-D features -> 2x upsample to 100 Hz (10 ms) RVC synthesizer grid.
+        let (cv_feats, cv_frames, hidden_dim, _cv_backend) =
+            extract_contentvec_local_onnx(&mono_16k, cfg)?;
+        let rvc_frames = cv_frames.saturating_mul(2).max(1);
+        let phone_flat = upsample_contentvec_2x(&cv_feats, cv_frames, hidden_dim, rvc_frames);
+
+        // 3. F0 contour: reuse pre-extracted 10 ms F0 if provided, otherwise run local RMVPE ONNX.
+        let f0_10ms: Vec<f32> = if let Some(override_f0) = req.f0_override_10ms {
+            override_f0.to_vec()
+        } else {
+            extract_f0_rmvpe_local_onnx(&mono_16k, CONTENTVEC_SAMPLE_RATE, RMVPE_HOP_LENGTH, cfg)?
+                .f0_hz
+        };
+        let (pitch_coarse, pitchf) =
+            prepare_rvc_pitch_tensors(&f0_10ms, req.semitone_shift, rvc_frames);
+
+        // 4. Run RVC v2 ONNX synthesizer (`phone`, `phone_lengths`, `pitch`, `pitchf`, `ds`, optional `rnd`).
+        let env = get_or_init_ort_env(cfg)?;
+        let (mut session, ep_label) = build_session(&env, &rvc_path, cfg)?;
+        let num_inputs = session.inputs().len();
+
+        let phone_tensor = Tensor::from_array(([1usize, rvc_frames, hidden_dim], phone_flat))
+            .map_err(|e| CoreError::Other(format!("ort RVC phone tensor failed: {e}")))?;
+        let phone_len_tensor = Tensor::from_array(([1usize], vec![rvc_frames as i64]))
+            .map_err(|e| CoreError::Other(format!("ort RVC phone_lengths tensor failed: {e}")))?;
+        let pitch_tensor = Tensor::from_array(([1usize, rvc_frames], pitch_coarse))
+            .map_err(|e| CoreError::Other(format!("ort RVC pitch tensor failed: {e}")))?;
+        let pitchf_tensor = Tensor::from_array(([1usize, rvc_frames], pitchf))
+            .map_err(|e| CoreError::Other(format!("ort RVC pitchf tensor failed: {e}")))?;
+        let speaker_id = req.speaker_id.unwrap_or(cfg.rvc_speaker_id).max(0);
+        let ds_tensor = Tensor::from_array(([1usize], vec![speaker_id]))
+            .map_err(|e| CoreError::Other(format!("ort RVC ds tensor failed: {e}")))?;
+
+        let outputs = if num_inputs >= 6 {
+            let rnd_flat = deterministic_rvc_rnd_tensor(RVC_RND_CHANNELS, rvc_frames);
+            let rnd_tensor =
+                Tensor::from_array(([1usize, RVC_RND_CHANNELS, rvc_frames], rnd_flat))
+                    .map_err(|e| CoreError::Other(format!("ort RVC rnd tensor failed: {e}")))?;
+            session
+                .run(ort::inputs![
+                    phone_tensor,
+                    phone_len_tensor,
+                    pitch_tensor,
+                    pitchf_tensor,
+                    ds_tensor,
+                    rnd_tensor
+                ])
+                .map_err(|e| CoreError::Other(format!("ort RVC v2 inference failed: {e}")))?
+        } else {
+            session
+                .run(ort::inputs![
+                    phone_tensor,
+                    phone_len_tensor,
+                    pitch_tensor,
+                    pitchf_tensor,
+                    ds_tensor
+                ])
+                .map_err(|e| CoreError::Other(format!("ort RVC v2 inference failed: {e}")))?
+        };
+
+        if outputs.len() == 0 {
+            return Err(CoreError::Other(
+                "RVC v2 ONNX model returned zero outputs".to_string(),
+            ));
+        }
+        let (_out_shape, out_data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CoreError::Other(format!("ort RVC v2 output extract failed: {e}")))?;
+        if out_data.is_empty() {
+            return Err(CoreError::Other(
+                "RVC v2 ONNX model produced empty waveform".to_string(),
+            ));
+        }
+
+        let clean_mono: Vec<f32> = out_data
+            .iter()
+            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+        let rvc_sr = cfg.rvc_sample_rate.max(16_000);
+        let mut out_buf = AudioBuffer::from_planar(rvc_sr, vec![clean_mono.clone(), clean_mono])?;
+        out_buf.sanitize_and_remove_dc();
+        let final_buf = if rvc_sr != input.sample_rate {
+            resample_buffer(&out_buf, input.sample_rate)?
+        } else {
+            out_buf
+        };
+
+        Ok(LocalOnnxRvcResult {
+            audio: final_buf,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            backend: format!("local-onnx:rvc_v2:{ep_label}"),
+            contentvec_frames: cv_frames,
+            rvc_frames,
+        })
+    }
 }
 
 #[cfg(feature = "local-onnx")]
 pub use runtime::{
-    extract_f0_rmvpe_local_onnx, separate_stems_local_onnx, separate_wav_file_local_onnx,
+    convert_vocal_rvc_local_onnx, extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx,
+    separate_stems_local_onnx, separate_wav_file_local_onnx,
 };
 
 #[cfg(not(feature = "local-onnx"))]
@@ -926,6 +1382,29 @@ pub fn extract_f0_rmvpe_local_onnx(
     _target_hop_samples: usize,
     _cfg: &LocalOnnxConfig,
 ) -> Result<LocalOnnxF0Result, CoreError> {
+    Err(CoreError::Other(
+        "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` or use a remote studio neural node."
+            .to_string(),
+    ))
+}
+
+#[cfg(not(feature = "local-onnx"))]
+pub fn extract_contentvec_local_onnx(
+    _mono_16k: &[f32],
+    _cfg: &LocalOnnxConfig,
+) -> Result<(Vec<f32>, usize, usize, String), CoreError> {
+    Err(CoreError::Other(
+        "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` or use a remote studio neural node."
+            .to_string(),
+    ))
+}
+
+#[cfg(not(feature = "local-onnx"))]
+pub fn convert_vocal_rvc_local_onnx(
+    _input: &AudioBuffer,
+    _req: &LocalOnnxRvcRequest<'_>,
+    _cfg: &LocalOnnxConfig,
+) -> Result<LocalOnnxRvcResult, CoreError> {
     Err(CoreError::Other(
         "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` or use a remote studio neural node."
             .to_string(),
@@ -998,6 +1477,10 @@ mod tests {
             ort_dylib_path: Some(tmp.join("missing_ort.so").to_string_lossy().to_string()),
             separator_model_path: Some(tmp.join("missing_sep.onnx").to_string_lossy().to_string()),
             rmvpe_model_path: Some(tmp.join("missing_rmvpe.onnx").to_string_lossy().to_string()),
+            contentvec_model_path: Some(
+                tmp.join("missing_contentvec.onnx").to_string_lossy().to_string(),
+            ),
+            rvc_model_path: Some(tmp.join("missing_rvc.onnx").to_string_lossy().to_string()),
             execution_provider: LocalOnnxExecutionProvider::Cuda,
             ..LocalOnnxConfig::default()
         };
@@ -1005,20 +1488,68 @@ mod tests {
         let loaded = LocalOnnxConfig::load(&tmp).unwrap();
         assert!(loaded.enabled);
         assert_eq!(loaded.execution_provider, LocalOnnxExecutionProvider::Cuda);
+        assert_eq!(loaded.rvc_sample_rate, 48_000);
 
         let status = probe_local_onnx(&loaded);
         assert!(!status.ort_dylib_exists);
         assert!(!status.separator_model_ready);
         assert!(!status.rmvpe_model_ready);
+        assert!(!status.contentvec_model_ready);
+        assert!(!status.rvc_model_ready);
         assert!(!status.can_run_separator());
         assert!(!status.can_run_rmvpe());
+        assert!(!status.can_run_contentvec());
+        assert!(!status.can_run_rvc());
+        assert!(!status.can_run_rvc_with_override(None));
         assert!(!status.warnings.is_empty());
 
         let dummy_buf = AudioBuffer::zeros(48_000, 2, 480).unwrap();
         assert!(separate_stems_local_onnx(&dummy_buf, &loaded).is_err());
         assert!(extract_f0_rmvpe_local_onnx(&vec![0.0_f32; 480], 48_000, 480, &loaded).is_err());
+        assert!(extract_contentvec_local_onnx(&vec![0.0_f32; 480], &loaded).is_err());
+        assert!(
+            convert_vocal_rvc_local_onnx(&dummy_buf, &LocalOnnxRvcRequest::default(), &loaded)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rvc_f0_coarse_quantizer_matches_mel_bins_and_unvoiced_contract() {
+        let f0 = vec![0.0_f32, -10.0, f32::NAN, 50.0, 440.0, 1100.0, 2500.0];
+        let coarse = quantize_rvc_f0_coarse(&f0);
+        assert_eq!(coarse.len(), f0.len());
+        // Unvoiced / non-finite / min boundary map to 1
+        assert_eq!(coarse[0], 1);
+        assert_eq!(coarse[1], 1);
+        assert_eq!(coarse[2], 1);
+        assert_eq!(coarse[3], 1);
+        // A4 (440 Hz) lands strictly in the interior (expected ~136 on RVC Mel scale)
+        assert!(coarse[4] > 110 && coarse[4] < 165, "unexpected A4 bin {}", coarse[4]);
+        // Max and above-max saturate cleanly at 255
+        assert_eq!(coarse[5], 255);
+        assert_eq!(coarse[6], 255);
+    }
+
+    #[test]
+    fn contentvec_2x_upsampler_and_pitch_tensor_alignment_sanitize_nan() {
+        let feats = vec![1.0_f32, f32::NAN, 3.0, f32::INFINITY];
+        let up = upsample_contentvec_2x(&feats, 2, 2, 4);
+        assert_eq!(up, vec![1.0, 0.0, 1.0, 0.0, 3.0, 0.0, 3.0, 0.0]);
+
+        let (coarse, pitchf) =
+            prepare_rvc_pitch_tensors(&[220.0, 0.0, f32::NAN, 220.0], 12.0, 8);
+        assert_eq!(coarse.len(), 8);
+        assert_eq!(pitchf.len(), 8);
+        assert!(pitchf.iter().all(|v| v.is_finite() && *v >= 0.0));
+        // +12 semitones doubles 220 Hz -> 440 Hz
+        assert!((pitchf[0] - 440.0).abs() < 1.0, "got {}", pitchf[0]);
+        assert!(coarse[0] > 110 && coarse[0] < 165);
+
+        let rnd = deterministic_rvc_rnd_tensor(RVC_RND_CHANNELS, 4);
+        assert_eq!(rnd.len(), RVC_RND_CHANNELS * 4);
+        assert!(rnd.iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -1146,6 +1146,10 @@ pub struct ConfigureLocalOnnxPayload {
     pub ort_dylib_path: Option<String>,
     pub separator_model_path: Option<String>,
     pub rmvpe_model_path: Option<String>,
+    #[serde(default)]
+    pub contentvec_model_path: Option<String>,
+    #[serde(default)]
+    pub rvc_model_path: Option<String>,
     pub execution_provider: LocalOnnxExecutionProvider,
 }
 
@@ -1169,6 +1173,8 @@ fn apply_local_onnx_payload(
         ort_dylib_path: normalize_opt_path(payload.ort_dylib_path),
         separator_model_path: normalize_opt_path(payload.separator_model_path),
         rmvpe_model_path: normalize_opt_path(payload.rmvpe_model_path),
+        contentvec_model_path: normalize_opt_path(payload.contentvec_model_path),
+        rvc_model_path: normalize_opt_path(payload.rvc_model_path),
         execution_provider: payload.execution_provider,
         ..base
     }
@@ -1445,6 +1451,8 @@ mod tests {
             "ort_dylib_path": "  /usr/lib64/libonnxruntime.so  ",
             "separator_model_path": "/models/mel_band_roformer.onnx",
             "rmvpe_model_path": "   ",
+            "contentvec_model_path": "/models/contentvec_768.onnx",
+            "rvc_model_path": "/models/singer_rvc_v2.onnx",
             "execution_provider": "cuda"
         }"#;
         let payload: ConfigureLocalOnnxPayload = serde_json::from_str(payload_json).unwrap();
@@ -1459,12 +1467,22 @@ mod tests {
             Some("/models/mel_band_roformer.onnx")
         );
         assert_eq!(merged.rmvpe_model_path, None);
+        assert_eq!(
+            merged.contentvec_model_path.as_deref(),
+            Some("/models/contentvec_768.onnx")
+        );
+        assert_eq!(
+            merged.rvc_model_path.as_deref(),
+            Some("/models/singer_rvc_v2.onnx")
+        );
         assert_eq!(merged.execution_provider, LocalOnnxExecutionProvider::Cuda);
         assert_eq!(merged.separator_sample_rate, 44_100);
 
         let status = probe_local_onnx(&merged);
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(serialized.contains("\"execution_provider\":\"cuda\""));
+        assert!(serialized.contains("\"contentvec_model_ready\":false"));
+        assert!(serialized.contains("\"rvc_model_ready\":false"));
     }
 
     #[test]

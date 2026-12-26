@@ -26,8 +26,8 @@ use veora_nn::{
 use crate::blob_store::BlobStore;
 use crate::db::StateDb;
 use crate::local_onnx::{
-    extract_f0_rmvpe_local_onnx, probe_local_onnx, separate_stems_local_onnx, LocalOnnxConfig,
-    LocalOnnxStatus,
+    convert_vocal_rvc_local_onnx, extract_f0_rmvpe_local_onnx, probe_local_onnx,
+    separate_stems_local_onnx, LocalOnnxConfig, LocalOnnxRvcRequest, LocalOnnxStatus,
 };
 use crate::models::ModelManager;
 use crate::native_simd_profile;
@@ -656,24 +656,28 @@ impl PipelineOrchestrator {
         }
         let f0_edit_hash = format!("{:x}", h.finalize());
         let vt_json = serde_json::to_string(&project.config.voice_target)?;
-        let vc_tier_key = if node_status.reachable {
-            if node_status.health.as_ref().is_some_and(|h| h.capabilities.rvc_v2_48k) {
-                "neural:rvc_v2"
-            } else if node_status.health.as_ref().is_some_and(|h| h.capabilities.seed_vc) {
-                "neural:seed_vc"
-            } else {
-                if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
-                    return Err(CoreError::Other(format!(
-                        "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} lacks RVC v2 48k / Seed-VC.",
-                        node_cfg.endpoint_url
-                    )));
-                }
-                "preview:veora-nn-hnm"
+        let onnx_vc_override: Option<&str> = match &project.config.voice_target {
+            VoiceTargetConfig::NativeCapsule { capsule_path }
+                if capsule_path.to_ascii_lowercase().ends_with(".onnx") =>
+            {
+                Some(capsule_path.as_str())
             }
+            _ => None,
+        };
+        let vc_tier_key = if node_status.reachable
+            && node_status.health.as_ref().is_some_and(|h| h.capabilities.rvc_v2_48k)
+        {
+            "neural:rvc_v2"
+        } else if node_status.reachable
+            && node_status.health.as_ref().is_some_and(|h| h.capabilities.seed_vc)
+        {
+            "neural:seed_vc"
+        } else if local_onnx_status.can_run_rvc_with_override(onnx_vc_override) {
+            "local-onnx:rvc_v2"
         } else {
             if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                 return Err(CoreError::Other(format!(
-                    "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} is unavailable.",
+                    "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} is unavailable/lacks RVC v2/Seed-VC and local ONNX ContentVec+RVC v2 is not ready.",
                     node_cfg.endpoint_url
                 )));
             }
@@ -696,22 +700,22 @@ impl PipelineOrchestrator {
                             emit_done(StageId::VoiceConvert, true, 0, &cp.backend_used, "命中神经合成缓存");
                             (cb, m.converted_vocal_blob, m.alignment, m.auto_vocal_match_gain_db)
                         } else {
-                            let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
+                            let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                             emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                             (cb, ch, al, am)
                         }
                     } else {
-                        let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
+                        let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                         emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                         (cb, ch, al, am)
                     }
                 } else {
-                    let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
+                    let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                     emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                     (cb, ch, al, am)
                 }
             } else {
-                let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status)?;
+                let (cb, ch, al, am, be) = self.compute_vc_with_node(&pid, &lead_dry, &orig_f0, &edited_f0, &project.config, &vc_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                 emit_done(StageId::VoiceConvert, false, 1, &be, "人声转换合成完成");
                 (cb, ch, al, am)
             };
@@ -980,7 +984,20 @@ impl PipelineOrchestrator {
     ) -> Result<(AudioBuffer, String, veora_dsp::AlignmentResult, f32, String), CoreError> {
         let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
         let node_status = probe_neural_node(&node_cfg);
-        self.compute_vc_with_node(pid, lead_dry, orig_f0, edited_f0, cfg, fp, &node_cfg, &node_status)
+        let local_onnx_cfg = LocalOnnxConfig::load(&self.data_dir).unwrap_or_default();
+        let local_onnx_status = probe_local_onnx(&local_onnx_cfg);
+        self.compute_vc_with_node(
+            pid,
+            lead_dry,
+            orig_f0,
+            edited_f0,
+            cfg,
+            fp,
+            &node_cfg,
+            &node_status,
+            &local_onnx_cfg,
+            &local_onnx_status,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -994,6 +1011,8 @@ impl PipelineOrchestrator {
         fp: &str,
         node_cfg: &NeuralNodeConfig,
         node_status: &NeuralNodeStatus,
+        local_onnx_cfg: &LocalOnnxConfig,
+        local_onnx_status: &LocalOnnxStatus,
     ) -> Result<(AudioBuffer, String, veora_dsp::AlignmentResult, f32, String), CoreError> {
         let t0 = Instant::now();
         let engine_opt = node_status.health.as_ref().and_then(|h| {
@@ -1072,12 +1091,46 @@ impl PipelineOrchestrator {
             None
         };
 
+        let onnx_override: Option<&Path> = match &cfg.voice_target {
+            VoiceTargetConfig::NativeCapsule { capsule_path }
+                if capsule_path.to_ascii_lowercase().ends_with(".onnx") =>
+            {
+                Some(Path::new(capsule_path.as_str()))
+            }
+            _ => None,
+        };
+        let onnx_override_str = onnx_override.and_then(|p| p.to_str());
+
+        let neural_attempt = match neural_attempt {
+            Some(hit) => Some(hit),
+            None if local_onnx_status.can_run_rvc_with_override(onnx_override_str) => {
+                let rvc_req = LocalOnnxRvcRequest {
+                    rvc_model_path: onnx_override,
+                    semitone_shift: 0.0,
+                    speaker_id: None,
+                    f0_override_10ms: Some(edited_f0),
+                };
+                match convert_vocal_rvc_local_onnx(lead_dry, &rvc_req, local_onnx_cfg) {
+                    Ok(res) => Some((res.audio, res.backend)),
+                    Err(e) => {
+                        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                            return Err(CoreError::Other(format!(
+                                "StrictStudio blocked HNM fallback after local ONNX RVC v2 failed: {e}"
+                            )));
+                        }
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
         let (mut converted, backend_used) = if let Some((buf, be)) = neural_attempt {
             (buf, be)
         } else {
             if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                 return Err(CoreError::Other(format!(
-                    "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} is unavailable or lacks RVC v2 48k / Seed-VC.",
+                    "StrictStudio blocked pure-Rust HNM preview synthesis: studio neural node {} is unavailable/lacks RVC v2/Seed-VC and local ONNX ContentVec+RVC v2 is not ready.",
                     node_cfg.endpoint_url
                 )));
             }

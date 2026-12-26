@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 32,
-  "last_mode": "red_team_prune",
+  "round_count": 33,
+  "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-26T09:50:00Z",
+  "last_updated_utc": "2026-12-26T11:05:00Z",
   "baseline": {
-    "workspace_tests_passed": 95,
+    "workspace_tests_passed": 97,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 734,
+    "desktop_vite_build_ms": 718,
     "curate_114s_audio_ms": 100,
     "curate_114s_max_rss_kb": 72896,
     "curate_114s_dereverb_ms": 190,
@@ -52,6 +52,7 @@
     "R29: Desktop Local ONNX Panel (Tauri get_local_onnx_status/configure_local_onnx IPC + optional veora-desktop local-onnx feature, ThreeModeStudioDrawer inline Local ONNX readiness badge & collapsible drawer for ORT dylib / Mel-Band RoFormer .onnx / RMVPE .onnx / EP selector with transparent status pills & warnings)",
     "R30: Mode 1/3 Master Export & Streaming Loudness Presets (veora-dsp::mixer::{LoudnessPreset, MasterExportRequest, MasterExportResult, export_master_audio_file} supporting Spotify -14 LUFS / Apple Music -16 LUFS / Bilibili -14 LUFS / Club -11 LUFS / Custom with verified BS.1770-4 LUFS + 4x True-Peak MasteringQcReport & atomic 24-bit WAV/32f WAV/24-bit FLAC export, CLI `veora master --preset --format --json`, Tauri `export_master_with_preset` IPC, and Desktop Mode 1 & Mode 3 one-click lossless master export strip)",
     "R31: Mode 2/3 Dataset Augmentation & De-Reverb Pre-Clean (bounded std::thread::scope parallel decoding/resampling in veora-core::dataset and parallel per-source VAD/metric/voiceprint curation in veora-dsp::purity preserving deterministic ordering, curate_dataset_files_with_node dispatching remote UVR-DeReverb when online with StrictStudio fail-closed & AllowPreviewWithWarning transparent DSP fallback, CLI `veora curate --pre-dereverb --json` & `veora hunt --pre-dereverb`, Tauri Mode 2 & Mode 3 pre_dereverb wiring + Desktop UI backend badges)",
-    "R32: Red-Team & Prune (eliminated redundant full-buffer AudioBuffer::clone in veora-dsp::codec export_wav/export_flac_24bit saving ~92 MB peak RAM on 4-min stereo masters, added PID+AtomicU64 unique .tmp paths & RAII TempFileGuard cleanup, sanitized NaN/Inf samples before WAV/FLAC encoding, avoided retaining slice buffers in dataset.rs when forge_vvoice=false and deduplicated atomic manifest writer, added 2 red-team unit tests, verified 95/95 Rust + 2/2 Python tests, 0 clippy warnings across default & local-onnx features, 0 TODO/FIXME, and release benchmarks: 114s parallel curate 100ms / 73 MB RSS, 214s stereo WAV24 master 980ms / 87 MB RSS, FLAC24 1.14s, 8-defect patch 1.05s)"
+    "R32: Red-Team & Prune (eliminated redundant full-buffer AudioBuffer::clone in veora-dsp::codec export_wav/export_flac_24bit saving ~92 MB peak RAM on 4-min stereo masters, added PID+AtomicU64 unique .tmp paths & RAII TempFileGuard cleanup, sanitized NaN/Inf samples before WAV/FLAC encoding, avoided retaining slice buffers in dataset.rs when forge_vvoice=false and deduplicated atomic manifest writer, added 2 red-team unit tests, verified 95/95 Rust + 2/2 Python tests, 0 clippy warnings across default & local-onnx features, 0 TODO/FIXME, and release benchmarks: 114s parallel curate 100ms / 73 MB RSS, 214s stereo WAV24 master 980ms / 87 MB RSS, FLAC24 1.14s, 8-defect patch 1.05s)",
+    "R33: Local ONNX ContentVec + RVC v2 Vocal Conversion (extended veora-core::local_onnx with ContentVec/HuBERT 768-D feature extraction, 2x frame upsampling, canonical 256-bin Mel-scale F0 quantization, 5/6-input RVC v2 ONNX synthesizer dispatch & deterministic latent noise; wired Stage 4 DAG VoiceConvert to local-onnx:rvc_v2 with StrictStudio fail-closed & cache tier fingerprinting; added CLI `veora onnx configure --contentvec-model --rvc-model --rvc-sr --speaker-id`, Tauri IPC & Desktop Local ONNX drawer pickers + readiness pills)"
   ]
 }

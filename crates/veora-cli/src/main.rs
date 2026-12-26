@@ -56,7 +56,7 @@ USAGE:
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
   veora node (status [--url <url>] [--json] | diagnose [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
-  veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
+  veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--contentvec-model <path.onnx>] [--rvc-model <path.onnx>] [--rvc-sr <hz>] [--speaker-id <id>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
   veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
@@ -1390,14 +1390,16 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             let mut out = format!(
-                "[Veora Local ONNX] compiled_in={} enabled={} ep={} dylib={} (exists={}) separator_ready={} rmvpe_ready={}",
+                "[Veora Local ONNX] compiled_in={} enabled={} ep={} dylib={} (exists={}) separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={}",
                 status.compiled_in,
                 status.enabled,
                 status.execution_provider.as_str(),
                 status.ort_dylib_resolved.as_deref().unwrap_or("<unresolved>"),
                 status.ort_dylib_exists,
                 status.separator_model_ready,
-                status.rmvpe_model_ready
+                status.rmvpe_model_ready,
+                status.contentvec_model_ready,
+                status.rvc_model_ready
             );
             for w in &status.warnings {
                 out.push_str(&format!("\n  [WARN] {w}"));
@@ -1414,6 +1416,24 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
             }
             if let Some(rmvpe) = parse_arg(args, "--rmvpe-model") {
                 cfg.rmvpe_model_path = if rmvpe.trim().is_empty() { None } else { Some(rmvpe) };
+            }
+            if let Some(cv) = parse_arg(args, "--contentvec-model") {
+                cfg.contentvec_model_path = if cv.trim().is_empty() { None } else { Some(cv) };
+            }
+            if let Some(rvc) = parse_arg(args, "--rvc-model") {
+                cfg.rvc_model_path = if rvc.trim().is_empty() { None } else { Some(rvc) };
+            }
+            if let Some(sr_str) = parse_arg(args, "--rvc-sr") {
+                cfg.rvc_sample_rate = sr_str
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --rvc-sr '{sr_str}'"))?
+                    .clamp(16_000, 96_000);
+            }
+            if let Some(sid_str) = parse_arg(args, "--speaker-id") {
+                cfg.rvc_speaker_id = sid_str
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --speaker-id '{sid_str}'"))?
+                    .max(0);
             }
             if let Some(ep) = parse_arg(args, "--ep") {
                 cfg.execution_provider = ep
@@ -1432,12 +1452,14 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             Ok(format!(
-                "[Veora Local ONNX] Saved config -> enabled={} ep={} dylib_exists={} separator_ready={} rmvpe_ready={}",
+                "[Veora Local ONNX] Saved config -> enabled={} ep={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={}",
                 status.enabled,
                 status.execution_provider.as_str(),
                 status.ort_dylib_exists,
                 status.separator_model_ready,
-                status.rmvpe_model_ready
+                status.rmvpe_model_ready,
+                status.contentvec_model_ready,
+                status.rvc_model_ready
             ))
         }
         other => Err(format!(
@@ -1712,8 +1734,12 @@ mod tests {
         let sep = tmp.join("mel_band_roformer.onnx");
         let rmvpe = tmp.join("rmvpe.onnx");
         std::fs::write(&dylib, b"ORT_DUMMY").unwrap();
+        let contentvec = tmp.join("contentvec_768.onnx");
+        let rvc = tmp.join("voice_rvc_v2.onnx");
         std::fs::write(&sep, b"ROFORMER_ONNX_DUMMY").unwrap();
         std::fs::write(&rmvpe, b"RMVPE_ONNX_DUMMY").unwrap();
+        std::fs::write(&contentvec, b"CONTENTVEC_ONNX_DUMMY").unwrap();
+        std::fs::write(&rvc, b"RVC_V2_ONNX_DUMMY").unwrap();
 
         let cfg_json = execute_onnx_command(
             &sv(&[
@@ -1725,6 +1751,14 @@ mod tests {
                 &sep.to_string_lossy(),
                 "--rmvpe-model",
                 &rmvpe.to_string_lossy(),
+                "--contentvec-model",
+                &contentvec.to_string_lossy(),
+                "--rvc-model",
+                &rvc.to_string_lossy(),
+                "--rvc-sr",
+                "48000",
+                "--speaker-id",
+                "0",
                 "--ep",
                 "cuda",
                 "--enable",
@@ -1739,12 +1773,16 @@ mod tests {
         assert!(st.ort_dylib_exists);
         assert!(st.separator_model_ready);
         assert!(st.rmvpe_model_ready);
+        assert!(st.contentvec_model_ready);
+        assert!(st.rvc_model_ready);
 
         let status_json = execute_onnx_command(&sv(&["onnx", "status", "--json"]), &tmp).unwrap();
         let st2: veora_core::LocalOnnxStatus = serde_json::from_str(&status_json).unwrap();
         assert!(st2.enabled);
         assert!(st2.separator_model_ready);
         assert!(st2.rmvpe_model_ready);
+        assert!(st2.contentvec_model_ready);
+        assert!(st2.rvc_model_ready);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

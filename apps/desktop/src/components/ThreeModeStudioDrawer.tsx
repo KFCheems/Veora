@@ -227,7 +227,7 @@ export function ThreeModeStudioDrawer({
     fallback_policy: "allow_preview_with_warning",
   });
 
-  // Pure-Rust Local ONNX Runtime backend (Mel-Band RoFormer + RMVPE)
+  // Pure-Rust Local ONNX Runtime backend (Mel-Band RoFormer + RMVPE + ContentVec + RVC v2)
   const [onnxStatus, setOnnxStatus] = useState<LocalOnnxStatus | null>(null);
   const [onnxExpanded, setOnnxExpanded] = useState(false);
   const [onnxBusy, setOnnxBusy] = useState(false);
@@ -236,6 +236,8 @@ export function ThreeModeStudioDrawer({
     ort_dylib_path: null,
     separator_model_path: null,
     rmvpe_model_path: null,
+    contentvec_model_path: null,
+    rvc_model_path: null,
     execution_provider: "auto",
   });
 
@@ -428,13 +430,22 @@ export function ThreeModeStudioDrawer({
           ort_dylib_path: s.ort_dylib_resolved,
           separator_model_path: s.separator_model_path,
           rmvpe_model_path: s.rmvpe_model_path,
+          contentvec_model_path: s.contentvec_model_path,
+          rvc_model_path: s.rvc_model_path,
           execution_provider: s.execution_provider,
         });
       })
       .catch(() => undefined);
   }, []);
 
-  const pickOnnxPath = async (field: "ort_dylib_path" | "separator_model_path" | "rmvpe_model_path") => {
+  const pickOnnxPath = async (
+    field:
+      | "ort_dylib_path"
+      | "separator_model_path"
+      | "rmvpe_model_path"
+      | "contentvec_model_path"
+      | "rvc_model_path",
+  ) => {
     try {
       const selected = await open({
         multiple: false,
@@ -1680,6 +1691,42 @@ export function ThreeModeStudioDrawer({
               </button>
             </div>
 
+            <div className="tm-row">
+              <input
+                type="text"
+                placeholder="ContentVec / HuBERT 768-D 声学特征权重 (.onnx)"
+                value={onnxForm.contentvec_model_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, contentvec_model_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("contentvec_model_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选 ContentVec
+              </button>
+            </div>
+
+            <div className="tm-row">
+              <input
+                type="text"
+                placeholder="默认 RVC v2 本地音模权重 (.onnx，48kHz)"
+                value={onnxForm.rvc_model_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, rvc_model_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("rvc_model_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选 RVC v2
+              </button>
+            </div>
+
             {onnxStatus && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 10 }}>
                 <span
@@ -1705,6 +1752,18 @@ export function ThreeModeStudioDrawer({
                   style={{ color: onnxStatus.rmvpe_model_ready ? "#7dffb0" : "var(--ink-secondary)" }}
                 >
                   [{onnxStatus.rmvpe_model_ready ? "READY" : "NONE"}] RMVPE
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.contentvec_model_ready ? "#7dffb0" : "var(--ink-secondary)" }}
+                >
+                  [{onnxStatus.contentvec_model_ready ? "READY" : "NONE"}] ContentVec
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.rvc_model_ready ? "#7dffb0" : "var(--ink-secondary)" }}
+                >
+                  [{onnxStatus.rvc_model_ready ? "READY" : "NONE"}] RVC v2
                 </span>
               </div>
             )}
