@@ -261,7 +261,11 @@ pub fn curate_dataset_files_with_node(
     fs::create_dir_all(&slices_dir)?;
 
     let mut exported_slice_paths = Vec::with_capacity(accepted_pairs.len());
-    let mut accepted_bufs = Vec::with_capacity(accepted_pairs.len());
+    let mut accepted_bufs = if forge_vvoice {
+        Vec::with_capacity(accepted_pairs.len())
+    } else {
+        Vec::new()
+    };
 
     for (idx, (meta, buf)) in accepted_pairs.into_iter().enumerate() {
         let sim_pct = (meta.speaker_similarity * 100.0).round() as u32;
@@ -270,7 +274,9 @@ pub fn curate_dataset_files_with_node(
         let out_path = slices_dir.join(fname);
         export_wav(&buf, &out_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
         exported_slice_paths.push(out_path.to_string_lossy().into_owned());
-        accepted_bufs.push(buf);
+        if forge_vvoice {
+            accepted_bufs.push(buf);
+        }
     }
 
     let mut vvoice_capsule_path = None;
@@ -311,8 +317,27 @@ pub fn curate_dataset_files_with_node(
         curation,
     };
 
-    fs::write(&manifest_path, serde_json::to_string_pretty(&outcome)?)?;
+    write_manifest_atomic(&manifest_path, &outcome)?;
     Ok(outcome)
+}
+
+fn write_manifest_atomic(manifest_path: &Path, outcome: &DatasetCurationOutcome) -> Result<(), CoreError> {
+    let manifest_parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_manifest = manifest_parent.join(format!(
+        ".curation_manifest.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let serialized = serde_json::to_string_pretty(outcome)?;
+    if let Err(e) = fs::write(&tmp_manifest, serialized) {
+        let _ = fs::remove_file(&tmp_manifest);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_manifest, manifest_path) {
+        let _ = fs::remove_file(&tmp_manifest);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// Manually prune user-rejected slices out of a curated dataset's `slices/` directory before
@@ -441,21 +466,7 @@ pub fn prune_curated_dataset_slices(
         0.0
     };
 
-    let manifest_parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_manifest = manifest_parent.join(format!(
-        ".curation_manifest.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let serialized = serde_json::to_string_pretty(&outcome)?;
-    if let Err(e) = fs::write(&tmp_manifest, serialized) {
-        let _ = fs::remove_file(&tmp_manifest);
-        return Err(e.into());
-    }
-    if let Err(e) = fs::rename(&tmp_manifest, manifest_path) {
-        let _ = fs::remove_file(&tmp_manifest);
-        return Err(e.into());
-    }
+    write_manifest_atomic(manifest_path, &outcome)?;
     Ok(outcome)
 }
 

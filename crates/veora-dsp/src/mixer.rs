@@ -930,4 +930,41 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn red_team_master_export_handles_nan_poisoned_and_non_finite_overrides_safely() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_master_red_team_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_path = tmp_dir.join("poison.wav");
+        let out_flac = tmp_dir.join("clean.flac");
+
+        let mut src = make_stereo_sine(48_000, 1.0, 440.0, 1.3);
+        src.channels[0][50] = f32::NAN;
+        src.channels[1][90] = f32::INFINITY;
+        export_wav(&src, &src_path, WavBitDepth::Float32, 48_000).unwrap();
+
+        let res = export_master_audio_file(&MasterExportRequest {
+            input_path: src_path.to_string_lossy().to_string(),
+            output_path: out_flac.to_string_lossy().to_string(),
+            format: ExportBitDepth::Flac24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: Some(f32::NAN),
+            true_peak_ceiling_override: Some(f32::INFINITY),
+            target_sample_rate: None,
+        })
+        .unwrap();
+        assert!(res.qc.after_lufs.is_finite());
+        assert!(res.qc.after_true_peak_dbtp.is_finite());
+        assert!(res.qc.after_true_peak_dbtp <= -0.95);
+        assert!(res.qc.compliant);
+
+        let dec = decode_audio_file(&out_flac).unwrap();
+        assert!(dec.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

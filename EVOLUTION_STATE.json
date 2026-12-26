@@ -1,19 +1,24 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 31,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-26T08:35:00Z",
+  "round_count": 32,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-26T09:50:00Z",
   "baseline": {
-    "workspace_tests_passed": 93,
+    "workspace_tests_passed": 95,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 733,
-    "curate_114s_audio_ms": 490,
-    "inspect_qc_214s_audio_ms": 200,
-    "inspect_qc_214s_max_rss_kb": 61440,
-    "surgical_patch_214s_audio_ms": 470
+    "desktop_vite_build_ms": 734,
+    "curate_114s_audio_ms": 100,
+    "curate_114s_max_rss_kb": 72896,
+    "curate_114s_dereverb_ms": 190,
+    "inspect_qc_214s_stereo_ms": 490,
+    "inspect_qc_214s_stereo_max_rss_kb": 127868,
+    "surgical_patch_214s_stereo_8defects_ms": 1050,
+    "master_wav24_214s_stereo_ms": 980,
+    "master_wav24_214s_stereo_max_rss_kb": 87324,
+    "master_flac24_214s_stereo_ms": 1140
   },
   "completed_milestones": [
     "R1: veora-dsp::qc + veora-core::patch (vocal crack inspector & surgical Hann-crossfade window patcher)",
@@ -46,6 +51,7 @@
     "R28: Red-Team & Prune (converted apply_true_peak_limiter_in_place in veora-dsp::mixer to 0-alloc in-place PDC loop saving ~92 MB peak RAM on 4-min stereo masters, fixed unconditional NaN/Inf sanitization in Mastering QC even when gain_db≈0, closed StrictStudio silent YIN-FFT fallback on local-onnx RMVPE runtime error in dag.rs, added 2-output ONNX tensor bounds guard in local_onnx.rs, added 2 red-team unit tests, verified 0 TODO/FIXME, 214s inspect-qc 200ms / 61 MB RSS, 214s 8-defect patch 470ms / 116 MB RSS, 101s curate 490ms)",
     "R29: Desktop Local ONNX Panel (Tauri get_local_onnx_status/configure_local_onnx IPC + optional veora-desktop local-onnx feature, ThreeModeStudioDrawer inline Local ONNX readiness badge & collapsible drawer for ORT dylib / Mel-Band RoFormer .onnx / RMVPE .onnx / EP selector with transparent status pills & warnings)",
     "R30: Mode 1/3 Master Export & Streaming Loudness Presets (veora-dsp::mixer::{LoudnessPreset, MasterExportRequest, MasterExportResult, export_master_audio_file} supporting Spotify -14 LUFS / Apple Music -16 LUFS / Bilibili -14 LUFS / Club -11 LUFS / Custom with verified BS.1770-4 LUFS + 4x True-Peak MasteringQcReport & atomic 24-bit WAV/32f WAV/24-bit FLAC export, CLI `veora master --preset --format --json`, Tauri `export_master_with_preset` IPC, and Desktop Mode 1 & Mode 3 one-click lossless master export strip)",
-    "R31: Mode 2/3 Dataset Augmentation & De-Reverb Pre-Clean (bounded std::thread::scope parallel decoding/resampling in veora-core::dataset and parallel per-source VAD/metric/voiceprint curation in veora-dsp::purity preserving deterministic ordering, curate_dataset_files_with_node dispatching remote UVR-DeReverb when online with StrictStudio fail-closed & AllowPreviewWithWarning transparent DSP fallback, CLI `veora curate --pre-dereverb --json` & `veora hunt --pre-dereverb`, Tauri Mode 2 & Mode 3 pre_dereverb wiring + Desktop UI backend badges)"
+    "R31: Mode 2/3 Dataset Augmentation & De-Reverb Pre-Clean (bounded std::thread::scope parallel decoding/resampling in veora-core::dataset and parallel per-source VAD/metric/voiceprint curation in veora-dsp::purity preserving deterministic ordering, curate_dataset_files_with_node dispatching remote UVR-DeReverb when online with StrictStudio fail-closed & AllowPreviewWithWarning transparent DSP fallback, CLI `veora curate --pre-dereverb --json` & `veora hunt --pre-dereverb`, Tauri Mode 2 & Mode 3 pre_dereverb wiring + Desktop UI backend badges)",
+    "R32: Red-Team & Prune (eliminated redundant full-buffer AudioBuffer::clone in veora-dsp::codec export_wav/export_flac_24bit saving ~92 MB peak RAM on 4-min stereo masters, added PID+AtomicU64 unique .tmp paths & RAII TempFileGuard cleanup, sanitized NaN/Inf samples before WAV/FLAC encoding, avoided retaining slice buffers in dataset.rs when forge_vvoice=false and deduplicated atomic manifest writer, added 2 red-team unit tests, verified 95/95 Rust + 2/2 Python tests, 0 clippy warnings across default & local-onnx features, 0 TODO/FIXME, and release benchmarks: 114s parallel curate 100ms / 73 MB RSS, 214s stereo WAV24 master 980ms / 87 MB RSS, FLAC24 1.14s, 8-defect patch 1.05s)"
   ]
 }

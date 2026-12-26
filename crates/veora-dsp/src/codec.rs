@@ -1,6 +1,41 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unique_tmp_path(target: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("veora");
+    target.with_file_name(format!(".{stem}.tmp.{}.{seq}", std::process::id()))
+}
 
 use flacenc::bitsink::ByteSink;
 use flacenc::component::BitRepr;
@@ -154,37 +189,40 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioBuffer, DspError> {
     AudioBuffer::from_planar(sample_rate, planar)
 }
 
-/// Atomically persist bytes to disk: write `.tmp` -> `sync_all()` -> `rename`.
+/// Atomically persist bytes to disk: write unique `.tmp` -> `sync_all()` -> `rename`,
+/// with RAII temp cleanup on any failure.
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), DspError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("veora"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
+    let tmp_path = unique_tmp_path(path);
+    let mut guard = TempFileGuard::new(tmp_path.clone());
     {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
+    guard.disarm();
     Ok(())
 }
 
 /// Export WAV (24-bit integer with TPDF dither or 32-bit IEEE float), resampling if needed.
+/// Zero-copy when `buffer.sample_rate == target_sr`.
 pub fn export_wav(
     buffer: &AudioBuffer,
     path: &Path,
     bit_depth: WavBitDepth,
     target_sr: u32,
 ) -> Result<(), DspError> {
-    let buf = if buffer.sample_rate != target_sr {
-        resample_buffer(buffer, target_sr)?
+    let resampled;
+    let buf: &AudioBuffer = if buffer.sample_rate != target_sr {
+        resampled = resample_buffer(buffer, target_sr)?;
+        &resampled
     } else {
-        buffer.clone()
+        buffer
     };
 
     let ch_count = buf.num_channels();
@@ -194,9 +232,12 @@ pub fn export_wav(
     }
 
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let tmp_path = path.with_extension("wav.tmp");
+    let tmp_path = unique_tmp_path(path);
+    let mut guard = TempFileGuard::new(tmp_path.clone());
 
     let spec = match bit_depth {
         WavBitDepth::Int24 => hound::WavSpec {
@@ -222,7 +263,8 @@ pub fn export_wav(
         #[allow(clippy::needless_range_loop)]
         for i in 0..frames {
             for ch in 0..ch_count {
-                let s = buf.channels[ch][i];
+                let raw = buf.channels[ch][i];
+                let s = if raw.is_finite() { raw } else { 0.0 };
                 match bit_depth {
                     WavBitDepth::Int24 => {
                         let d = (s as f64) * SCALE_24 + dither.next_tri();
@@ -251,15 +293,19 @@ pub fn export_wav(
         .open(&tmp_path)?
         .sync_all()?;
     fs::rename(&tmp_path, path)?;
+    guard.disarm();
     Ok(())
 }
 
 /// Export RFC 9639 lossless 24-bit FLAC via pure-Rust `flacenc` with TPDF dither.
+/// Zero-copy when `buffer.sample_rate == target_sr`.
 pub fn export_flac_24bit(buffer: &AudioBuffer, path: &Path, target_sr: u32) -> Result<(), DspError> {
-    let buf = if buffer.sample_rate != target_sr {
-        resample_buffer(buffer, target_sr)?
+    let resampled;
+    let buf: &AudioBuffer = if buffer.sample_rate != target_sr {
+        resampled = resample_buffer(buffer, target_sr)?;
+        &resampled
     } else {
-        buffer.clone()
+        buffer
     };
 
     let ch_count = buf.num_channels();
@@ -274,7 +320,9 @@ pub fn export_flac_24bit(buffer: &AudioBuffer, path: &Path, target_sr: u32) -> R
     #[allow(clippy::needless_range_loop)]
     for i in 0..frames {
         for ch in 0..ch_count {
-            let d = (buf.channels[ch][i] as f64) * SCALE_24 + dither.next_tri();
+            let raw = buf.channels[ch][i];
+            let s = if raw.is_finite() { raw } else { 0.0 };
+            let d = (s as f64) * SCALE_24 + dither.next_tri();
             interleaved_i32.push(d.round().clamp(-8_388_608.0, 8_388_607.0) as i32);
         }
     }
@@ -315,4 +363,52 @@ pub fn export_flac_24bit(buffer: &AudioBuffer, path: &Path, target_sr: u32) -> R
         bytes[9] = bytes[11];
     }
     atomic_write_bytes(path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn red_team_export_wav_and_flac_sanitize_nan_and_leave_zero_tmp_files() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_codec_red_team_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let sr = 48_000u32;
+        let mut ch = vec![0.15_f32; 4_800];
+        ch[10] = f32::NAN;
+        ch[20] = f32::INFINITY;
+        ch[30] = f32::NEG_INFINITY;
+        let buf = AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap();
+
+        let wav32 = tmp_dir.join("out32.wav");
+        let wav24 = tmp_dir.join("out24.wav");
+        let flac24 = tmp_dir.join("out24.flac");
+
+        export_wav(&buf, &wav32, WavBitDepth::Float32, sr).unwrap();
+        export_wav(&buf, &wav24, WavBitDepth::Int24, sr).unwrap();
+        export_flac_24bit(&buf, &flac24, sr).unwrap();
+
+        for p in [&wav32, &wav24, &flac24] {
+            let dec = decode_audio_file(p).unwrap();
+            assert!(
+                dec.channels.iter().all(|c| c.iter().all(|s| s.is_finite())),
+                "decoded {} contained non-finite sample",
+                p.display()
+            );
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leaked temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }
