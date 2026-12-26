@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 27,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-26T04:58:00Z",
+  "round_count": 28,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-26T05:44:00Z",
   "baseline": {
-    "workspace_tests_passed": 84,
+    "workspace_tests_passed": 86,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 713,
-    "curate_114s_audio_ms": 480,
-    "inspect_qc_214s_audio_ms": 440,
-    "inspect_qc_214s_max_rss_kb": 127944,
-    "surgical_patch_214s_audio_ms": 940
+    "desktop_vite_build_ms": 712,
+    "curate_114s_audio_ms": 490,
+    "inspect_qc_214s_audio_ms": 200,
+    "inspect_qc_214s_max_rss_kb": 61440,
+    "surgical_patch_214s_audio_ms": 470
   },
   "completed_milestones": [
     "R1: veora-dsp::qc + veora-core::patch (vocal crack inspector & surgical Hann-crossfade window patcher)",
@@ -42,6 +42,7 @@
     "R24: Red-Team & Prune (eliminated 3x simultaneous full-track decode RSS spike in read_multi_stem_audition_window via sequential build_stem_audition_window_from_paths cutting peak RAM ~67%, replaced O(N*M) fs::canonicalize loop in prune_curated_dataset_slices with O(N+M) HashMap + UUID-isolated atomic manifest rewrite with error cleanup, hardened CharacterAssetVault::save temp cleanup on failure, verified 0 TODO/FIXME and 214s inspect-qc 440ms / 214s 8-defect patch 940ms / curate 480ms)",
     "R25: Mastering QC — BS.1770-4 LUFS & 4x True-Peak Normalization (veora-dsp::mixer::{MasteringQcReport, normalize_master_lufs_true_peak, match_patch_loudness_and_true_peak}, wired Mode 1 surgical patch loudness-matching & <= -1.0 dBTP ceiling to eliminate splice volume jumps, wired Mode 3 master mixdown to verified -14.0 LUFS / <= -1.0 dBTP MasteringQcReport & Desktop UI compliance badge)",
     "R26: CLI Vault & Slice Manager (veora vault list|health|register|update|remove with --no-sha256/--data-dir/--json and veora curate-prune --manifest --exclude ... --json in veora-cli, achieving 100% headless CLI parity with Desktop Mode 2 slice curation and Mode 3 CharacterAssetVault lifecycle management)",
-    "R27: Local ONNX Backend — ort 2.0 load-dynamic (veora-core::local_onnx optional `local-onnx` feature with CUDA/CoreML/DirectML/CPU EP dispatch, chunked Hann overlap-add Mel-Band/BS-RoFormer ONNX vocal separation, exact 128-band Slaney log-Mel + 360-bin RMVPE ONNX F0 extraction, DAG Stage 1/3 integration with cache tier fingerprinting & honest fail-closed probe, and CLI `veora onnx status|configure --json`)"
+    "R27: Local ONNX Backend — ort 2.0 load-dynamic (veora-core::local_onnx optional `local-onnx` feature with CUDA/CoreML/DirectML/CPU EP dispatch, chunked Hann overlap-add Mel-Band/BS-RoFormer ONNX vocal separation, exact 128-band Slaney log-Mel + 360-bin RMVPE ONNX F0 extraction, DAG Stage 1/3 integration with cache tier fingerprinting & honest fail-closed probe, and CLI `veora onnx status|configure --json`)",
+    "R28: Red-Team & Prune (converted apply_true_peak_limiter_in_place in veora-dsp::mixer to 0-alloc in-place PDC loop saving ~92 MB peak RAM on 4-min stereo masters, fixed unconditional NaN/Inf sanitization in Mastering QC even when gain_db≈0, closed StrictStudio silent YIN-FFT fallback on local-onnx RMVPE runtime error in dag.rs, added 2-output ONNX tensor bounds guard in local_onnx.rs, added 2 red-team unit tests, verified 0 TODO/FIXME, 214s inspect-qc 200ms / 61 MB RSS, 214s 8-defect patch 470ms / 116 MB RSS, 101s curate 490ms)"
   ]
 }

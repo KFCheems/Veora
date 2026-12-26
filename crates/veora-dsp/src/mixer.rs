@@ -429,6 +429,20 @@ pub struct MasteringQcReport {
     pub compliant: bool,
 }
 
+fn sanitize_non_finite_in_place(buffer: &mut AudioBuffer) {
+    for ch in &mut buffer.channels {
+        for s in ch.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
+    }
+}
+
+/// Zero-allocation in-place 4x oversampled True-Peak limiter with PDC latency compensation.
+///
+/// Safe in-place because write index `i - latency` strictly lags behind read index `i`
+/// (with `latency == 0` writing back to `i` immediately after reading `i`).
 fn apply_true_peak_limiter_in_place(buffer: &mut AudioBuffer, ceiling_dbtp: f32) {
     let frames = buffer.num_frames();
     if frames == 0 || buffer.num_channels() == 0 {
@@ -438,37 +452,46 @@ fn apply_true_peak_limiter_in_place(buffer: &mut AudioBuffer, ceiling_dbtp: f32)
     let mut limiter = TruePeakLimiter::new(sr, ceiling_dbtp);
     let latency = limiter.latency_samples();
     let stereo = buffer.num_channels() >= 2;
-    let mut out_l = Vec::with_capacity(frames);
-    let mut out_r = if stereo {
-        Vec::with_capacity(frames)
-    } else {
-        Vec::new()
-    };
 
-    for i in 0..(frames + latency) {
-        let mut il = if i < frames {
-            let s = buffer.channels[0][i];
-            if s.is_finite() { s } else { 0.0 }
-        } else {
-            0.0
-        };
-        let mut ir = if stereo && i < frames {
-            let s = buffer.channels[1][i];
-            if s.is_finite() { s } else { 0.0 }
-        } else {
-            il
-        };
-        limiter.process_stereo(&mut il, &mut ir);
-        if i >= latency {
-            out_l.push(il);
-            if stereo {
-                out_r.push(ir);
+    if stereo {
+        let (left_slice, right_rest) = buffer.channels.split_at_mut(1);
+        let ch_l = &mut left_slice[0];
+        let ch_r = &mut right_rest[0];
+        for i in 0..(frames + latency) {
+            let mut il = if i < frames {
+                let s = ch_l[i];
+                if s.is_finite() { s } else { 0.0 }
+            } else {
+                0.0
+            };
+            let mut ir = if i < frames {
+                let s = ch_r[i];
+                if s.is_finite() { s } else { 0.0 }
+            } else {
+                0.0
+            };
+            limiter.process_stereo(&mut il, &mut ir);
+            if i >= latency {
+                let dst = i - latency;
+                ch_l[dst] = il;
+                ch_r[dst] = ir;
             }
         }
-    }
-    buffer.channels[0] = out_l;
-    if stereo {
-        buffer.channels[1] = out_r;
+    } else {
+        let ch_l = &mut buffer.channels[0];
+        for i in 0..(frames + latency) {
+            let mut il = if i < frames {
+                let s = ch_l[i];
+                if s.is_finite() { s } else { 0.0 }
+            } else {
+                0.0
+            };
+            let mut ir = il;
+            limiter.process_stereo(&mut il, &mut ir);
+            if i >= latency {
+                ch_l[i - latency] = il;
+            }
+        }
     }
 
     // Final safety ceiling trim in case an ultra-sharp intersample transient exceeded ceiling by >0.05 dB.
@@ -502,6 +525,7 @@ pub fn normalize_master_lufs_true_peak(
         -1.0
     };
 
+    sanitize_non_finite_in_place(buffer);
     let before_lufs = measure_loudness(buffer)?.integrated_lufs;
     let before_true_peak_dbtp = measure_true_peak_dbtp(buffer);
 
@@ -514,11 +538,7 @@ pub fn normalize_master_lufs_true_peak(
         let lin = db_to_linear(gain_db);
         for ch in &mut buffer.channels {
             for s in ch.iter_mut() {
-                if s.is_finite() {
-                    *s *= lin;
-                } else {
-                    *s = 0.0;
-                }
+                *s *= lin;
             }
         }
     }
@@ -578,6 +598,7 @@ pub fn match_patch_loudness_and_true_peak(
         -1.0
     };
 
+    sanitize_non_finite_in_place(patched_sub);
     let ref_lufs = measure_loudness(reference_ctx)?.integrated_lufs;
     let sub_lufs = measure_loudness(patched_sub)?.integrated_lufs;
 
@@ -684,5 +705,33 @@ mod tests {
             "patched loudness mismatch: ref={ref_lufs}, after={after_lufs}"
         );
         assert!(after_tp <= -0.95, "patched true peak exceeded ceiling: {after_tp}");
+    }
+
+    #[test]
+    fn red_team_mastering_qc_sanitizes_nan_inf_and_runs_zero_alloc_in_place() {
+        // Poison a near-target track (where gain_db could be ~0.0) with NaN/Inf + hot peak.
+        let mut buf = make_stereo_sine(48_000, 1.0, 440.0, 1.35);
+        buf.channels[0][100] = f32::NAN;
+        buf.channels[1][200] = f32::INFINITY;
+        buf.channels[0][300] = f32::NEG_INFINITY;
+
+        let ptr_l_before = buf.channels[0].as_ptr();
+        let ptr_r_before = buf.channels[1].as_ptr();
+
+        let rep = normalize_master_lufs_true_peak(&mut buf, -14.0, -1.0).unwrap();
+        assert!(rep.after_lufs.is_finite());
+        assert!(rep.after_true_peak_dbtp.is_finite());
+        assert!(rep.after_true_peak_dbtp <= -0.95);
+        assert!(buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+        assert_eq!(
+            buf.channels[0].as_ptr(),
+            ptr_l_before,
+            "in-place true-peak limiter must not reallocate channel 0"
+        );
+        assert_eq!(
+            buf.channels[1].as_ptr(),
+            ptr_r_before,
+            "in-place true-peak limiter must not reallocate channel 1"
+        );
     }
 }

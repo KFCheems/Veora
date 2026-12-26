@@ -609,13 +609,13 @@ impl PipelineOrchestrator {
                         emit_done(StageId::PitchExtract, true, 0, &cp.backend_used, "命中音高曲线缓存");
                         (m.original_f0_hz, m.confidence, m.source_median_midi, true, cp.backend_used)
                     } else {
-                        self.compute_pitch(&pid, &lead_dry, &pitch_fp, &local_onnx_cfg, &local_onnx_status)?
+                        self.compute_pitch(&pid, &lead_dry, &pitch_fp, node_cfg.fallback_policy, &local_onnx_cfg, &local_onnx_status)?
                     }
                 } else {
-                    self.compute_pitch(&pid, &lead_dry, &pitch_fp, &local_onnx_cfg, &local_onnx_status)?
+                    self.compute_pitch(&pid, &lead_dry, &pitch_fp, node_cfg.fallback_policy, &local_onnx_cfg, &local_onnx_status)?
                 }
             } else {
-                self.compute_pitch(&pid, &lead_dry, &pitch_fp, &local_onnx_cfg, &local_onnx_status)?
+                self.compute_pitch(&pid, &lead_dry, &pitch_fp, node_cfg.fallback_policy, &local_onnx_cfg, &local_onnx_status)?
             };
         if !pitch_hit {
             emit_done(StageId::PitchExtract, false, 1, &pitch_backend, "音高曲线提取完成");
@@ -915,6 +915,7 @@ impl PipelineOrchestrator {
         pid: &str,
         lead_dry: &AudioBuffer,
         fp: &str,
+        fallback_policy: FallbackPolicy,
         local_onnx_cfg: &LocalOnnxConfig,
         local_onnx_status: &LocalOnnxStatus,
     ) -> Result<PitchComputeResult, CoreError> {
@@ -923,7 +924,12 @@ impl PipelineOrchestrator {
         let (f0_hz, confidence, backend_used) = if local_onnx_status.can_run_rmvpe() {
             match extract_f0_rmvpe_local_onnx(&mono, INTERNAL_SAMPLE_RATE, F0_HOP_SAMPLES, local_onnx_cfg) {
                 Ok(res) => (res.f0_hz, res.confidence, res.backend),
-                Err(_) => {
+                Err(e) => {
+                    if fallback_policy == FallbackPolicy::StrictStudio {
+                        return Err(CoreError::Other(format!(
+                            "StrictStudio blocked YIN-FFT fallback after local-onnx RMVPE failed: {e}"
+                        )));
+                    }
                     let track = extract_f0_yin_fft(&mono, INTERNAL_SAMPLE_RATE, F0_HOP_SAMPLES, 70.0, 950.0);
                     (track.f0_hz, track.confidence, "native-yin-fft".to_string())
                 }

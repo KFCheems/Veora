@@ -721,6 +721,14 @@ mod runtime {
                 let (_, back_data) = outputs[1]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| CoreError::Other(format!("ort backing output extract failed: {e}")))?;
+                if data.len() < 2 * chunk_samples || back_data.len() < 2 * chunk_samples {
+                    return Err(CoreError::Other(format!(
+                        "separator ONNX 2-output tensors too short: vocal={}, backing={}, expected>={}",
+                        data.len(),
+                        back_data.len(),
+                        2 * chunk_samples
+                    )));
+                }
                 has_explicit_backing = true;
                 for i in 0..copy_len {
                     let w = hann[i];
@@ -1011,5 +1019,22 @@ mod tests {
         assert!(extract_f0_rmvpe_local_onnx(&vec![0.0_f32; 480], 48_000, 480, &loaded).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_rmvpe_decoder_and_log_mel_survive_nan_inf_and_truncated_salience() {
+        let poisoned_audio = vec![0.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        let (mel, orig, padded) = compute_rmvpe_log_mel(&poisoned_audio);
+        assert_eq!(padded % 32, 0);
+        assert!(padded >= orig);
+        assert!(mel.iter().all(|v| v.is_finite()));
+
+        // Truncated & NaN-poisoned salience must never panic or emit NaN F0/confidence.
+        let mut bad_salience = vec![f32::NAN; RMVPE_N_CLASS + 10];
+        bad_salience[10] = f32::INFINITY;
+        let (f0, conf) = decode_rmvpe_salience(&bad_salience, 3, RMVPE_DEFAULT_THRESHOLD);
+        assert_eq!(f0.len(), 3);
+        assert!(f0.iter().all(|v| v.is_finite() && *v == 0.0));
+        assert!(conf.iter().all(|v| v.is_finite()));
     }
 }
