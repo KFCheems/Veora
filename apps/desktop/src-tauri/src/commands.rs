@@ -8,22 +8,22 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    build_stem_audition_window_from_paths, build_waveform_peaks, build_waveform_pitch_overlay,
-    curate_dataset_files_with_node, diagnose_neural_node, encode_wav_window_pcm16_b64,
-    prune_curated_dataset_slices, StemAuditionWindow, WaveformPitchOverlay,
-    download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
-    AutonomousCoverRequest, AutonomousProgressEvent, CommunityDownloadOutcome,
-    CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_local_onnx,
-    probe_neural_node, register_trained_voice_to_vault, render_music_video, submit_neural_train,
-    batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
-    BatchAutoPatchRequest, BatchAutoPatchResult, CacheStats, CharacterAssetCard, CharacterAssetVault,
+    batch_auto_patch_vocal_buffer_with_node, build_stem_audition_window_from_paths,
+    build_waveform_peaks, build_waveform_pitch_overlay, cancel_neural_train,
+    curate_dataset_files_with_node, diagnose_neural_node, download_community_rvc_model,
+    encode_wav_window_pcm16_b64, execute_autonomous_cover_with_progress, hunt_voice_waterfall,
+    poll_neural_train, probe_local_onnx, probe_neural_node, prune_curated_dataset_slices,
+    register_trained_voice_to_vault, render_music_video, submit_neural_train,
+    surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome, AutonomousCoverRequest,
+    AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult, CacheStats,
+    CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
-    ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig,
-    NeuralNodeStatus, NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator,
-    RegisterAssetInput, SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
-    UpdateAssetInput, VaultHealthReport, VideoExportRequest, VideoExportResult, VoiceHuntPlan,
-    VoiceHuntRequest,
+    ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig, NeuralNodeStatus, NeuralTrainJobStatus,
+    NeuralTrainRequest, PipelineOrchestrator, RegisterAssetInput, SceneDirector,
+    StemAuditionWindow, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState, UpdateAssetInput,
+    VaultHealthReport, VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
+    WaveformPitchOverlay,
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
@@ -1326,6 +1326,36 @@ pub async fn poll_neural_train_job(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn cancel_neural_train_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<NeuralTrainJobStatus, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = NeuralNodeConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        let status = cancel_neural_train(&cfg, &job_id).map_err(|e| e.to_string())?;
+        let _ = app.emit(
+            "veora://studio-progress",
+            AutonomousProgressEvent {
+                mode: "mode2_train".to_string(),
+                stage: "remote_rvc_train".to_string(),
+                status: "blocked".to_string(),
+                progress: status.progress.clamp(0.0, 1.0),
+                detail: format!(
+                    "已中止训练 {} ({:?} · Epoch {}/{})",
+                    status.job_id, status.state, status.current_epoch, status.total_epochs
+                ),
+                elapsed_ms: 0,
+            },
+        );
+        Ok(status)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,5 +1568,36 @@ mod tests {
         assert!(json.contains("\"midi_bins\""));
         assert!(json.contains("\"min_midi\":63.0"));
         assert!(json.contains("\"backend\":\"dsp:yin-fft\""));
+    }
+
+    #[test]
+    fn train_job_telemetry_ipc_serialization_matches_ui_schema() {
+        let status = NeuralTrainJobStatus {
+            job_id: "train_live01".to_string(),
+            voice_name: "Kokoro".to_string(),
+            state: TrainJobState::Training,
+            current_epoch: 80,
+            total_epochs: 200,
+            progress: 0.4,
+            loss_g: Some(12.3),
+            loss_d: Some(1.7),
+            mel_loss: Some(16.4),
+            eta_secs: Some(320),
+            model_path: None,
+            index_path: None,
+            sample_preview_path: None,
+            message: "EPOCH 80/200".to_string(),
+            warnings: vec![],
+            loss_history: vec![veora_core::TrainLossPoint {
+                epoch: 80,
+                loss_g: Some(12.3),
+                loss_d: Some(1.7),
+                mel_loss: Some(16.4),
+            }],
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains("\"mel_loss\":16.4"));
+        assert!(json.contains("\"loss_history\""));
+        assert!(json.contains("\"eta_secs\":320"));
     }
 }

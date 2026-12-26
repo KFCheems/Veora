@@ -230,6 +230,15 @@ pub struct NeuralTrainRequest {
     pub build_faiss_index: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainLossPoint {
+    pub epoch: u32,
+    pub loss_g: Option<f32>,
+    pub loss_d: Option<f32>,
+    #[serde(default)]
+    pub mel_loss: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NeuralTrainJobStatus {
     pub job_id: String,
@@ -240,6 +249,8 @@ pub struct NeuralTrainJobStatus {
     pub progress: f32,
     pub loss_g: Option<f32>,
     pub loss_d: Option<f32>,
+    #[serde(default)]
+    pub mel_loss: Option<f32>,
     pub eta_secs: Option<u64>,
     pub model_path: Option<String>,
     pub index_path: Option<String>,
@@ -247,6 +258,8 @@ pub struct NeuralTrainJobStatus {
     pub message: String,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub loss_history: Vec<TrainLossPoint>,
 }
 
 struct ParsedHttpUrl {
@@ -589,11 +602,7 @@ pub fn submit_neural_train(
     Ok(serde_json::from_str(&body)?)
 }
 
-/// Poll live progress (`GET /v1/train/{job_id}`) for an active or completed GPU training job.
-pub fn poll_neural_train(
-    cfg: &NeuralNodeConfig,
-    job_id: &str,
-) -> Result<NeuralTrainJobStatus, CoreError> {
+fn validate_train_job_id(job_id: &str) -> Result<&str, CoreError> {
     let trimmed = job_id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -604,6 +613,15 @@ pub fn poll_neural_train(
     {
         return Err(CoreError::Other(format!("invalid training job_id '{job_id}'")));
     }
+    Ok(trimmed)
+}
+
+/// Poll live progress (`GET /v1/train/{job_id}`) for an active or completed GPU training job.
+pub fn poll_neural_train(
+    cfg: &NeuralNodeConfig,
+    job_id: &str,
+) -> Result<NeuralTrainJobStatus, CoreError> {
+    let trimmed = validate_train_job_id(job_id)?;
     let path = format!("/v1/train/{trimmed}");
     let (status, body) = http_json_request(
         cfg,
@@ -616,6 +634,31 @@ pub fn poll_neural_train(
     if !(200..=299).contains(&status) {
         return Err(CoreError::Other(format!(
             "neural train poll failed (HTTP {status}): {}",
+            body.trim()
+        )));
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// Safely request cancellation (`POST /v1/train/{job_id}/cancel`) of an active remote GPU
+/// training job and return its updated status.
+pub fn cancel_neural_train(
+    cfg: &NeuralNodeConfig,
+    job_id: &str,
+) -> Result<NeuralTrainJobStatus, CoreError> {
+    let trimmed = validate_train_job_id(job_id)?;
+    let path = format!("/v1/train/{trimmed}/cancel");
+    let (status, body) = http_json_request(
+        cfg,
+        "POST",
+        &path,
+        Some("{}"),
+        Duration::from_secs(3),
+        Duration::from_secs(10),
+    )?;
+    if !(200..=299).contains(&status) {
+        return Err(CoreError::Other(format!(
+            "neural train cancel failed (HTTP {status}): {}",
             body.trim()
         )));
     }
@@ -1183,12 +1226,14 @@ mod tests {
                         progress: 0.0,
                         loss_g: None,
                         loss_d: None,
+                        mel_loss: None,
                         eta_secs: Some(900),
                         model_path: None,
                         index_path: None,
                         sample_preview_path: None,
                         message: "Queued on RTX 4090".into(),
                         warnings: vec![],
+                        loss_history: vec![],
                     })
                     .unwrap(),
                     1 => serde_json::to_string(&NeuralTrainJobStatus {
@@ -1200,12 +1245,19 @@ mod tests {
                         progress: 0.5,
                         loss_g: Some(14.2),
                         loss_d: Some(1.8),
+                        mel_loss: Some(18.6),
                         eta_secs: Some(420),
                         model_path: None,
                         index_path: None,
                         sample_preview_path: None,
                         message: "Epoch 100/200".into(),
                         warnings: vec![],
+                        loss_history: vec![TrainLossPoint {
+                            epoch: 100,
+                            loss_g: Some(14.2),
+                            loss_d: Some(1.8),
+                            mel_loss: Some(18.6),
+                        }],
                     })
                     .unwrap(),
                     _ => serde_json::to_string(&NeuralTrainJobStatus {
@@ -1217,12 +1269,27 @@ mod tests {
                         progress: 1.0,
                         loss_g: Some(8.4),
                         loss_d: Some(1.4),
+                        mel_loss: Some(10.2),
                         eta_secs: Some(0),
                         model_path: Some("/models/kokoro_48k.pth".into()),
                         index_path: Some("/models/kokoro_48k.index".into()),
                         sample_preview_path: Some("/models/kokoro_preview.wav".into()),
                         message: "Training & FAISS index completed".into(),
                         warnings: vec![],
+                        loss_history: vec![
+                            TrainLossPoint {
+                                epoch: 100,
+                                loss_g: Some(14.2),
+                                loss_d: Some(1.8),
+                                mel_loss: Some(18.6),
+                            },
+                            TrainLossPoint {
+                                epoch: 200,
+                                loss_g: Some(8.4),
+                                loss_d: Some(1.4),
+                                mel_loss: Some(10.2),
+                            },
+                        ],
                     })
                     .unwrap(),
                 };
@@ -1318,14 +1385,17 @@ mod tests {
             progress: 1.0,
             loss_g: None,
             loss_d: None,
+            mel_loss: None,
             eta_secs: Some(0),
             model_path: Some("/models/a.pth".to_string()),
             index_path: None,
             sample_preview_path: None,
             message: "done".to_string(),
             warnings: vec![],
+            loss_history: vec![],
         };
         assert!(register_trained_voice_to_vault(&tmp, &empty_voice_status, vec![]).is_err());
+        assert!(cancel_neural_train(&cfg, "../bad").is_err());
     }
 
     #[test]
@@ -1501,5 +1571,74 @@ mod tests {
         assert_eq!(report.checks[0].name, "health_probe");
         assert_eq!(report.checks[0].state, DiagnosticState::Fail);
         assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn cancel_neural_train_roundtrip_and_loss_history_parse() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req_text.starts_with("POST /v1/train/train_abc123/cancel "),
+                "unexpected request line: {req_text}"
+            );
+            let body = serde_json::to_string(&NeuralTrainJobStatus {
+                job_id: "train_abc123".into(),
+                voice_name: "Kokoro".into(),
+                state: TrainJobState::Cancelled,
+                current_epoch: 40,
+                total_epochs: 200,
+                progress: 0.2,
+                loss_g: Some(15.4),
+                loss_d: Some(2.0),
+                mel_loss: Some(21.5),
+                eta_secs: None,
+                model_path: None,
+                index_path: None,
+                sample_preview_path: None,
+                message: "cancelled by user".into(),
+                warnings: vec![],
+                loss_history: vec![
+                    TrainLossPoint {
+                        epoch: 20,
+                        loss_g: Some(19.1),
+                        loss_d: Some(2.3),
+                        mel_loss: Some(25.0),
+                    },
+                    TrainLossPoint {
+                        epoch: 40,
+                        loss_g: Some(15.4),
+                        loss_d: Some(2.0),
+                        mel_loss: Some(21.5),
+                    },
+                ],
+            })
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let cfg = NeuralNodeConfig {
+            endpoint_url: format!("http://{addr}"),
+            api_token: Some("tok".into()),
+            timeout_secs: 5,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        let status = cancel_neural_train(&cfg, "train_abc123").unwrap();
+        server.join().unwrap();
+
+        assert_eq!(status.state, TrainJobState::Cancelled);
+        assert_eq!(status.mel_loss, Some(21.5));
+        assert_eq!(status.loss_history.len(), 2);
+        assert_eq!(status.loss_history[1].epoch, 40);
+        assert_eq!(status.eta_secs, None);
     }
 }

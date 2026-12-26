@@ -129,6 +129,7 @@ pub fn run() {
             commands::export_master_with_preset,
             commands::submit_neural_train_job,
             commands::poll_neural_train_job,
+            commands::cancel_neural_train_job,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Veora Pure-Native");

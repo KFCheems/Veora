@@ -93,7 +93,8 @@ class NeuralNodeContractTests(unittest.TestCase):
         train_script.write_text(
             "import sys, pathlib\n"
             "print('STATE preprocessing preparing 48k slices', flush=True)\n"
-            "print('EPOCH 100/200 LOSS_G=9.5 LOSS_D=1.8', flush=True)\n"
+            "print('EPOCH 50/200 LOSS_G=14.2 LOSS_D=2.1 MEL_LOSS=19.8', flush=True)\n"
+            "print('EPOCH 100/200 LOSS_G=9.5 LOSS_D=1.8 MEL_LOSS=13.4', flush=True)\n"
             "pth, idx = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
             "pth.write_bytes(b'MOCK_PTH')\n"
             "idx.write_bytes(b'MOCK_IDX')\n"
@@ -172,6 +173,70 @@ class NeuralNodeContractTests(unittest.TestCase):
         self.assertEqual(final_job["state"], "completed")
         self.assertTrue(Path(final_job["model_path"]).is_file())
         self.assertTrue(Path(final_job["index_path"]).is_file())
+        self.assertAlmostEqual(final_job["mel_loss"], 13.4, places=2)
+        self.assertEqual(len(final_job["loss_history"]), 2)
+        self.assertEqual(final_job["loss_history"][0]["epoch"], 50)
+        self.assertEqual(final_job["loss_history"][1]["epoch"], 100)
+
+    def test_cancel_running_train_job_terminates_process_cleanly(self) -> None:
+        slow_train = self.tmp / "slow_train.py"
+        slow_train.write_text(
+            "import time\n"
+            "print('EPOCH 10/200 LOSS_G=18.5 LOSS_D=2.4 MEL_LOSS=24.0', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        cfg = server.RunnerConfig(
+            api_token="cancel-key",
+            train_cmd=f"{sys.executable} {slow_train}",
+            models_dir=self.tmp / "models",
+        )
+        base = self._start_server(cfg)
+
+        ds_dir = self.tmp / "ds_cancel"
+        ds_dir.mkdir()
+        code, job = http_json(
+            f"{base}/v1/train",
+            method="POST",
+            payload={"voice_name": "CancelTest", "dataset_dir": str(ds_dir), "total_epochs": 200},
+            token="cancel-key",
+        )
+        self.assertEqual(code, 200)
+        job_id = job["job_id"]
+
+        # Wait for runner to emit epoch telemetry
+        polled = job
+        for _ in range(40):
+            code, polled = http_json(f"{base}/v1/train/{job_id}", token="cancel-key")
+            self.assertEqual(code, 200)
+            if polled["state"] == "training":
+                break
+            time.sleep(0.05)
+        self.assertEqual(polled["state"], "training")
+        self.assertEqual(len(polled["loss_history"]), 1)
+
+        # Cancel running job
+        code, cancelled = http_json(
+            f"{base}/v1/train/{job_id}/cancel",
+            method="POST",
+            payload={},
+            token="cancel-key",
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertIsNone(cancelled["eta_secs"])
+
+        # Subsequent poll must remain cancelled (never flip to failed)
+        time.sleep(0.1)
+        code, after = http_json(f"{base}/v1/train/{job_id}", token="cancel-key")
+        self.assertEqual(code, 200)
+        self.assertEqual(after["state"], "cancelled")
+
+        # Unknown & invalid job_id guards
+        code, _ = http_json(f"{base}/v1/train/train_unknown123/cancel", method="POST", payload={}, token="cancel-key")
+        self.assertEqual(code, 404)
+        code, _ = http_json(f"{base}/v1/train/..bad/cancel", method="POST", payload={}, token="cancel-key")
+        self.assertEqual(code, 400)
 
 
 if __name__ == "__main__":

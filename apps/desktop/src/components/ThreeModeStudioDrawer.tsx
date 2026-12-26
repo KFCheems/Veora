@@ -180,6 +180,7 @@ export function ThreeModeStudioDrawer({
   const [trainEpochs, setTrainEpochs] = useState(200);
   const [trainBusy, setTrainBusy] = useState(false);
   const [trainJob, setTrainJob] = useState<NeuralTrainJobStatus | null>(null);
+  const [trainAutoPoll, setTrainAutoPoll] = useState(true);
 
   // Mode 3: Voice Hunter & Vault
   const [huntPrompt, setHuntPrompt] = useState("让弦卷心唱《Idol》");
@@ -1186,6 +1187,21 @@ export function ThreeModeStudioDrawer({
     }
   };
 
+  const isTrainTerminal = (state: NeuralTrainJobStatus["state"]) =>
+    state === "completed" || state === "failed" || state === "cancelled";
+
+  const formatEta = (etaSecs: number | null) => {
+    if (etaSecs == null || etaSecs < 0) return "--";
+    if (etaSecs === 0) return "0s";
+    const mins = Math.floor(etaSecs / 60);
+    const secs = Math.floor(etaSecs % 60);
+    if (mins >= 60) {
+      const hrs = Math.floor(mins / 60);
+      return `${hrs}h ${mins % 60}m`;
+    }
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  };
+
   const submitRemoteTrain = async () => {
     if (!curateOutcome) return;
     setTrainBusy(true);
@@ -1205,6 +1221,7 @@ export function ThreeModeStudioDrawer({
         },
       });
       setTrainJob(status);
+      setTrainAutoPoll(true);
       onToast(`已提交远程 GPU 自训任务：${status.job_id} (${status.total_epochs} epochs)`);
     } catch (e) {
       onToast(`提交远程训练失败: ${e}`, true);
@@ -1213,31 +1230,216 @@ export function ThreeModeStudioDrawer({
     }
   };
 
-  const pollRemoteTrain = async () => {
-    if (!trainJob) return;
-    setTrainBusy(true);
+  const pollRemoteTrain = async (silent = false, targetJobId?: string) => {
+    const jobId = targetJobId ?? trainJob?.job_id;
+    if (!jobId) return;
+    if (!silent) setTrainBusy(true);
     try {
       const out = await invoke<TrainPollOutcome>("poll_neural_train_job", {
-        jobId: trainJob.job_id,
+        jobId,
         aliases: [],
         autoRegisterVault: true,
       });
-      setTrainJob(out.status);
+      if (!targetJobId || trainJob?.job_id === jobId) {
+        setTrainJob(out.status);
+      }
+      if (autoOutcome?.train_job?.job_id === jobId) {
+        setAutoOutcome((prev) => (prev ? { ...prev, train_job: out.status } : prev));
+      }
       if (out.registered_asset) {
         refreshVault();
         onToast(
           `训练完成并已自动入库 CharacterAssetVault：${out.registered_asset.character_name}`
         );
-      } else {
+      } else if (!silent) {
         onToast(
           `训练进度：${out.status.state} · Epoch ${out.status.current_epoch}/${out.status.total_epochs}`
         );
       }
     } catch (e) {
-      onToast(`查询训练进度失败: ${e}`, true);
+      if (!silent) onToast(`查询训练进度失败: ${e}`, true);
+    } finally {
+      if (!silent) setTrainBusy(false);
+    }
+  };
+
+  const cancelRemoteTrain = async (targetJobId?: string) => {
+    const jobId = targetJobId ?? trainJob?.job_id;
+    if (!jobId) return;
+    setTrainBusy(true);
+    try {
+      const status = await invoke<NeuralTrainJobStatus>("cancel_neural_train_job", {
+        jobId,
+      });
+      if (!targetJobId || trainJob?.job_id === jobId) {
+        setTrainJob(status);
+      }
+      if (autoOutcome?.train_job?.job_id === jobId) {
+        setAutoOutcome((prev) => (prev ? { ...prev, train_job: status } : prev));
+      }
+      onToast(`已安全中止远程训练任务：${status.job_id}`);
+    } catch (e) {
+      onToast(`中止训练失败: ${e}`, true);
     } finally {
       setTrainBusy(false);
     }
+  };
+
+  useEffect(() => {
+    if (!trainAutoPoll || !trainJob || isTrainTerminal(trainJob.state)) return;
+    const timer = window.setInterval(() => {
+      void pollRemoteTrain(true, trainJob.job_id);
+    }, 2500);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainAutoPoll, trainJob?.job_id, trainJob?.state]);
+
+  const renderTrainTelemetryCard = (
+    job: NeuralTrainJobStatus,
+    opts: { showAutoPollToggle?: boolean }
+  ) => {
+    const active = !isTrainTerminal(job.state);
+    const history = job.loss_history ?? [];
+    const buildSeriesPath = (selector: (p: NonNullable<NeuralTrainJobStatus["loss_history"]>[number]) => number | null | undefined) => {
+      const pts: Array<{ idx: number; val: number }> = [];
+      history.forEach((p, idx) => {
+        const v = selector(p);
+        if (typeof v === "number" && Number.isFinite(v)) {
+          pts.push({ idx, val: v });
+        }
+      });
+      if (pts.length < 2) return null;
+      const minV = Math.min(...pts.map((p) => p.val));
+      const maxV = Math.max(...pts.map((p) => p.val));
+      const spanV = Math.max(1e-4, maxV - minV);
+      const maxIdx = Math.max(1, history.length - 1);
+      return pts
+        .map((p, i) => {
+          const x = 4 + (p.idx / maxIdx) * 232;
+          const y = 50 - ((p.val - minV) / spanV) * 42;
+          return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+    };
+    const pathG = buildSeriesPath((p) => p.loss_g);
+    const pathD = buildSeriesPath((p) => p.loss_d);
+    const pathMel = buildSeriesPath((p) => p.mel_loss);
+
+    return (
+      <div
+        style={{
+          fontSize: 11,
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+          padding: "7px 9px",
+          borderRadius: 6,
+          border: "1px solid var(--border-subtle)",
+          background: "rgba(8, 14, 20, 0.55)",
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span className="mono">
+            {job.job_id} · <strong>{job.state}</strong> · {job.current_epoch}/{job.total_epochs} (
+            {(job.progress * 100).toFixed(0)}%)
+            {active ? ` · ETA ${formatEta(job.eta_secs)}` : ""}
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {opts.showAutoPollToggle && active && (
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10.5 }}>
+                <input
+                  type="checkbox"
+                  checked={trainAutoPoll}
+                  onChange={(e) => setTrainAutoPoll(e.target.checked)}
+                />
+                自动轮询
+              </label>
+            )}
+            <button
+              onClick={() => pollRemoteTrain(false, job.job_id)}
+              disabled={trainBusy}
+              style={{ fontSize: 10.5, padding: "2px 8px" }}
+            >
+              刷新进度
+            </button>
+            {active && (
+              <button
+                onClick={() => cancelRemoteTrain(job.job_id)}
+                disabled={trainBusy}
+                style={{
+                  fontSize: 10.5,
+                  padding: "2px 8px",
+                  borderColor: "rgba(248, 113, 113, 0.55)",
+                  color: "#f87171",
+                }}
+              >
+                中止训练
+              </button>
+            )}
+          </div>
+        </div>
+        <div
+          style={{
+            width: "100%",
+            height: 4,
+            borderRadius: 2,
+            background: "rgba(255,255,255,0.08)",
+            overflow: "hidden",
+          }}
+        >
+          <div
+            style={{
+              width: `${Math.max(0, Math.min(100, job.progress * 100))}%`,
+              height: "100%",
+              background:
+                job.state === "failed" || job.state === "cancelled"
+                  ? "#f87171"
+                  : job.state === "completed"
+                    ? "#34d399"
+                    : "#22d3ee",
+              transition: "width 240ms ease",
+            }}
+          />
+        </div>
+        <div className="mono" style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 10.5 }}>
+          <span style={{ color: "#22d3ee" }}>
+            Loss G: {job.loss_g !== null ? job.loss_g.toFixed(2) : "--"}
+          </span>
+          <span style={{ color: "#fbbf24" }}>
+            Loss D: {job.loss_d !== null ? job.loss_d.toFixed(2) : "--"}
+          </span>
+          <span style={{ color: "#34d399" }}>
+            Mel: {job.mel_loss != null ? job.mel_loss.toFixed(2) : "--"}
+          </span>
+          {history.length > 0 && (
+            <span style={{ color: "var(--ink-muted)" }}>采样点: {history.length}</span>
+          )}
+        </div>
+        {(pathG || pathD || pathMel) && (
+          <svg
+            viewBox="0 0 240 56"
+            preserveAspectRatio="none"
+            style={{
+              width: "100%",
+              height: 54,
+              borderRadius: 4,
+              background: "rgba(4, 9, 14, 0.72)",
+              border: "1px solid rgba(255,255,255,0.06)",
+            }}
+            aria-label="RVC training loss convergence sparkline"
+          >
+            <line x1="4" y1="28" x2="236" y2="28" stroke="rgba(255,255,255,0.08)" strokeDasharray="3,3" />
+            {pathMel && <path d={pathMel} fill="none" stroke="#34d399" strokeWidth="1.4" opacity="0.85" />}
+            {pathD && <path d={pathD} fill="none" stroke="#fbbf24" strokeWidth="1.4" opacity="0.9" />}
+            {pathG && <path d={pathG} fill="none" stroke="#22d3ee" strokeWidth="1.8" />}
+          </svg>
+        )}
+        <div style={{ color: "var(--ink-secondary)", fontSize: 10.5 }}>
+          {job.message}
+          {job.model_path ? ` · ${job.model_path}` : ""}
+        </div>
+      </div>
+    );
   };
 
   const runHunt = async () => {
@@ -2594,23 +2796,7 @@ export function ThreeModeStudioDrawer({
                       {trainBusy ? "通信中..." : "一键提交远程 GPU 自训并自动入库"}
                     </button>
                   </div>
-                  {trainJob && (
-                    <div style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <span className="mono">
-                          {trainJob.job_id} · {trainJob.state} · {trainJob.current_epoch}/{trainJob.total_epochs} ({(trainJob.progress * 100).toFixed(0)}%)
-                        </span>
-                        <button onClick={pollRemoteTrain} disabled={trainBusy} style={{ fontSize: 10.5, padding: "2px 8px" }}>
-                          刷新进度
-                        </button>
-                      </div>
-                      <div style={{ color: "var(--ink-secondary)" }}>
-                        {trainJob.message}
-                        {trainJob.loss_g !== null ? ` · loss_g=${trainJob.loss_g.toFixed(2)}` : ""}
-                        {trainJob.model_path ? ` · ${trainJob.model_path}` : ""}
-                      </div>
-                    </div>
-                  )}
+                  {trainJob && renderTrainTelemetryCard(trainJob, { showAutoPollToggle: true })}
                 </div>
                 {curateOutcome.curation.warnings.length > 0 && (
                   <div className="tm-warning-box">
@@ -2938,6 +3124,8 @@ export function ThreeModeStudioDrawer({
                     "veora_cover_master",
                     "Mode 3 · 流媒体响度预设一键母带导出（24-bit WAV / FLAC）"
                   )}
+                {autoOutcome.train_job &&
+                  renderTrainTelemetryCard(autoOutcome.train_job, { showAutoPollToggle: false })}
                 {autoOutcome.qc_report && (
                   <div className="tm-row" style={{ fontSize: 11, justifyContent: "space-between" }}>
                     <span>

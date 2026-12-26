@@ -116,6 +116,9 @@ def expand_argv_template(template: str, variables: Dict[str, Any]) -> List[str]:
     return expanded
 
 
+MAX_LOSS_HISTORY = 240
+
+
 @dataclass
 class TrainJob:
     job_id: str
@@ -126,12 +129,14 @@ class TrainJob:
     progress: float = 0.0
     loss_g: Optional[float] = None
     loss_d: Optional[float] = None
+    mel_loss: Optional[float] = None
     eta_secs: Optional[int] = None
     model_path: Optional[str] = None
     index_path: Optional[str] = None
     sample_preview_path: Optional[str] = None
     message: str = "queued"
     warnings: List[str] = field(default_factory=list)
+    loss_history: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class NeuralNodeState:
@@ -140,6 +145,8 @@ class NeuralNodeState:
         self.device, self.vram_gb = detect_hardware()
         self._lock = threading.Lock()
         self._jobs: Dict[str, TrainJob] = {}
+        self._procs: Dict[str, subprocess.Popen[str]] = {}
+        self._cancelled: set[str] = set()
 
     def health_payload(self) -> Dict[str, Any]:
         return {
@@ -154,6 +161,34 @@ class NeuralNodeState:
         with self._lock:
             job = self._jobs.get(job_id)
             return asdict(job) if job else None
+
+    def cancel_train_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        proc: Optional[subprocess.Popen[str]] = None
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.state in ("completed", "failed", "cancelled"):
+                return asdict(job)
+            self._cancelled.add(job_id)
+            job.state = "cancelled"
+            job.eta_secs = None
+            job.message = "cancelled by user"
+            proc = self._procs.get(job_id)
+            snapshot = asdict(job)
+
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            except OSError:
+                pass
+
+        return self.get_job(job_id) or snapshot
 
     def submit_train_job(self, req: Dict[str, Any]) -> Dict[str, Any]:
         voice_name = str(req.get("voice_name", "")).strip()
@@ -239,6 +274,12 @@ class NeuralNodeState:
         )
         started = time.monotonic()
         with self._lock:
+            if job_id in self._cancelled:
+                job = self._jobs[job_id]
+                job.state = "cancelled"
+                job.eta_secs = None
+                job.message = "cancelled by user before launch"
+                return
             self._jobs[job_id].state = "preprocessing"
             self._jobs[job_id].message = "launching GPU training runner"
 
@@ -250,21 +291,37 @@ class NeuralNodeState:
                 text=True,
                 bufsize=1,
             ) as proc:
+                with self._lock:
+                    self._procs[job_id] = proc
+                    early_cancel = job_id in self._cancelled
+                if early_cancel:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
                 assert proc.stdout is not None
                 last_lines: List[str] = []
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    last_lines.append(line)
-                    if len(last_lines) > 20:
-                        last_lines.pop(0)
-                    self._parse_train_progress_line(job_id, line, started)
-
-                rc = proc.wait()
+                try:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        last_lines.append(line)
+                        if len(last_lines) > 20:
+                            last_lines.pop(0)
+                        self._parse_train_progress_line(job_id, line, started)
+                    rc = proc.wait()
+                finally:
+                    with self._lock:
+                        self._procs.pop(job_id, None)
             with self._lock:
                 job = self._jobs[job_id]
-                if rc == 0:
+                if job_id in self._cancelled or job.state == "cancelled":
+                    job.state = "cancelled"
+                    job.eta_secs = None
+                    if not job.message or "cancelled" not in job.message.lower():
+                        job.message = "cancelled by user"
+                elif rc == 0:
                     if not job.model_path and default_pth.is_file():
                         job.model_path = str(default_pth)
                     if not job.index_path and default_idx.is_file():
@@ -280,16 +337,25 @@ class NeuralNodeState:
                         job.message = f"completed in {time.monotonic() - started:.1f}s"
                 else:
                     job.state = "failed"
+                    job.eta_secs = None
                     tail = " | ".join(last_lines[-3:]) if last_lines else f"exit code {rc}"
                     job.message = f"training runner failed (rc={rc}): {tail}"
         except Exception as exc:
             with self._lock:
+                self._procs.pop(job_id, None)
                 job = self._jobs[job_id]
-                job.state = "failed"
-                job.message = f"training runner exception: {exc}"
+                if job_id in self._cancelled or job.state == "cancelled":
+                    job.state = "cancelled"
+                    job.eta_secs = None
+                else:
+                    job.state = "failed"
+                    job.eta_secs = None
+                    job.message = f"training runner exception: {exc}"
 
     def _parse_train_progress_line(self, job_id: str, line: str, started: float) -> None:
         with self._lock:
+            if job_id in self._cancelled:
+                return
             job = self._jobs[job_id]
             m_state = re.match(
                 r"^STATE\s+(preprocessing|extracting_f0|training|indexing|completed|failed|cancelled)\b(.*)$",
@@ -314,12 +380,40 @@ class NeuralNodeState:
                 elapsed = max(0.001, time.monotonic() - started)
                 if cur > 0 and cur < tot:
                     job.eta_secs = int((elapsed / cur) * (tot - cur))
-                m_lg = re.search(r"LOSS_G=([0-9.]+)", line, re.IGNORECASE)
-                m_ld = re.search(r"LOSS_D=([0-9.]+)", line, re.IGNORECASE)
+                elif cur >= tot:
+                    job.eta_secs = 0
+                m_lg = re.search(r"LOSS_G=([0-9.eE+-]+)", line, re.IGNORECASE)
+                m_ld = re.search(r"LOSS_D=([0-9.eE+-]+)", line, re.IGNORECASE)
+                m_mel = re.search(r"(?:MEL_LOSS|LOSS_MEL)=([0-9.eE+-]+)", line, re.IGNORECASE)
                 if m_lg:
-                    job.loss_g = float(m_lg.group(1))
+                    try:
+                        job.loss_g = float(m_lg.group(1))
+                    except ValueError:
+                        pass
                 if m_ld:
-                    job.loss_d = float(m_ld.group(1))
+                    try:
+                        job.loss_d = float(m_ld.group(1))
+                    except ValueError:
+                        pass
+                if m_mel:
+                    try:
+                        job.mel_loss = float(m_mel.group(1))
+                    except ValueError:
+                        pass
+                if job.loss_g is not None or job.loss_d is not None or job.mel_loss is not None:
+                    point = {
+                        "epoch": cur,
+                        "loss_g": job.loss_g,
+                        "loss_d": job.loss_d,
+                        "mel_loss": job.mel_loss,
+                    }
+                    if job.loss_history and job.loss_history[-1]["epoch"] == cur:
+                        job.loss_history[-1] = point
+                    else:
+                        job.loss_history.append(point)
+                        if len(job.loss_history) > MAX_LOSS_HISTORY:
+                            # Retain first point + stride-decimated tail so convergence shape stays intact
+                            job.loss_history = [job.loss_history[0]] + job.loss_history[-(MAX_LOSS_HISTORY - 1) :]
                 job.message = line
                 return
 
@@ -427,6 +521,17 @@ def make_handler(state: NeuralNodeState):
                 return
             if path == "/v1/train":
                 self._handle_train_submit(body)
+                return
+            if path.startswith("/v1/train/") and path.endswith("/cancel"):
+                job_id = path[len("/v1/train/") : -len("/cancel")]
+                if not JOB_ID_RE.match(job_id) or ".." in job_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid job_id '{job_id}'"})
+                    return
+                job = state.cancel_train_job(job_id)
+                if job is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"job '{job_id}' not found"})
+                    return
+                self._send_json(HTTPStatus.OK, job)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route '{path}'"})
 

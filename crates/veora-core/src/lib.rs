@@ -54,12 +54,13 @@ pub use local_onnx::{
 };
 pub use models::ModelManager;
 pub use neural_bridge::{
-    diagnose_neural_node, poll_neural_train, probe_neural_node, register_trained_voice_to_vault,
-    request_neural_convert, request_neural_separate, submit_neural_train, DiagnosticState,
-    FallbackPolicy, NeuralCapabilities, NeuralConvertRequest, NeuralConvertResponse,
-    NeuralDiagnosticCheck, NeuralDiagnosticsReport, NeuralEngineKind, NeuralNodeConfig,
-    NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest, NeuralSeparateResponse,
-    NeuralTrainJobStatus, NeuralTrainRequest, TrainJobState,
+    cancel_neural_train, diagnose_neural_node, poll_neural_train, probe_neural_node,
+    register_trained_voice_to_vault, request_neural_convert, request_neural_separate,
+    submit_neural_train, DiagnosticState, FallbackPolicy, NeuralCapabilities, NeuralConvertRequest,
+    NeuralConvertResponse, NeuralDiagnosticCheck, NeuralDiagnosticsReport, NeuralEngineKind,
+    NeuralNodeConfig, NeuralNodeHealth, NeuralNodeStatus, NeuralSeparateRequest,
+    NeuralSeparateResponse, NeuralTrainJobStatus, NeuralTrainRequest, TrainJobState,
+    TrainLossPoint,
 };
 pub use patch::{
     batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer,

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    batch_auto_patch_vocal_buffer_with_node, curate_dataset_files_with_node, default_data_dir,
-    diagnose_neural_node, download_community_rvc_model, execute_autonomous_cover,
+    batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, curate_dataset_files_with_node,
+    default_data_dir, diagnose_neural_node, download_community_rvc_model, execute_autonomous_cover,
     hunt_voice_waterfall, native_simd_profile, poll_neural_train, probe_local_onnx,
     probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
     submit_neural_train, surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest,
@@ -57,7 +57,7 @@ USAGE:
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
   veora node (status [--url <url>] [--json] | diagnose [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
   veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--contentvec-model <path.onnx>] [--rvc-model <path.onnx>] [--rvc-sr <hz>] [--speaker-id <id>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
-  veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json])
+  veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json] | cancel --job-id <id> [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
@@ -1035,6 +1035,31 @@ fn run_train(args: &[String]) {
         })
         .unwrap_or_default();
 
+    if args.get(1).map(String::as_str) == Some("cancel") {
+        let job_id = parse_arg(args, "--job-id").unwrap_or_else(|| {
+            eprintln!("Usage: veora train cancel --job-id <id> [--json]");
+            std::process::exit(1);
+        });
+        let status = cancel_neural_train(&cfg, &job_id).unwrap_or_else(|e| {
+            eprintln!("Failed to cancel training job: {e}");
+            std::process::exit(1);
+        });
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            return;
+        }
+        println!(
+            "[Veora Train] Cancelled job={} | Voice='{}' | State={:?} | Epoch={}/{} | {}",
+            status.job_id,
+            status.voice_name,
+            status.state,
+            status.current_epoch,
+            status.total_epochs,
+            status.message
+        );
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("status") {
         let job_id = parse_arg(args, "--job-id").unwrap_or_else(|| {
             eprintln!("Usage: veora train status --job-id <id> [--auto-register] [--aliases a,b] [--json]");
@@ -1058,14 +1083,36 @@ fn run_train(args: &[String]) {
             println!("{}", serde_json::to_string_pretty(&status).unwrap());
             return;
         }
+        let loss_str = format!(
+            "loss_g={} loss_d={} mel={} pts={}",
+            status
+                .loss_g
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            status
+                .loss_d
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            status
+                .mel_loss
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            status.loss_history.len()
+        );
+        let eta_str = status
+            .eta_secs
+            .map(|s| format!(" | ETA={s}s"))
+            .unwrap_or_default();
         println!(
-            "[Veora Train] Job={} | Voice='{}' | State={:?} | Epoch={}/{} ({:.0}%) | {}",
+            "[Veora Train] Job={} | Voice='{}' | State={:?} | Epoch={}/{} ({:.0}%) | {}{} | {}",
             status.job_id,
             status.voice_name,
             status.state,
             status.current_epoch,
             status.total_epochs,
             status.progress * 100.0,
+            loss_str,
+            eta_str,
             status.message
         );
         return;

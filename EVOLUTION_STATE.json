@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 34,
+  "round_count": 35,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-26T12:18:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-26T13:38:00Z",
   "baseline": {
-    "workspace_tests_passed": 100,
+    "workspace_tests_passed": 102,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 718,
+    "desktop_vite_build_ms": 726,
     "curate_114s_audio_ms": 100,
     "curate_114s_max_rss_kb": 72896,
     "curate_114s_dereverb_ms": 190,
@@ -54,6 +54,7 @@
     "R31: Mode 2/3 Dataset Augmentation & De-Reverb Pre-Clean (bounded std::thread::scope parallel decoding/resampling in veora-core::dataset and parallel per-source VAD/metric/voiceprint curation in veora-dsp::purity preserving deterministic ordering, curate_dataset_files_with_node dispatching remote UVR-DeReverb when online with StrictStudio fail-closed & AllowPreviewWithWarning transparent DSP fallback, CLI `veora curate --pre-dereverb --json` & `veora hunt --pre-dereverb`, Tauri Mode 2 & Mode 3 pre_dereverb wiring + Desktop UI backend badges)",
     "R32: Red-Team & Prune (eliminated redundant full-buffer AudioBuffer::clone in veora-dsp::codec export_wav/export_flac_24bit saving ~92 MB peak RAM on 4-min stereo masters, added PID+AtomicU64 unique .tmp paths & RAII TempFileGuard cleanup, sanitized NaN/Inf samples before WAV/FLAC encoding, avoided retaining slice buffers in dataset.rs when forge_vvoice=false and deduplicated atomic manifest writer, added 2 red-team unit tests, verified 95/95 Rust + 2/2 Python tests, 0 clippy warnings across default & local-onnx features, 0 TODO/FIXME, and release benchmarks: 114s parallel curate 100ms / 73 MB RSS, 214s stereo WAV24 master 980ms / 87 MB RSS, FLAC24 1.14s, 8-defect patch 1.05s)",
     "R33: Local ONNX ContentVec + RVC v2 Vocal Conversion (extended veora-core::local_onnx with ContentVec/HuBERT 768-D feature extraction, 2x frame upsampling, canonical 256-bin Mel-scale F0 quantization, 5/6-input RVC v2 ONNX synthesizer dispatch & deterministic latent noise; wired Stage 4 DAG VoiceConvert to local-onnx:rvc_v2 with StrictStudio fail-closed & cache tier fingerprinting; added CLI `veora onnx configure --contentvec-model --rvc-model --rvc-sr --speaker-id`, Tauri IPC & Desktop Local ONNX drawer pickers + readiness pills)",
-    "R34: Mode 1 Pitch Curve Overlay & Per-Window Surgical Controls (added veora-core::waveform::{WaveformPitchOverlay, build_waveform_pitch_overlay} using local RMVPE ONNX when ready or fast 20ms-hop YIN-FFT with median-per-bin MIDI downsampling & NaN guards; added Tauri `get_audio_pitch_overlay` IPC; rendered golden F0 contour + bright magenta octave-jump highlights over Mode 1 high-DPI Canvas waveform with toggle & MIDI range readout; exposed per-window Formant Shift, Consonant Protect & quick ±12 st octave-crack buttons; 100/100 Rust tests)"
+    "R34: Mode 1 Pitch Curve Overlay & Per-Window Surgical Controls (added veora-core::waveform::{WaveformPitchOverlay, build_waveform_pitch_overlay} using local RMVPE ONNX when ready or fast 20ms-hop YIN-FFT with median-per-bin MIDI downsampling & NaN guards; added Tauri `get_audio_pitch_overlay` IPC; rendered golden F0 contour + bright magenta octave-jump highlights over Mode 1 high-DPI Canvas waveform with toggle & MIDI range readout; exposed per-window Formant Shift, Consonant Protect & quick ±12 st octave-crack buttons; 100/100 Rust tests)",
+    "R35: Mode 2/3 Live Training Telemetry & Safe Cancel (added mel_loss + bounded 240-pt loss_history + Popen handle tracking & POST /v1/train/{job_id}/cancel clean subprocess termination in services/neural-node; added TrainLossPoint & cancel_neural_train with strict job_id validation in veora-core::neural_bridge; added CLI `veora train cancel --job-id` & enriched `veora train status` telemetry; added Tauri `cancel_neural_train_job` IPC; built Mode 2/3 reusable training telemetry card with 2.5s auto-poll, ETA readout, SVG Loss G/D/Mel convergence sparkline & safe cancel button; 102/102 Rust + 3/3 Python tests)"
   ]
 }

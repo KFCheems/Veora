@@ -768,6 +768,13 @@ export interface NeuralTrainRequest {
   build_faiss_index: boolean;
 }
 
+export interface TrainLossPoint {
+  epoch: number;
+  loss_g: number | null;
+  loss_d: number | null;
+  mel_loss?: number | null;
+}
+
 export interface NeuralTrainJobStatus {
   job_id: string;
   voice_name: string;
@@ -777,12 +784,14 @@ export interface NeuralTrainJobStatus {
   progress: number;
   loss_g: number | null;
   loss_d: number | null;
+  mel_loss?: number | null;
   eta_secs: number | null;
   model_path: string | null;
   index_path: string | null;
   sample_preview_path: string | null;
   message: string;
   warnings: string[];
+  loss_history?: TrainLossPoint[];
 }
 
 export interface TrainPollOutcome {
