@@ -41,4 +41,8 @@
 - [x] **[Local ONNX Chunked RVC v2] 长曲目滑动窗分块本地 ONNX RVC v2 推理**：为 `veora-core::local_onnx::convert_vocal_rvc_local_onnx` 增加长曲目（>30s）Hann 交叉淡入淡出分块推理，避免 4 分钟全曲 ContentVec/RVC 张量内存爆炸，真正打通纯 Rust 单二进制长歌离线高保真转换。 — Round 37
 - [x] **[Mode 1 Pitch-Brush & Quick Repair] Mode 1 波形音高画笔微调与单句修复闭环**：支持在 Mode 1 交互波形 F0 曲线上点击/框选目标乐句直接设定半音微调与共振峰偏移并一键局部神经重绘，配合撤销栈与 A/B 盲听形成专业调教体验。 — Round 38
 - [x] **[Mode 3 Batch Cover Queue & Vault Auto-Tagging] 角色资产音域自动标注与批量翻唱队列**：为 `CharacterAssetVault` 自动标注角色中位音高/音域范围标签以辅助自动推荐移调，并支持 Mode 3 多曲目队列顺序执行翻唱与母带导出。 — Round 39
-- [ ] **[Red-Team / Prune] Round 40 红队压测与瘦身剪枝轮**：审查分块 ONNX 拼接相位/峰值内存、批量队列并发与取消边界，复测全链路 RTF/RSS 与死代码零容忍审计。
+- [x] **[Red-Team / Prune] Round 40 红队压测与瘦身剪枝轮**：审查分块 ONNX 拼接相位/峰值内存、批量队列并发与取消边界，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 40
+- [ ] **[Mode 1 Backing-Context Audition & Instant Remix] Mode 1 精修干声带伴奏实时混音盲听与一键重混母带**：支持在 Mode 1 局部精修后直接叠合原曲伴奏进行同步试听与响度/人声电平微调，一键导出精修后完整混音母带。
+- [ ] **[Mode 2/3 Dataset Readiness Gate] 炼丹前数据集就绪度量化评估与低纯度自动调参重筛**：在 `veora-core::dataset` 与桌面端 Mode 2 为提纯结果增加 0–100 炼丹就绪评分（总有效时长/信噪比/音高覆盖/声纹凝聚度）与风险告警，避免低质素材浪费远程 GPU 训练算力。
+- [ ] **[Mode 3 Batch Queue Live Cancel & Resume] 桌面端批量翻唱队列安全中止与失败项断点续跑**：在 Tauri `AppState` 接入共享取消标志与 `cancel_batch_cover_queue` IPC，并支持跳过已完成曲目仅重试失败项，完善长队列工业级可控性。
+- [ ] **[Red-Team / Prune] Round 44 红队压测与瘦身剪枝轮**：审查 Mode 1 伴奏重混对齐精度、数据集评分边界与批量队列取消/续跑并发安全，复测全链路 RTF/RSS 与死代码零容忍审计。

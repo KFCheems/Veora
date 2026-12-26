@@ -805,12 +805,19 @@ pub fn plan_rvc_chunk_windows(
     }
     let overlap = overlap_samples_16k.min(chunk / 3).max(160);
     let hop = chunk - overlap;
-    let mut windows = Vec::new();
+    let mut windows: Vec<RvcChunkWindow> = Vec::new();
     let mut start = 0usize;
     while start < total_samples_16k {
         let end = (start + chunk).min(total_samples_16k);
+        // Keep the final chunk full-sized when possible, but never pull back past `W_{k-2}.end`
+        // so adjacent chunks remain strictly pairwise-overlapping (`fade_in + fade_out <= len`).
+        let min_pairwise_start = windows
+            .len()
+            .checked_sub(2)
+            .map(|idx| windows[idx].end_16k)
+            .unwrap_or(0);
         let actual_start = if end == total_samples_16k && end > chunk {
-            end - chunk
+            (end - chunk).max(min_pairwise_start)
         } else {
             start
         };
@@ -1831,6 +1838,57 @@ mod tests {
         assert!(
             max_err < 1e-5,
             "expected seamless Hann overlap-add reconstruction (<1e-5), got max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn rvc_chunk_planner_avoids_triple_overlap_and_preserves_unity_gain_on_short_tail() {
+        // 620,000 samples (38.75s) with 20s chunk and 2s overlap would previously pull W2 back to
+        // 300,000, overlapping W0 [0..320,000] and breaking W1's disjoint fade ramps.
+        let total_16k = 620_000usize;
+        let chunk = 20 * 16_000;
+        let overlap = 2 * 16_000;
+        let windows = plan_rvc_chunk_windows(total_16k, chunk, overlap);
+        assert_eq!(windows.len(), 3);
+        assert!(
+            windows[2].start_16k >= windows[0].end_16k,
+            "triple overlap detected: W0.end={} > W2.start={}",
+            windows[0].end_16k,
+            windows[2].start_16k
+        );
+        for w in &windows {
+            assert!(
+                w.fade_in_16k + w.fade_out_16k <= w.end_16k - w.start_16k,
+                "fade ramps must remain disjoint inside chunk: {w:?}"
+            );
+        }
+
+        // Verify unity-gain sine reconstruction with zero seam error across all 3 windows.
+        let sr = 16_000usize;
+        let ref_sig: Vec<f32> = (0..total_16k)
+            .map(|i| 0.38 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut accum = vec![0.0_f32; total_16k];
+        let mut weight = vec![0.0_f32; total_16k];
+        for w in &windows {
+            overlap_add_rvc_chunk(
+                &mut accum,
+                &mut weight,
+                &ref_sig[w.start_16k..w.end_16k],
+                w.start_16k,
+                w.fade_in_16k,
+                w.fade_out_16k,
+            );
+        }
+        normalize_overlap_add_in_place(&mut accum, &weight);
+        let max_err = accum
+            .iter()
+            .zip(ref_sig.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "expected <1e-5 reconstruction on short-tail track, got max_err={max_err}"
         );
     }
 }

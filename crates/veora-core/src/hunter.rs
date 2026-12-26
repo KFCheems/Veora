@@ -1937,11 +1937,13 @@ fn sanitize_slug(raw: &str) -> String {
                 '_'
             }
         })
+        .take(48)
         .collect();
-    if s.is_empty() {
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
         "target_voice".to_string()
     } else {
-        s
+        trimmed.to_string()
     }
 }
 
@@ -2858,6 +2860,9 @@ pub struct BatchCoverQueueOutcome {
     pub items: Vec<BatchCoverQueueItemResult>,
 }
 
+/// Upper bound on items accepted in a single Mode 3 batch cover queue to prevent unbounded runs.
+pub const MAX_BATCH_COVER_QUEUE_ITEMS: usize = 64;
+
 /// Execute a Mode 3 multi-song batch cover queue sequentially with isolated per-item output
 /// directories, optional streaming loudness master export (WAV24/FLAC24), per-item error isolation,
 /// and cooperative cancellation between items.
@@ -2874,6 +2879,13 @@ where
         return Err(CoreError::Other(
             "batch cover queue must contain at least one item".to_string(),
         ));
+    }
+    if req.items.len() > MAX_BATCH_COVER_QUEUE_ITEMS {
+        return Err(CoreError::Other(format!(
+            "batch cover queue exceeds maximum of {} items (got {})",
+            MAX_BATCH_COVER_QUEUE_ITEMS,
+            req.items.len()
+        )));
     }
     let root = Path::new(req.output_root_dir.trim());
     if req.output_root_dir.trim().is_empty() {
@@ -4339,6 +4351,48 @@ exit /b 0\r\n",
             execute_batch_cover_queue_with_progress(&req, &tmp, Some(&cancel), |_| {}).unwrap();
         assert!(res_cancel.cancelled);
         assert_eq!(res_cancel.items.len(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_cover_queue_rejects_oversized_and_sanitizes_extreme_slugs_and_nan_range() {
+        let tmp = std::env::temp_dir().join(format!("veora_batch_guard_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1) NaN/Inf-poisoned vocal buffer must safely return None without panicking.
+        let mut bad_samples = vec![f32::NAN; 4096];
+        bad_samples[1] = f32::INFINITY;
+        bad_samples[2] = f32::NEG_INFINITY;
+        let bad = AudioBuffer::from_planar(48_000, vec![bad_samples]).unwrap();
+        assert!(analyze_vocal_range_buffer(&bad).is_none());
+
+        // 2) sanitize_slug caps extreme lengths and collapses punctuation-only strings.
+        let long_slug = sanitize_slug(&"a".repeat(400));
+        assert_eq!(long_slug.len(), 48);
+        assert_eq!(sanitize_slug("///...***   "), "target_voice");
+
+        // 3) Oversized batch queue (> MAX_BATCH_COVER_QUEUE_ITEMS) fails closed.
+        let oversized = BatchCoverQueueRequest {
+            items: (0..=MAX_BATCH_COVER_QUEUE_ITEMS)
+                .map(|i| BatchCoverQueueItem {
+                    prompt: format!("让弦卷心唱《Song{i}》"),
+                    song_audio_path: tmp.join(format!("s{i}.wav")).to_string_lossy().into_owned(),
+                    character_override: None,
+                    song_override: None,
+                })
+                .collect(),
+            output_root_dir: tmp.join("out").to_string_lossy().into_owned(),
+            allow_online_lookup: false,
+            allow_public_sourcing: false,
+            allow_auto_train: false,
+            pre_dereverb: false,
+            export_preset: None,
+            export_format: None,
+        };
+        let err = execute_batch_cover_queue_with_progress(&oversized, &tmp, None, |_| {})
+            .expect_err("oversized batch queue must be rejected");
+        assert!(err.to_string().contains("exceeds maximum"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

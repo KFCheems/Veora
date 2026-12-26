@@ -287,7 +287,9 @@ fn apply_surgical_patch_in_place(
                         || has_non_uniform_pitch_brush(&req.pitch_brush_semitones));
 
                 let try_local_onnx_patch =
-                    |backend_used: &mut String| -> Result<Option<AudioBuffer>, CoreError> {
+                    |backend_used: &mut String,
+                     patch_warnings: &mut Vec<String>|
+                     -> Result<Option<AudioBuffer>, CoreError> {
                     if !onnx_status.can_run_rvc() {
                         return Ok(None);
                     }
@@ -296,11 +298,29 @@ fn apply_surgical_patch_in_place(
                     let base_f0 = if onnx_status.can_run_rmvpe() {
                         match extract_f0_rmvpe_local_onnx(&mono, sr, hop_10ms, &onnx_cfg) {
                             Ok(res) => res.f0_hz,
-                            Err(_) => {
+                            Err(e) => {
+                                if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                                    return Err(CoreError::Other(format!(
+                                        "StrictStudio blocked silent YIN-FFT fallback after local RMVPE ONNX failure: {e}"
+                                    )));
+                                }
+                                patch_warnings.push(format!(
+                                    "Local RMVPE ONNX F0 extraction failed ({e}); degraded to pure-Rust DSP YIN-FFT F0 for surgical pitch brush."
+                                ));
                                 extract_f0_yin_fft(&mono, sr, hop_10ms, 65.0, 1100.0).f0_hz
                             }
                         }
                     } else {
+                        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                            return Err(CoreError::Other(
+                                "StrictStudio requires local RMVPE ONNX for local ONNX surgical patch; refusing silent DSP YIN-FFT F0 fallback."
+                                    .to_string(),
+                            ));
+                        }
+                        patch_warnings.push(
+                            "Local RMVPE ONNX not configured; degraded to pure-Rust DSP YIN-FFT F0 for surgical pitch brush."
+                                .to_string(),
+                        );
                         extract_f0_yin_fft(&mono, sr, hop_10ms, 65.0, 1100.0).f0_hz
                     };
                     let sculpted_f0 = apply_pitch_brush_to_f0_track(
@@ -346,7 +366,7 @@ fn apply_surgical_patch_in_place(
                 };
 
                 if prefer_local_onnx {
-                    match try_local_onnx_patch(&mut backend_used) {
+                    match try_local_onnx_patch(&mut backend_used, &mut warnings) {
                         Ok(Some(conv)) => resynthed_ctx = Some(conv),
                         Ok(None) => {}
                         Err(e) => warnings.push(format!(
@@ -439,7 +459,7 @@ fn apply_surgical_patch_in_place(
                                 Err(e) => {
                                     if !prefer_local_onnx && onnx_status.can_run_rvc() {
                                         if let Ok(Some(conv)) =
-                                            try_local_onnx_patch(&mut backend_used)
+                                            try_local_onnx_patch(&mut backend_used, &mut warnings)
                                         {
                                             resynthed_ctx = Some(conv);
                                         }
@@ -459,7 +479,7 @@ fn apply_surgical_patch_in_place(
                             }
                         } else {
                             if !prefer_local_onnx && onnx_status.can_run_rvc() {
-                                if let Ok(Some(conv)) = try_local_onnx_patch(&mut backend_used) {
+                                if let Ok(Some(conv)) = try_local_onnx_patch(&mut backend_used, &mut warnings) {
                                     resynthed_ctx = Some(conv);
                                 }
                             }
@@ -474,7 +494,7 @@ fn apply_surgical_patch_in_place(
                         }
                     } else {
                         if !prefer_local_onnx && onnx_status.can_run_rvc() {
-                            if let Ok(Some(conv)) = try_local_onnx_patch(&mut backend_used) {
+                            if let Ok(Some(conv)) = try_local_onnx_patch(&mut backend_used, &mut warnings) {
                                 resynthed_ctx = Some(conv);
                             }
                         }

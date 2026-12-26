@@ -872,6 +872,39 @@ pub async fn patch_vocal_window(
     .map_err(|e| e.to_string())?
 }
 
+const MAX_MODE1_SNAPSHOTS: usize = 24;
+
+/// Keep at most `max_keep` newest `patch_*.wav` files in `snap_dir` so iterative Mode 1
+/// pitch-brush tuning never causes unbounded disk growth.
+fn prune_old_mode1_snapshots(snap_dir: &std::path::Path, max_keep: usize) {
+    let Ok(entries) = std::fs::read_dir(snap_dir) else {
+        return;
+    };
+    let mut snapshots: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_string();
+            if name.starts_with("patch_") && name.ends_with(".wav") {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if snapshots.len() <= max_keep {
+        return;
+    }
+    snapshots.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = snapshots.len().saturating_sub(max_keep);
+    for (_, old_path) in snapshots.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QuickPatchOutcome {
     pub output_path: String,
@@ -895,7 +928,7 @@ pub async fn quick_patch_vocal_window(
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let seq = SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let out_path = snap_dir.join(format!("patch_{ts_ms}_{seq}.wav"));
+        let out_path = snap_dir.join(format!("patch_{ts_ms:016}_{seq:06}.wav"));
 
         let audio = decode_audio_file(std::path::Path::new(&audio_path))
             .map_err(|e| e.to_string())?;
@@ -920,6 +953,7 @@ pub async fn quick_patch_vocal_window(
             patched.sample_rate,
         )
         .map_err(|e| e.to_string())?;
+        prune_old_mode1_snapshots(&snap_dir, MAX_MODE1_SNAPSHOTS);
         Ok(QuickPatchOutcome {
             output_path: out_path.to_string_lossy().into_owned(),
             result,
@@ -1694,5 +1728,35 @@ mod tests {
         assert!(json.contains("\"mel_loss\":16.4"));
         assert!(json.contains("\"loss_history\""));
         assert!(json.contains("\"eta_secs\":320"));
+    }
+
+    #[test]
+    fn prune_old_mode1_snapshots_enforces_bounded_retention() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "veora_snap_prune_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=6 {
+            std::fs::write(dir.join(format!("patch_000000000000000{i}_00000{i}.wav")), b"wav")
+                .unwrap();
+        }
+        // Unrelated user file must never be touched.
+        let keep_note = dir.join("notes.txt");
+        std::fs::write(&keep_note, b"keep").unwrap();
+
+        prune_old_mode1_snapshots(&dir, 3);
+
+        assert!(keep_note.is_file());
+        assert!(!dir.join("patch_0000000000000001_000001.wav").exists());
+        assert!(!dir.join("patch_0000000000000003_000003.wav").exists());
+        assert!(dir.join("patch_0000000000000004_000004.wav").is_file());
+        assert!(dir.join("patch_0000000000000006_000006.wav").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
