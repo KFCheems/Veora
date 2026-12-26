@@ -13,6 +13,7 @@ pub mod db;
 pub mod director;
 pub mod fixtures;
 pub mod hunter;
+pub mod local_onnx;
 pub mod models;
 pub mod neural_bridge;
 pub mod patch;
@@ -39,6 +40,12 @@ pub use hunter::{
     HuntTier, LocalModelCandidate, ModelTier, PublicSourcingConfig, PublicSourcingOutcome,
     RegisterAssetInput, SourcingQuerySpec, UpdateAssetInput, VaultAssetHealthItem,
     VaultHealthReport, VoiceHuntPlan, VoiceHuntRequest,
+};
+pub use local_onnx::{
+    compute_rmvpe_log_mel, decode_rmvpe_salience, extract_f0_rmvpe_local_onnx, probe_local_onnx,
+    resample_f0_contour_to_grid, resolve_ort_dylib_path, separate_stems_local_onnx,
+    separate_wav_file_local_onnx, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result,
+    LocalOnnxStatus,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

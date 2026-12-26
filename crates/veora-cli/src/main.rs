@@ -4,15 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    curate_dataset_files, default_data_dir, diagnose_neural_node, download_community_rvc_model,
-    execute_autonomous_cover, hunt_voice_waterfall, native_simd_profile, poll_neural_train,
+    batch_auto_patch_vocal_buffer_with_node, curate_dataset_files, default_data_dir,
+    diagnose_neural_node, download_community_rvc_model, execute_autonomous_cover,
+    hunt_voice_waterfall, native_simd_profile, poll_neural_train, probe_local_onnx,
     probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
-    submit_neural_train, batch_auto_patch_vocal_buffer_with_node,
-    surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest, BatchAutoPatchRequest,
-    CharacterAssetVault, CommunityDownloadRequest, ExportRequest, FallbackPolicy, ModelTier,
-    NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
-    PublicSourcingConfig, RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState,
-    UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
+    submit_neural_train, surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest,
+    BatchAutoPatchRequest, CharacterAssetVault, CommunityDownloadRequest, ExportRequest,
+    FallbackPolicy, LocalOnnxConfig, LocalOnnxExecutionProvider, ModelTier, NeuralNodeConfig,
+    NeuralTrainRequest, PipelineConfig, PipelineOrchestrator, PublicSourcingConfig,
+    RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState, UpdateAssetInput,
+    VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
@@ -54,6 +55,7 @@ USAGE:
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
   veora node (status [--url <url>] [--json] | diagnose [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
+  veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
   veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
@@ -116,6 +118,7 @@ async fn main() {
         "vault" => run_vault(&args),
         "download-model" => run_download_model(&args),
         "node" => run_node(&args),
+        "onnx" => run_onnx(&args),
         "train" => run_train(&args),
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
@@ -1347,6 +1350,86 @@ fn run_curate_prune(args: &[String]) {
     }
 }
 
+fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, String> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("status");
+    let as_json = args.iter().any(|a| a == "--json");
+    match sub {
+        "status" => {
+            let cfg = LocalOnnxConfig::load(data_dir).map_err(|e| e.to_string())?;
+            let status = probe_local_onnx(&cfg);
+            if as_json {
+                return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
+            }
+            let mut out = format!(
+                "[Veora Local ONNX] compiled_in={} enabled={} ep={} dylib={} (exists={}) separator_ready={} rmvpe_ready={}",
+                status.compiled_in,
+                status.enabled,
+                status.execution_provider.as_str(),
+                status.ort_dylib_resolved.as_deref().unwrap_or("<unresolved>"),
+                status.ort_dylib_exists,
+                status.separator_model_ready,
+                status.rmvpe_model_ready
+            );
+            for w in &status.warnings {
+                out.push_str(&format!("\n  [WARN] {w}"));
+            }
+            Ok(out)
+        }
+        "configure" => {
+            let mut cfg = LocalOnnxConfig::load(data_dir).unwrap_or_default();
+            if let Some(dylib) = parse_arg(args, "--dylib") {
+                cfg.ort_dylib_path = if dylib.trim().is_empty() { None } else { Some(dylib) };
+            }
+            if let Some(sep) = parse_arg(args, "--separator-model") {
+                cfg.separator_model_path = if sep.trim().is_empty() { None } else { Some(sep) };
+            }
+            if let Some(rmvpe) = parse_arg(args, "--rmvpe-model") {
+                cfg.rmvpe_model_path = if rmvpe.trim().is_empty() { None } else { Some(rmvpe) };
+            }
+            if let Some(ep) = parse_arg(args, "--ep") {
+                cfg.execution_provider = ep
+                    .parse::<LocalOnnxExecutionProvider>()
+                    .map_err(|e| e.to_string())?;
+            }
+            if args.iter().any(|a| a == "--enable") {
+                cfg.enabled = true;
+            }
+            if args.iter().any(|a| a == "--disable") {
+                cfg.enabled = false;
+            }
+            cfg.save(data_dir).map_err(|e| e.to_string())?;
+            let status = probe_local_onnx(&cfg);
+            if as_json {
+                return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Local ONNX] Saved config -> enabled={} ep={} dylib_exists={} separator_ready={} rmvpe_ready={}",
+                status.enabled,
+                status.execution_provider.as_str(),
+                status.ort_dylib_exists,
+                status.separator_model_ready,
+                status.rmvpe_model_ready
+            ))
+        }
+        other => Err(format!(
+            "Unknown onnx subcommand '{other}'. Expected: status | configure"
+        )),
+    }
+}
+
+fn run_onnx(args: &[String]) {
+    let data_dir = parse_arg(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    match execute_onnx_command(args, &data_dir) {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("Local ONNX command failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,6 +1569,51 @@ mod tests {
         .expect_err("external path must be blocked");
         assert!(err.contains("outside curated slices_dir"));
         assert!(outside.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_onnx_configure_and_status_json_roundtrip() {
+        let tmp = unique_tmp_dir("veora_cli_onnx");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dylib = tmp.join("libonnxruntime.so");
+        let sep = tmp.join("mel_band_roformer.onnx");
+        let rmvpe = tmp.join("rmvpe.onnx");
+        std::fs::write(&dylib, b"ORT_DUMMY").unwrap();
+        std::fs::write(&sep, b"ROFORMER_ONNX_DUMMY").unwrap();
+        std::fs::write(&rmvpe, b"RMVPE_ONNX_DUMMY").unwrap();
+
+        let cfg_json = execute_onnx_command(
+            &sv(&[
+                "onnx",
+                "configure",
+                "--dylib",
+                &dylib.to_string_lossy(),
+                "--separator-model",
+                &sep.to_string_lossy(),
+                "--rmvpe-model",
+                &rmvpe.to_string_lossy(),
+                "--ep",
+                "cuda",
+                "--enable",
+                "--json",
+            ]),
+            &tmp,
+        )
+        .unwrap();
+        let st: veora_core::LocalOnnxStatus = serde_json::from_str(&cfg_json).unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.execution_provider, LocalOnnxExecutionProvider::Cuda);
+        assert!(st.ort_dylib_exists);
+        assert!(st.separator_model_ready);
+        assert!(st.rmvpe_model_ready);
+
+        let status_json = execute_onnx_command(&sv(&["onnx", "status", "--json"]), &tmp).unwrap();
+        let st2: veora_core::LocalOnnxStatus = serde_json::from_str(&status_json).unwrap();
+        assert!(st2.enabled);
+        assert!(st2.separator_model_ready);
+        assert!(st2.rmvpe_model_ready);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

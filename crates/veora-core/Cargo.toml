@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+local-onnx = ["dep:ort"]
+
 [dependencies]
 veora-dsp.workspace = true
 veora-nn.workspace = true
+rustfft.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 crc32fast.workspace = true
@@ -17,3 +22,4 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+ort = { workspace = true, optional = true }

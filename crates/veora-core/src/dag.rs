@@ -25,6 +25,10 @@ use veora_nn::{
 
 use crate::blob_store::BlobStore;
 use crate::db::StateDb;
+use crate::local_onnx::{
+    extract_f0_rmvpe_local_onnx, probe_local_onnx, separate_stems_local_onnx, LocalOnnxConfig,
+    LocalOnnxStatus,
+};
 use crate::models::ModelManager;
 use crate::native_simd_profile;
 use crate::neural_bridge::{
@@ -82,7 +86,7 @@ struct MixMasterManifest {
     master_trim_db: f32,
 }
 
-type PitchComputeResult = (Vec<f32>, Vec<f32>, Option<f32>, bool);
+type PitchComputeResult = (Vec<f32>, Vec<f32>, Option<f32>, bool, String);
 
 struct TempDirGuard(PathBuf);
 
@@ -479,10 +483,13 @@ impl PipelineOrchestrator {
         let ingest_buf = self.blobs.get_buffer(&ingest_hash)?;
         emit_done(StageId::Ingest, true, 0, "vblob-cache", "48 kHz cleaned source ready");
 
-        // Probe configured studio neural node ONCE per DAG run so Stage 1 & Stage 4 share the
-        // exact same live capability snapshot and cache fingerprints reflect the active tier.
+        // Probe configured studio neural node & optional local ONNX backend ONCE per DAG run so
+        // Stage 1, Stage 3 & Stage 4 share the exact same live capability snapshot and cache
+        // fingerprints reflect the active tier.
         let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
         let node_status = probe_neural_node(&node_cfg);
+        let local_onnx_cfg = LocalOnnxConfig::load(&self.data_dir).unwrap_or_default();
+        let local_onnx_status = probe_local_onnx(&local_onnx_cfg);
         let sep_tier_key = if node_status.reachable
             && node_status
                 .health
@@ -490,17 +497,19 @@ impl PipelineOrchestrator {
                 .is_some_and(|h| h.capabilities.bs_roformer)
         {
             "neural:bs-roformer"
+        } else if local_onnx_status.can_run_separator() {
+            "local-onnx:roformer"
         } else {
             if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                 return Err(CoreError::Other(format!(
-                    "StrictStudio blocked preview DSP separation: studio neural node {} is unavailable or lacks BS-RoFormer.",
+                    "StrictStudio blocked preview DSP separation: studio neural node {} is unavailable or lacks BS-RoFormer (and local-onnx separator is not ready).",
                     node_cfg.endpoint_url
                 )));
             }
             "preview:native-dualres-hpss-wiener"
         };
 
-        // Stage 1: Studio BS-RoFormer or Native Dual-Res Stem Separation
+        // Stage 1: Studio BS-RoFormer, Local ONNX RoFormer, or Native Dual-Res Stem Separation
         self.check_cancelled()?;
         self.db
             .record_job_state(job_id, &pid, "running", StageId::Separate.as_str())?;
@@ -516,19 +525,19 @@ impl PipelineOrchestrator {
                             emit_done(StageId::Separate, true, 0, &cp.backend_used, "命中分离缓存");
                             (vb, bb, m.raw_vocal_blob, m.backing_blob, true, cp.backend_used)
                         } else {
-                            let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
+                            let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                             (v, b, vh, bh, false, be)
                         }
                     } else {
-                        let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
+                        let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                         (v, b, vh, bh, false, be)
                     }
                 } else {
-                    let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
+                    let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                     (v, b, vh, bh, false, be)
                 }
             } else {
-                let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status)?;
+                let (v, b, vh, bh, be) = self.compute_separate_with_node(&pid, &ingest_buf, &sep_fp, &node_cfg, &node_status, &local_onnx_cfg, &local_onnx_status)?;
                 (v, b, vh, bh, false, be)
             };
         if !sep_hit {
@@ -582,29 +591,34 @@ impl PipelineOrchestrator {
         project.artifacts.harmony_blob = Some(_hrm_hash);
         self.db.upsert_project(project)?;
 
-        // Stage 3: Native YIN-FFT Pitch Contour Extraction
+        // Stage 3: Local ONNX RMVPE or Native YIN-FFT Pitch Contour Extraction
         self.check_cancelled()?;
         self.db
             .record_job_state(job_id, &pid, "running", StageId::PitchExtract.as_str())?;
-        let pitch_fp = Self::sha256_str(&["pitch_extract", &lead_hash, "yin-fft-v1"]);
+        let pitch_tier_key = if local_onnx_status.can_run_rmvpe() {
+            "local-onnx:rmvpe-v1"
+        } else {
+            "yin-fft-v1"
+        };
+        let pitch_fp = Self::sha256_str(&["pitch_extract", &lead_hash, pitch_tier_key]);
         let prev_edits = project.artifacts.pitch.as_ref().map(|p| p.edited_f0_hz.clone());
-        let (orig_f0, conf, src_med_midi, pitch_hit) =
+        let (orig_f0, conf, src_med_midi, pitch_hit, pitch_backend) =
             if let Some(cp) = self.db.get_checkpoint(&pid, StageId::PitchExtract.as_str())? {
                 if cp.input_fingerprint == pitch_fp {
                     if let Ok(m) = serde_json::from_str::<PitchManifest>(&cp.output_manifest_json) {
                         emit_done(StageId::PitchExtract, true, 0, &cp.backend_used, "命中音高曲线缓存");
-                        (m.original_f0_hz, m.confidence, m.source_median_midi, true)
+                        (m.original_f0_hz, m.confidence, m.source_median_midi, true, cp.backend_used)
                     } else {
-                        self.compute_pitch(&pid, &lead_dry, &pitch_fp)?
+                        self.compute_pitch(&pid, &lead_dry, &pitch_fp, &local_onnx_cfg, &local_onnx_status)?
                     }
                 } else {
-                    self.compute_pitch(&pid, &lead_dry, &pitch_fp)?
+                    self.compute_pitch(&pid, &lead_dry, &pitch_fp, &local_onnx_cfg, &local_onnx_status)?
                 }
             } else {
-                self.compute_pitch(&pid, &lead_dry, &pitch_fp)?
+                self.compute_pitch(&pid, &lead_dry, &pitch_fp, &local_onnx_cfg, &local_onnx_status)?
             };
         if !pitch_hit {
-            emit_done(StageId::PitchExtract, false, 1, "native-yin-fft", "音高曲线提取完成");
+            emit_done(StageId::PitchExtract, false, 1, &pitch_backend, "音高曲线提取完成");
         }
         let ratio = 2.0_f32.powf(project.config.semitones / 12.0);
         let edited_f0 = if pitch_hit {
@@ -755,9 +769,20 @@ impl PipelineOrchestrator {
     ) -> Result<(AudioBuffer, AudioBuffer, String, String, String), CoreError> {
         let node_cfg = NeuralNodeConfig::load(&self.data_dir).unwrap_or_default();
         let node_status = probe_neural_node(&node_cfg);
-        self.compute_separate_with_node(pid, ingest, fp, &node_cfg, &node_status)
+        let local_onnx_cfg = LocalOnnxConfig::load(&self.data_dir).unwrap_or_default();
+        let local_onnx_status = probe_local_onnx(&local_onnx_cfg);
+        self.compute_separate_with_node(
+            pid,
+            ingest,
+            fp,
+            &node_cfg,
+            &node_status,
+            &local_onnx_cfg,
+            &local_onnx_status,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_separate_with_node(
         &self,
         pid: &str,
@@ -765,6 +790,8 @@ impl PipelineOrchestrator {
         fp: &str,
         node_cfg: &NeuralNodeConfig,
         node_status: &NeuralNodeStatus,
+        local_onnx_cfg: &LocalOnnxConfig,
+        local_onnx_status: &LocalOnnxStatus,
     ) -> Result<(AudioBuffer, AudioBuffer, String, String, String), CoreError> {
         let t0 = Instant::now();
         let has_roformer = node_status
@@ -797,9 +824,26 @@ impl PipelineOrchestrator {
                     (v, b, resp.model_used)
                 }
                 Err(e) => {
+                    if local_onnx_status.can_run_separator() {
+                        separate_stems_local_onnx(ingest, local_onnx_cfg)?
+                    } else {
+                        if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
+                            return Err(CoreError::Other(format!(
+                                "StrictStudio blocked preview fallback after BS-RoFormer dispatch failed: {e}"
+                            )));
+                        }
+                        let sep = separate_stems_dsp(ingest)?;
+                        (sep.vocal, sep.backing, sep.backend)
+                    }
+                }
+            }
+        } else if local_onnx_status.can_run_separator() {
+            match separate_stems_local_onnx(ingest, local_onnx_cfg) {
+                Ok(res) => res,
+                Err(e) => {
                     if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                         return Err(CoreError::Other(format!(
-                            "StrictStudio blocked preview fallback after BS-RoFormer dispatch failed: {e}"
+                            "StrictStudio blocked preview fallback after local-onnx separator failed: {e}"
                         )));
                     }
                     let sep = separate_stems_dsp(ingest)?;
@@ -809,7 +853,7 @@ impl PipelineOrchestrator {
         } else {
             if node_cfg.fallback_policy == FallbackPolicy::StrictStudio {
                 return Err(CoreError::Other(format!(
-                    "StrictStudio blocked preview DSP separation: studio neural node {} is unavailable or lacks BS-RoFormer.",
+                    "StrictStudio blocked preview DSP separation: studio neural node {} is unavailable or lacks BS-RoFormer (and local-onnx separator is not ready).",
                     node_cfg.endpoint_url
                 )));
             }
@@ -871,19 +915,38 @@ impl PipelineOrchestrator {
         pid: &str,
         lead_dry: &AudioBuffer,
         fp: &str,
+        local_onnx_cfg: &LocalOnnxConfig,
+        local_onnx_status: &LocalOnnxStatus,
     ) -> Result<PitchComputeResult, CoreError> {
         let t0 = Instant::now();
-        let track = extract_f0_yin_fft(
-            &lead_dry.to_mono_vec(),
-            INTERNAL_SAMPLE_RATE,
-            F0_HOP_SAMPLES,
-            70.0,
-            950.0,
-        );
-        let med = track.median_voiced_midi();
+        let mono = lead_dry.to_mono_vec();
+        let (f0_hz, confidence, backend_used) = if local_onnx_status.can_run_rmvpe() {
+            match extract_f0_rmvpe_local_onnx(&mono, INTERNAL_SAMPLE_RATE, F0_HOP_SAMPLES, local_onnx_cfg) {
+                Ok(res) => (res.f0_hz, res.confidence, res.backend),
+                Err(_) => {
+                    let track = extract_f0_yin_fft(&mono, INTERNAL_SAMPLE_RATE, F0_HOP_SAMPLES, 70.0, 950.0);
+                    (track.f0_hz, track.confidence, "native-yin-fft".to_string())
+                }
+            }
+        } else {
+            let track = extract_f0_yin_fft(&mono, INTERNAL_SAMPLE_RATE, F0_HOP_SAMPLES, 70.0, 950.0);
+            (track.f0_hz, track.confidence, "native-yin-fft".to_string())
+        };
+        let voiced_midi: Vec<f32> = f0_hz
+            .iter()
+            .filter(|&&f| f > 20.0 && f.is_finite())
+            .map(|&f| 69.0 + 12.0 * (f / 440.0).log2())
+            .collect();
+        let med = if voiced_midi.is_empty() {
+            None
+        } else {
+            let mut sorted = voiced_midi;
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            Some(sorted[sorted.len() / 2])
+        };
         let manifest = serde_json::to_string(&PitchManifest {
-            original_f0_hz: track.f0_hz.clone(),
-            confidence: track.confidence.clone(),
+            original_f0_hz: f0_hz.clone(),
+            confidence: confidence.clone(),
             sample_rate: INTERNAL_SAMPLE_RATE,
             hop_samples: F0_HOP_SAMPLES,
             source_median_midi: med,
@@ -894,9 +957,9 @@ impl PipelineOrchestrator {
             fp,
             &manifest,
             t0.elapsed().as_millis() as u64,
-            "native-yin-fft",
+            &backend_used,
         )?;
-        Ok((track.f0_hz, track.confidence, med, false))
+        Ok((f0_hz, confidence, med, false, backend_used))
     }
 
     #[cfg(test)]
