@@ -56,7 +56,7 @@ USAGE:
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
   veora node (status [--url <url>] [--json] | diagnose [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
-  veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--contentvec-model <path.onnx>] [--rvc-model <path.onnx>] [--rvc-sr <hz>] [--speaker-id <id>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
+  veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--contentvec-model <path.onnx>] [--rvc-model <path.onnx>] [--rvc-sr <hz>] [--speaker-id <id>] [--rvc-chunk-secs <sec>] [--rvc-overlap-secs <sec>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
   veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json] | cancel --job-id <id> [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
@@ -1482,6 +1482,24 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                     .map_err(|_| format!("invalid --speaker-id '{sid_str}'"))?
                     .max(0);
             }
+            if let Some(cs_str) = parse_arg(args, "--rvc-chunk-secs") {
+                let cs = cs_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --rvc-chunk-secs '{cs_str}'"))?;
+                if !cs.is_finite() {
+                    return Err(format!("invalid --rvc-chunk-secs '{cs_str}'"));
+                }
+                cfg.rvc_chunk_secs = cs.clamp(4.0, 60.0);
+            }
+            if let Some(ov_str) = parse_arg(args, "--rvc-overlap-secs") {
+                let ov = ov_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --rvc-overlap-secs '{ov_str}'"))?;
+                if !ov.is_finite() {
+                    return Err(format!("invalid --rvc-overlap-secs '{ov_str}'"));
+                }
+                cfg.rvc_overlap_secs = ov.clamp(0.25, (cfg.rvc_chunk_secs * 0.25).max(0.25));
+            }
             if let Some(ep) = parse_arg(args, "--ep") {
                 cfg.execution_provider = ep
                     .parse::<LocalOnnxExecutionProvider>()
@@ -1806,6 +1824,10 @@ mod tests {
                 "48000",
                 "--speaker-id",
                 "0",
+                "--rvc-chunk-secs",
+                "16",
+                "--rvc-overlap-secs",
+                "1.5",
                 "--ep",
                 "cuda",
                 "--enable",

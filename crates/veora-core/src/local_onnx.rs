@@ -49,6 +49,14 @@ fn default_rvc_sample_rate() -> u32 {
     48_000
 }
 
+fn default_rvc_chunk_secs() -> f32 {
+    20.0
+}
+
+fn default_rvc_overlap_secs() -> f32 {
+    2.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalOnnxExecutionProvider {
@@ -113,6 +121,13 @@ pub struct LocalOnnxConfig {
     /// Default speaker ID (`ds` tensor) for multi-speaker RVC v2 ONNX checkpoints (default: 0).
     #[serde(default)]
     pub rvc_speaker_id: i64,
+    /// Chunk window duration in seconds for sliding-window RVC v2 ONNX conversion (default: 20s).
+    /// Prevents O(T^2) ContentVec attention & HiFi-GAN OOM on full 3–5 minute songs.
+    #[serde(default = "default_rvc_chunk_secs")]
+    pub rvc_chunk_secs: f32,
+    /// Hann crossfade overlap duration in seconds between adjacent RVC v2 chunks (default: 2.0s).
+    #[serde(default = "default_rvc_overlap_secs")]
+    pub rvc_overlap_secs: f32,
     /// Preferred ONNX Runtime Execution Provider.
     pub execution_provider: LocalOnnxExecutionProvider,
     /// Target model sample rate for separator ONNX checkpoints (default: 44100 Hz).
@@ -136,6 +151,8 @@ impl Default for LocalOnnxConfig {
             rvc_model_path: None,
             rvc_sample_rate: default_rvc_sample_rate(),
             rvc_speaker_id: 0,
+            rvc_chunk_secs: default_rvc_chunk_secs(),
+            rvc_overlap_secs: default_rvc_overlap_secs(),
             execution_provider: LocalOnnxExecutionProvider::Auto,
             separator_sample_rate: 44_100,
             separator_chunk_samples: 352_800,
@@ -757,6 +774,112 @@ pub fn prepare_rvc_pitch_tensors(
     (coarse, aligned_f0)
 }
 
+/// Planned sliding-window chunk on the 16 kHz ContentVec/RMVPE grid with symmetric Hann crossfades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RvcChunkWindow {
+    pub start_16k: usize,
+    pub end_16k: usize,
+    pub fade_in_16k: usize,
+    pub fade_out_16k: usize,
+}
+
+/// Partition a 16 kHz mono vocal track into bounded overlapping chunks for memory-safe RVC v2 ONNX inference.
+///
+/// Tracks shorter than or equal to `chunk_samples_16k` execute in a single zero-fade pass.
+pub fn plan_rvc_chunk_windows(
+    total_samples_16k: usize,
+    chunk_samples_16k: usize,
+    overlap_samples_16k: usize,
+) -> Vec<RvcChunkWindow> {
+    if total_samples_16k == 0 {
+        return Vec::new();
+    }
+    let chunk = chunk_samples_16k.max(CONTENTVEC_SAMPLE_RATE as usize);
+    if total_samples_16k <= chunk {
+        return vec![RvcChunkWindow {
+            start_16k: 0,
+            end_16k: total_samples_16k,
+            fade_in_16k: 0,
+            fade_out_16k: 0,
+        }];
+    }
+    let overlap = overlap_samples_16k.min(chunk / 3).max(160);
+    let hop = chunk - overlap;
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    while start < total_samples_16k {
+        let end = (start + chunk).min(total_samples_16k);
+        let actual_start = if end == total_samples_16k && end > chunk {
+            end - chunk
+        } else {
+            start
+        };
+        windows.push(RvcChunkWindow {
+            start_16k: actual_start,
+            end_16k: end,
+            fade_in_16k: 0,
+            fade_out_16k: 0,
+        });
+        if end >= total_samples_16k {
+            break;
+        }
+        start += hop;
+    }
+    for i in 0..windows.len() {
+        if i > 0 {
+            let ov = windows[i - 1].end_16k.saturating_sub(windows[i].start_16k);
+            windows[i - 1].fade_out_16k = ov;
+            windows[i].fade_in_16k = ov;
+        }
+    }
+    windows
+}
+
+/// Accumulate a converted RVC v2 chunk into `(accum, weight)` using complementary half-Hann crossfade ramps.
+pub fn overlap_add_rvc_chunk(
+    accum: &mut [f32],
+    weight: &mut [f32],
+    chunk_out: &[f32],
+    dst_start: usize,
+    fade_in: usize,
+    fade_out: usize,
+) {
+    if dst_start >= accum.len() || chunk_out.is_empty() {
+        return;
+    }
+    let len = chunk_out.len().min(accum.len() - dst_start);
+    let fi = fade_in.min(len);
+    let fo = fade_out.min(len);
+    for (i, &raw) in chunk_out.iter().take(len).enumerate() {
+        let s = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
+        let w_in = if fi > 1 && i < fi {
+            0.5 * (1.0 - (PI * i as f32 / (fi - 1) as f32).cos())
+        } else {
+            1.0
+        };
+        let tail_idx = len.saturating_sub(1 + i);
+        let w_out = if fo > 1 && tail_idx < fo {
+            0.5 * (1.0 - (PI * tail_idx as f32 / (fo - 1) as f32).cos())
+        } else {
+            1.0
+        };
+        let w = w_in * w_out;
+        accum[dst_start + i] += s * w;
+        weight[dst_start + i] += w;
+    }
+}
+
+/// Normalize overlap-add accumulator in-place so overlapping Hann tails sum to exact unity gain.
+pub fn normalize_overlap_add_in_place(accum: &mut [f32], weight: &[f32]) {
+    for (a, &w) in accum.iter_mut().zip(weight.iter()) {
+        if w > 1e-6 && a.is_finite() {
+            *a = (*a / w).clamp(-1.0, 1.0);
+        } else {
+            *a = 0.0;
+        }
+    }
+}
+
 #[cfg(any(feature = "local-onnx", test))]
 fn deterministic_rvc_rnd_tensor(channels: usize, frames: usize) -> Vec<f32> {
     // Deterministic Box-Muller standard-normal latent noise (`[1, 192, T]`) for reproducible RVC v2 ONNX runs.
@@ -1069,6 +1192,35 @@ mod runtime {
         })
     }
 
+    fn run_rmvpe_session_16k(
+        session: &mut Session,
+        mono_16k: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), CoreError> {
+        let (mel_flat, orig_frames, padded_frames) = compute_rmvpe_log_mel(mono_16k);
+        let tensor = Tensor::from_array(([1usize, RMVPE_N_MELS, padded_frames], mel_flat))
+            .map_err(|e| CoreError::Other(format!("ort RMVPE input tensor failed: {e}")))?;
+        let outputs = session
+            .run(ort::inputs![tensor])
+            .map_err(|e| CoreError::Other(format!("ort RMVPE inference failed: {e}")))?;
+        if outputs.len() == 0 {
+            return Err(CoreError::Other("RMVPE ONNX model returned zero outputs".to_string()));
+        }
+        let (shape, salience) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| CoreError::Other(format!("ort RMVPE output extract failed: {e}")))?;
+        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+        if dims.last().copied() != Some(RMVPE_N_CLASS) {
+            return Err(CoreError::Other(format!(
+                "unexpected RMVPE ONNX output shape {dims:?} (expected [1, T, 360])"
+            )));
+        }
+        Ok(decode_rmvpe_salience(
+            salience,
+            orig_frames,
+            RMVPE_DEFAULT_THRESHOLD,
+        ))
+    }
+
     pub fn extract_f0_rmvpe_local_onnx(
         mono_audio: &[f32],
         sample_rate: u32,
@@ -1090,28 +1242,7 @@ mod runtime {
             mono_audio.to_vec()
         };
 
-        let (mel_flat, orig_frames, padded_frames) = compute_rmvpe_log_mel(&mono_16k);
-        let tensor = Tensor::from_array(([1usize, RMVPE_N_MELS, padded_frames], mel_flat))
-            .map_err(|e| CoreError::Other(format!("ort RMVPE input tensor failed: {e}")))?;
-        let outputs = session
-            .run(ort::inputs![tensor])
-            .map_err(|e| CoreError::Other(format!("ort RMVPE inference failed: {e}")))?;
-        if outputs.len() == 0 {
-            return Err(CoreError::Other("RMVPE ONNX model returned zero outputs".to_string()));
-        }
-
-        let (shape, salience) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| CoreError::Other(format!("ort RMVPE output extract failed: {e}")))?;
-        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
-        if dims.last().copied() != Some(RMVPE_N_CLASS) {
-            return Err(CoreError::Other(format!(
-                "unexpected RMVPE ONNX output shape {dims:?} (expected [1, T, 360])"
-            )));
-        }
-
-        let (f0_10ms, conf_10ms) =
-            decode_rmvpe_salience(salience, orig_frames, RMVPE_DEFAULT_THRESHOLD);
+        let (f0_10ms, conf_10ms) = run_rmvpe_session_16k(&mut session, &mono_16k)?;
         let target_frames = (mono_audio.len() / target_hop_samples.max(1)).max(1);
         let src_hop_sec = RMVPE_HOP_LENGTH as f32 / RMVPE_SAMPLE_RATE as f32;
         let target_hop_sec = target_hop_samples.max(1) as f32 / sample_rate.max(1) as f32;
@@ -1133,24 +1264,10 @@ mod runtime {
         })
     }
 
-    /// Extract 768-D ContentVec / HuBERT speech features from 16 kHz mono audio via local ONNX.
-    pub fn extract_contentvec_local_onnx(
+    fn run_contentvec_session(
+        session: &mut Session,
         mono_16k: &[f32],
-        cfg: &LocalOnnxConfig,
-    ) -> Result<(Vec<f32>, usize, usize, String), CoreError> {
-        if mono_16k.is_empty() {
-            return Err(CoreError::Other(
-                "cannot extract ContentVec features from empty audio".to_string(),
-            ));
-        }
-        let model_path = cfg.contentvec_model_path.as_deref().ok_or_else(|| {
-            CoreError::ModelNotFound(
-                "local_onnx.contentvec_model_path is not configured".to_string(),
-            )
-        })?;
-        let env = get_or_init_ort_env(cfg)?;
-        let (mut session, ep_label) = build_session(&env, Path::new(model_path), cfg)?;
-
+    ) -> Result<(Vec<f32>, usize, usize), CoreError> {
         let clean: Vec<f32> = mono_16k
             .iter()
             .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
@@ -1203,15 +1320,34 @@ mod runtime {
                 data.len()
             )));
         }
-        Ok((
-            data[..frames * dim].to_vec(),
-            frames,
-            dim,
-            format!("local-onnx:contentvec:{ep_label}"),
-        ))
+        Ok((data[..frames * dim].to_vec(), frames, dim))
+    }
+
+    /// Extract 768-D ContentVec / HuBERT speech features from 16 kHz mono audio via local ONNX.
+    pub fn extract_contentvec_local_onnx(
+        mono_16k: &[f32],
+        cfg: &LocalOnnxConfig,
+    ) -> Result<(Vec<f32>, usize, usize, String), CoreError> {
+        if mono_16k.is_empty() {
+            return Err(CoreError::Other(
+                "cannot extract ContentVec features from empty audio".to_string(),
+            ));
+        }
+        let model_path = cfg.contentvec_model_path.as_deref().ok_or_else(|| {
+            CoreError::ModelNotFound(
+                "local_onnx.contentvec_model_path is not configured".to_string(),
+            )
+        })?;
+        let env = get_or_init_ort_env(cfg)?;
+        let (mut session, ep_label) = build_session(&env, Path::new(model_path), cfg)?;
+        let (feats, frames, dim) = run_contentvec_session(&mut session, mono_16k)?;
+        Ok((feats, frames, dim, format!("local-onnx:contentvec:{ep_label}")))
     }
 
     /// Execute pure-Rust offline RVC v2 ONNX vocal conversion (ContentVec + RMVPE/F0 + RVC v2 ONNX).
+    ///
+    /// Automatically splits long vocals (> `rvc_chunk_secs`, default 20 s) into Hann overlap-add
+    /// windows while reusing loaded ONNX sessions across chunks so 4+ minute songs stay bounded in RAM/VRAM.
     pub fn convert_vocal_rvc_local_onnx(
         input: &AudioBuffer,
         req: &LocalOnnxRvcRequest<'_>,
@@ -1223,6 +1359,11 @@ mod runtime {
                 "cannot run local ONNX RVC conversion on empty audio".to_string(),
             ));
         }
+        let contentvec_path = cfg.contentvec_model_path.as_deref().ok_or_else(|| {
+            CoreError::ModelNotFound(
+                "local_onnx.contentvec_model_path is not configured".to_string(),
+            )
+        })?;
         let rvc_path: PathBuf = match req.rvc_model_path {
             Some(p) => p.to_path_buf(),
             None => cfg
@@ -1253,95 +1394,137 @@ mod runtime {
             mono_src
         };
 
-        // 2. ContentVec 768-D features -> 2x upsample to 100 Hz (10 ms) RVC synthesizer grid.
-        let (cv_feats, cv_frames, hidden_dim, _cv_backend) =
-            extract_contentvec_local_onnx(&mono_16k, cfg)?;
-        let rvc_frames = cv_frames.saturating_mul(2).max(1);
-        let phone_flat = upsample_contentvec_2x(&cv_feats, cv_frames, hidden_dim, rvc_frames);
-        drop(cv_feats);
-
-        // 3. F0 contour: reuse pre-extracted 10 ms F0 if provided, otherwise run local RMVPE ONNX.
-        let owned_f0 = if req.f0_override_10ms.is_some() {
-            None
+        // 2. Plan bounded sliding-window chunks and load ONNX sessions ONCE for all chunks.
+        let chunk_secs = if cfg.rvc_chunk_secs.is_finite() {
+            cfg.rvc_chunk_secs.clamp(4.0, 60.0)
         } else {
-            Some(
-                extract_f0_rmvpe_local_onnx(&mono_16k, CONTENTVEC_SAMPLE_RATE, RMVPE_HOP_LENGTH, cfg)?
-                    .f0_hz,
-            )
+            default_rvc_chunk_secs()
         };
-        drop(mono_16k);
-        let f0_slice: &[f32] = req
-            .f0_override_10ms
-            .or(owned_f0.as_deref())
-            .unwrap_or(&[]);
-        let (pitch_coarse, pitchf) =
-            prepare_rvc_pitch_tensors(f0_slice, req.semitone_shift, rvc_frames);
-        drop(owned_f0);
+        let overlap_secs = if cfg.rvc_overlap_secs.is_finite() {
+            cfg.rvc_overlap_secs.clamp(0.25, (chunk_secs * 0.25).max(0.25))
+        } else {
+            default_rvc_overlap_secs().min(chunk_secs * 0.25)
+        };
+        let chunk_16k = (chunk_secs * CONTENTVEC_SAMPLE_RATE as f32).round() as usize;
+        let overlap_16k = (overlap_secs * CONTENTVEC_SAMPLE_RATE as f32).round() as usize;
+        let windows = plan_rvc_chunk_windows(mono_16k.len(), chunk_16k, overlap_16k);
 
-        // 4. Run RVC v2 ONNX synthesizer (`phone`, `phone_lengths`, `pitch`, `pitchf`, `ds`, optional `rnd`).
         let env = get_or_init_ort_env(cfg)?;
-        let (mut session, ep_label) = build_session(&env, &rvc_path, cfg)?;
-        let num_inputs = session.inputs().len();
-
-        let phone_tensor = Tensor::from_array(([1usize, rvc_frames, hidden_dim], phone_flat))
-            .map_err(|e| CoreError::Other(format!("ort RVC phone tensor failed: {e}")))?;
-        let phone_len_tensor = Tensor::from_array(([1usize], vec![rvc_frames as i64]))
-            .map_err(|e| CoreError::Other(format!("ort RVC phone_lengths tensor failed: {e}")))?;
-        let pitch_tensor = Tensor::from_array(([1usize, rvc_frames], pitch_coarse))
-            .map_err(|e| CoreError::Other(format!("ort RVC pitch tensor failed: {e}")))?;
-        let pitchf_tensor = Tensor::from_array(([1usize, rvc_frames], pitchf))
-            .map_err(|e| CoreError::Other(format!("ort RVC pitchf tensor failed: {e}")))?;
-        let speaker_id = req.speaker_id.unwrap_or(cfg.rvc_speaker_id).max(0);
-        let ds_tensor = Tensor::from_array(([1usize], vec![speaker_id]))
-            .map_err(|e| CoreError::Other(format!("ort RVC ds tensor failed: {e}")))?;
-
-        let outputs = if num_inputs >= 6 {
-            let rnd_flat = deterministic_rvc_rnd_tensor(RVC_RND_CHANNELS, rvc_frames);
-            let rnd_tensor =
-                Tensor::from_array(([1usize, RVC_RND_CHANNELS, rvc_frames], rnd_flat))
-                    .map_err(|e| CoreError::Other(format!("ort RVC rnd tensor failed: {e}")))?;
-            session
-                .run(ort::inputs![
-                    phone_tensor,
-                    phone_len_tensor,
-                    pitch_tensor,
-                    pitchf_tensor,
-                    ds_tensor,
-                    rnd_tensor
-                ])
-                .map_err(|e| CoreError::Other(format!("ort RVC v2 inference failed: {e}")))?
+        let (mut cv_session, _cv_ep) = build_session(&env, Path::new(contentvec_path), cfg)?;
+        let mut rmvpe_session = if req.f0_override_10ms.is_none() {
+            let rmvpe_path = cfg.rmvpe_model_path.as_deref().ok_or_else(|| {
+                CoreError::ModelNotFound("local_onnx.rmvpe_model_path is not configured".to_string())
+            })?;
+            Some(build_session(&env, Path::new(rmvpe_path), cfg)?.0)
         } else {
-            session
-                .run(ort::inputs![
-                    phone_tensor,
-                    phone_len_tensor,
-                    pitch_tensor,
-                    pitchf_tensor,
-                    ds_tensor
-                ])
-                .map_err(|e| CoreError::Other(format!("ort RVC v2 inference failed: {e}")))?
+            None
         };
-
-        if outputs.len() == 0 {
-            return Err(CoreError::Other(
-                "RVC v2 ONNX model returned zero outputs".to_string(),
-            ));
-        }
-        let (_out_shape, out_data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| CoreError::Other(format!("ort RVC v2 output extract failed: {e}")))?;
-        if out_data.is_empty() {
-            return Err(CoreError::Other(
-                "RVC v2 ONNX model produced empty waveform".to_string(),
-            ));
-        }
-
-        let clean_mono: Vec<f32> = out_data
-            .iter()
-            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
-            .collect();
+        let (mut rvc_session, ep_label) = build_session(&env, &rvc_path, cfg)?;
+        let num_inputs = rvc_session.inputs().len();
+        let speaker_id = req.speaker_id.unwrap_or(cfg.rvc_speaker_id).max(0);
         let rvc_sr = cfg.rvc_sample_rate.max(16_000);
-        let mut out_buf = AudioBuffer::from_planar(rvc_sr, vec![clean_mono.clone(), clean_mono])?;
+        let sr_scale = rvc_sr as f64 / CONTENTVEC_SAMPLE_RATE as f64;
+        let expected_out_len = ((mono_16k.len() as f64 * sr_scale).round() as usize).max(1);
+
+        let mut accum = vec![0.0_f32; expected_out_len];
+        let mut weight = vec![0.0_f32; expected_out_len];
+        let mut total_cv_frames = 0usize;
+        let mut total_rvc_frames = 0usize;
+
+        for win in &windows {
+            let chunk_16k_slice = &mono_16k[win.start_16k..win.end_16k];
+            let (cv_feats, cv_frames, hidden_dim) =
+                run_contentvec_session(&mut cv_session, chunk_16k_slice)?;
+            let rvc_frames = cv_frames.saturating_mul(2).max(1);
+            let phone_flat = upsample_contentvec_2x(&cv_feats, cv_frames, hidden_dim, rvc_frames);
+            drop(cv_feats);
+
+            let owned_f0 = if let Some(ref mut rmvpe) = rmvpe_session {
+                Some(run_rmvpe_session_16k(rmvpe, chunk_16k_slice)?.0)
+            } else {
+                None
+            };
+            let f0_slice: &[f32] = if let Some(override_f0) = req.f0_override_10ms {
+                let f0_start = (win.start_16k / RMVPE_HOP_LENGTH).min(override_f0.len());
+                let f0_end = win
+                    .end_16k
+                    .div_ceil(RMVPE_HOP_LENGTH)
+                    .min(override_f0.len())
+                    .max(f0_start);
+                &override_f0[f0_start..f0_end]
+            } else {
+                owned_f0.as_deref().unwrap_or(&[])
+            };
+            let (pitch_coarse, pitchf) =
+                prepare_rvc_pitch_tensors(f0_slice, req.semitone_shift, rvc_frames);
+            drop(owned_f0);
+
+            let phone_tensor = Tensor::from_array(([1usize, rvc_frames, hidden_dim], phone_flat))
+                .map_err(|e| CoreError::Other(format!("ort RVC phone tensor failed: {e}")))?;
+            let phone_len_tensor = Tensor::from_array(([1usize], vec![rvc_frames as i64]))
+                .map_err(|e| CoreError::Other(format!("ort RVC phone_lengths tensor failed: {e}")))?;
+            let pitch_tensor = Tensor::from_array(([1usize, rvc_frames], pitch_coarse))
+                .map_err(|e| CoreError::Other(format!("ort RVC pitch tensor failed: {e}")))?;
+            let pitchf_tensor = Tensor::from_array(([1usize, rvc_frames], pitchf))
+                .map_err(|e| CoreError::Other(format!("ort RVC pitchf tensor failed: {e}")))?;
+            let ds_tensor = Tensor::from_array(([1usize], vec![speaker_id]))
+                .map_err(|e| CoreError::Other(format!("ort RVC ds tensor failed: {e}")))?;
+
+            let outputs = if num_inputs >= 6 {
+                let rnd_flat = deterministic_rvc_rnd_tensor(RVC_RND_CHANNELS, rvc_frames);
+                let rnd_tensor =
+                    Tensor::from_array(([1usize, RVC_RND_CHANNELS, rvc_frames], rnd_flat))
+                        .map_err(|e| CoreError::Other(format!("ort RVC rnd tensor failed: {e}")))?;
+                rvc_session
+                    .run(ort::inputs![
+                        phone_tensor,
+                        phone_len_tensor,
+                        pitch_tensor,
+                        pitchf_tensor,
+                        ds_tensor,
+                        rnd_tensor
+                    ])
+                    .map_err(|e| CoreError::Other(format!("ort RVC v2 inference failed: {e}")))?
+            } else {
+                rvc_session
+                    .run(ort::inputs![
+                        phone_tensor,
+                        phone_len_tensor,
+                        pitch_tensor,
+                        pitchf_tensor,
+                        ds_tensor
+                    ])
+                    .map_err(|e| CoreError::Other(format!("ort RVC v2 inference failed: {e}")))?
+            };
+
+            if outputs.len() == 0 {
+                return Err(CoreError::Other(
+                    "RVC v2 ONNX model returned zero outputs".to_string(),
+                ));
+            }
+            let (_out_shape, out_data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| CoreError::Other(format!("ort RVC v2 output extract failed: {e}")))?;
+            if out_data.is_empty() {
+                return Err(CoreError::Other(
+                    "RVC v2 ONNX model produced empty waveform".to_string(),
+                ));
+            }
+
+            let dst_start = (win.start_16k as f64 * sr_scale).round() as usize;
+            let fade_in = (win.fade_in_16k as f64 * sr_scale).round() as usize;
+            let fade_out = (win.fade_out_16k as f64 * sr_scale).round() as usize;
+            overlap_add_rvc_chunk(&mut accum, &mut weight, out_data, dst_start, fade_in, fade_out);
+
+            total_cv_frames = total_cv_frames.saturating_add(cv_frames);
+            total_rvc_frames = total_rvc_frames.saturating_add(rvc_frames);
+        }
+
+        drop(mono_16k);
+        normalize_overlap_add_in_place(&mut accum, &weight);
+        drop(weight);
+
+        let mut out_buf = AudioBuffer::from_planar(rvc_sr, vec![accum.clone(), accum])?;
         out_buf.sanitize_and_remove_dc();
         let final_buf = if rvc_sr != input.sample_rate {
             resample_buffer(&out_buf, input.sample_rate)?
@@ -1353,8 +1536,8 @@ mod runtime {
             audio: final_buf,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             backend: format!("local-onnx:rvc_v2:{ep_label}"),
-            contentvec_frames: cv_frames,
-            rvc_frames,
+            contentvec_frames: total_cv_frames,
+            rvc_frames: total_rvc_frames,
         })
     }
 }
@@ -1579,5 +1762,75 @@ mod tests {
         assert_eq!(f0.len(), 3);
         assert!(f0.iter().all(|v| v.is_finite() && *v == 0.0));
         assert!(conf.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn rvc_chunk_planner_covers_short_and_long_tracks_with_exact_overlap() {
+        assert!(plan_rvc_chunk_windows(0, 320_000, 32_000).is_empty());
+
+        // Short 12s vocal executes in a single zero-fade pass
+        let short = plan_rvc_chunk_windows(12 * 16_000, 20 * 16_000, 2 * 16_000);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].start_16k, 0);
+        assert_eq!(short[0].end_16k, 12 * 16_000);
+        assert_eq!(short[0].fade_in_16k, 0);
+        assert_eq!(short[0].fade_out_16k, 0);
+
+        // 4-minute (240s) vocal splits into bounded 20s chunks with exact matching overlap ramps
+        let total = 240 * 16_000;
+        let chunk = 20 * 16_000;
+        let overlap = 2 * 16_000;
+        let long = plan_rvc_chunk_windows(total, chunk, overlap);
+        assert!(long.len() >= 13);
+        assert_eq!(long.first().unwrap().start_16k, 0);
+        assert_eq!(long.last().unwrap().end_16k, total);
+        for w in &long {
+            assert!(w.end_16k - w.start_16k <= chunk);
+        }
+        for pair in long.windows(2) {
+            assert_eq!(pair[0].fade_out_16k, pair[1].fade_in_16k);
+            assert!(pair[0].fade_out_16k >= overlap);
+            assert_eq!(pair[0].end_16k - pair[1].start_16k, pair[0].fade_out_16k);
+        }
+    }
+
+    #[test]
+    fn rvc_chunk_hann_overlap_add_reconstructs_sine_with_zero_seam_error() {
+        let sr = 48_000usize;
+        let total_16k = 45 * 16_000;
+        let windows = plan_rvc_chunk_windows(total_16k, 20 * 16_000, 2 * 16_000);
+        assert_eq!(windows.len(), 3);
+
+        let scale = 3usize; // 48 kHz / 16 kHz
+        let total_48k = total_16k * scale;
+        let ref_sig: Vec<f32> = (0..total_48k)
+            .map(|i| 0.42 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        let mut accum = vec![0.0_f32; total_48k];
+        let mut weight = vec![0.0_f32; total_48k];
+        for w in &windows {
+            let s48 = w.start_16k * scale;
+            let e48 = w.end_16k * scale;
+            overlap_add_rvc_chunk(
+                &mut accum,
+                &mut weight,
+                &ref_sig[s48..e48],
+                s48,
+                w.fade_in_16k * scale,
+                w.fade_out_16k * scale,
+            );
+        }
+        normalize_overlap_add_in_place(&mut accum, &weight);
+
+        let max_err = accum
+            .iter()
+            .zip(ref_sig.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "expected seamless Hann overlap-add reconstruction (<1e-5), got max_err={max_err}"
+        );
     }
 }
