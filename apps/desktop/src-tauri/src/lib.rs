@@ -125,6 +125,7 @@ pub fn run() {
             commands::configure_neural_bridge,
             commands::get_local_onnx_status,
             commands::configure_local_onnx,
+            commands::export_master_with_preset,
             commands::submit_neural_train_job,
             commands::poll_neural_train_job,
         ])

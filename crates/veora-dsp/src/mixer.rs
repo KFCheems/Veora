@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
 use crate::dynamics::{
     DeEsserParams, PocketDuckerParams, SidechainPocketDucker, SplitBandDeEsser, VocalCompressor,
     VocalCompressorParams,
@@ -8,6 +11,7 @@ use crate::eq::{default_vocal_eq_bands, EqBandParams, ParametricEq4Band};
 use crate::fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter, SPECTRUM_BANDS};
 use crate::limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 use crate::loudness::{measure_loudness, RealtimeLoudnessTracker};
+use crate::resampler::resample_buffer;
 use crate::reverb::{HadamardFdnReverb, ReverbParams};
 use crate::{db_to_linear, AudioBuffer, DspError};
 
@@ -416,6 +420,134 @@ pub fn render_master_offline(
     Ok((final_buf, trim_db))
 }
 
+/// Streaming & club loudness mastering presets (ITU-R BS.1770-4 LUFS + 4x True-Peak ceiling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoudnessPreset {
+    #[default]
+    Spotify,
+    AppleMusic,
+    Bilibili,
+    Club,
+    Custom,
+}
+
+impl LoudnessPreset {
+    /// Returns `(target_lufs, true_peak_ceiling_dbtp)` for the preset.
+    pub fn target_lufs_and_ceiling(self) -> (f32, f32) {
+        match self {
+            Self::Spotify => (-14.0, -1.0),
+            Self::AppleMusic => (-16.0, -1.0),
+            Self::Bilibili => (-14.0, -1.0),
+            Self::Club => (-11.0, -0.8),
+            Self::Custom => (-14.0, -1.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spotify => "Spotify (-14 LUFS / -1.0 dBTP)",
+            Self::AppleMusic => "Apple Music (-16 LUFS / -1.0 dBTP)",
+            Self::Bilibili => "Bilibili (-14 LUFS / -1.0 dBTP)",
+            Self::Club => "Club (-11 LUFS / -0.8 dBTP)",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "spotify" => Some(Self::Spotify),
+            "apple" | "apple_music" | "apple-music" | "applemusic" => Some(Self::AppleMusic),
+            "bilibili" | "bili" => Some(Self::Bilibili),
+            "club" | "loud" => Some(Self::Club),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// Request to master and export an audio file (Mode 3 master mix or Mode 1 patched vocal)
+/// using a streaming loudness preset and lossless 24-bit WAV / 32-bit float WAV / 24-bit FLAC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterExportRequest {
+    pub input_path: String,
+    pub output_path: String,
+    pub format: ExportBitDepth,
+    #[serde(default)]
+    pub preset: LoudnessPreset,
+    #[serde(default)]
+    pub target_lufs_override: Option<f32>,
+    #[serde(default)]
+    pub true_peak_ceiling_override: Option<f32>,
+    #[serde(default)]
+    pub target_sample_rate: Option<u32>,
+}
+
+/// Verified outcome of [`export_master_audio_file`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterExportResult {
+    pub output_path: String,
+    pub format: ExportBitDepth,
+    pub preset: LoudnessPreset,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub duration_sec: f32,
+    pub file_size_bytes: u64,
+    pub qc: MasteringQcReport,
+}
+
+/// Decode an input audio file, resample (if requested), apply ITU-R BS.1770-4 integrated LUFS
+/// normalization + 4x True-Peak brickwall limiting for the chosen streaming preset, and atomically
+/// export 24-bit WAV, 32-bit float WAV, or 24-bit FLAC with a verified [`MasteringQcReport`].
+pub fn export_master_audio_file(req: &MasterExportRequest) -> Result<MasterExportResult, DspError> {
+    let in_path = Path::new(req.input_path.trim());
+    let out_path = Path::new(req.output_path.trim());
+    if req.input_path.trim().is_empty() || req.output_path.trim().is_empty() {
+        return Err(DspError::Encode(
+            "input_path and output_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut buffer = decode_audio_file(in_path)?;
+    if buffer.num_frames() == 0 || buffer.num_channels() == 0 {
+        return Err(DspError::EmptyBuffer);
+    }
+
+    let target_sr = req.target_sample_rate.unwrap_or(buffer.sample_rate);
+    if !(8_000..=192_000).contains(&target_sr) {
+        return Err(DspError::InvalidSampleRate(target_sr));
+    }
+    if buffer.sample_rate != target_sr {
+        buffer = resample_buffer(&buffer, target_sr)?;
+    }
+
+    let (preset_lufs, preset_ceiling) = req.preset.target_lufs_and_ceiling();
+    let target_lufs = req.target_lufs_override.unwrap_or(preset_lufs);
+    let ceiling_dbtp = req.true_peak_ceiling_override.unwrap_or(preset_ceiling);
+
+    let qc = normalize_master_lufs_true_peak(&mut buffer, target_lufs, ceiling_dbtp)?;
+
+    match req.format {
+        ExportBitDepth::Wav24 => export_wav(&buffer, out_path, WavBitDepth::Int24, target_sr)?,
+        ExportBitDepth::Wav32f => export_wav(&buffer, out_path, WavBitDepth::Float32, target_sr)?,
+        ExportBitDepth::Flac24 => export_flac_24bit(&buffer, out_path, target_sr)?,
+    }
+
+    let file_size_bytes = std::fs::metadata(out_path)?.len();
+    let duration_sec = buffer.num_frames() as f32 / target_sr as f32;
+
+    Ok(MasterExportResult {
+        output_path: out_path.to_string_lossy().to_string(),
+        format: req.format,
+        preset: req.preset,
+        sample_rate: target_sr,
+        channels: buffer.num_channels(),
+        duration_sec,
+        file_size_bytes,
+        qc,
+    })
+}
+
 /// Verified ITU-R BS.1770-4 integrated loudness & 4x oversampled True-Peak mastering QC report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MasteringQcReport {
@@ -733,5 +865,69 @@ mod tests {
             ptr_r_before,
             "in-place true-peak limiter must not reallocate channel 1"
         );
+    }
+
+    #[test]
+    fn loudness_preset_specs_and_parser_cover_all_streaming_targets() {
+        assert_eq!(LoudnessPreset::Spotify.target_lufs_and_ceiling(), (-14.0, -1.0));
+        assert_eq!(LoudnessPreset::AppleMusic.target_lufs_and_ceiling(), (-16.0, -1.0));
+        assert_eq!(LoudnessPreset::Bilibili.target_lufs_and_ceiling(), (-14.0, -1.0));
+        assert_eq!(LoudnessPreset::Club.target_lufs_and_ceiling(), (-11.0, -0.8));
+        assert_eq!(LoudnessPreset::from_name("apple_music"), Some(LoudnessPreset::AppleMusic));
+        assert_eq!(LoudnessPreset::from_name("bili"), Some(LoudnessPreset::Bilibili));
+        assert_eq!(LoudnessPreset::from_name("club"), Some(LoudnessPreset::Club));
+        assert_eq!(LoudnessPreset::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn export_master_audio_file_writes_verified_24bit_wav_and_flac_presets() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_master_export_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let src_path = tmp_dir.join("input.wav");
+        let flac_out = tmp_dir.join("master_apple.flac");
+        let wav_out = tmp_dir.join("master_club.wav");
+
+        let src = make_stereo_sine(48_000, 1.2, 440.0, 0.12);
+        export_wav(&src, &src_path, WavBitDepth::Float32, 48_000).unwrap();
+
+        let flac_res = export_master_audio_file(&MasterExportRequest {
+            input_path: src_path.to_string_lossy().to_string(),
+            output_path: flac_out.to_string_lossy().to_string(),
+            format: ExportBitDepth::Flac24,
+            preset: LoudnessPreset::AppleMusic,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(48_000),
+        })
+        .unwrap();
+        assert!(flac_res.qc.compliant, "Apple Music FLAC QC failed: {:?}", flac_res.qc);
+        assert!((flac_res.qc.after_lufs - (-16.0)).abs() <= 0.8);
+        assert!(flac_res.qc.after_true_peak_dbtp <= -0.95);
+        assert!(flac_res.file_size_bytes > 100);
+        let decoded_flac = decode_audio_file(&flac_out).unwrap();
+        assert_eq!(decoded_flac.sample_rate, 48_000);
+        assert_eq!(decoded_flac.num_channels(), 2);
+
+        let wav_res = export_master_audio_file(&MasterExportRequest {
+            input_path: src_path.to_string_lossy().to_string(),
+            output_path: wav_out.to_string_lossy().to_string(),
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Club,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(44_100),
+        })
+        .unwrap();
+        assert!(wav_res.qc.compliant, "Club WAV24 QC failed: {:?}", wav_res.qc);
+        assert!((wav_res.qc.after_lufs - (-11.0)).abs() <= 0.8);
+        assert!(wav_res.qc.after_true_peak_dbtp <= -0.75);
+        assert_eq!(wav_res.sample_rate, 44_100);
+        let decoded_wav = decode_audio_file(&wav_out).unwrap();
+        assert_eq!(decoded_wav.sample_rate, 44_100);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

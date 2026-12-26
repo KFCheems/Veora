@@ -16,8 +16,9 @@ use veora_core::{
     VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
-    decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, CurationConfig,
-    ExportBitDepth, VenuePreset, WavBitDepth,
+    decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
+    AcousticVenueParams, CurationConfig, ExportBitDepth, LoudnessPreset, MasterExportRequest,
+    VenuePreset, WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -60,6 +61,7 @@ USAGE:
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
+  veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--json]
   veora produce --song <audio> [--voice <voice.vvoice|vocal.wav>] [OPTIONS]
   veora --version
 
@@ -123,6 +125,7 @@ async fn main() {
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
         "patch" => run_patch(&args),
+        "master" => run_master(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
         _ => {
@@ -1430,6 +1433,106 @@ fn run_onnx(args: &[String]) {
     }
 }
 
+fn execute_master_command(args: &[String]) -> Result<String, String> {
+    let input_path = parse_arg(args, "--input")
+        .ok_or_else(|| "missing --input <audio_path>".to_string())?;
+    let output_path = parse_arg(args, "--output")
+        .ok_or_else(|| "missing --output <out.flac|out.wav>".to_string())?;
+    let preset = match parse_arg(args, "--preset") {
+        Some(raw) => LoudnessPreset::from_name(&raw).ok_or_else(|| {
+            format!(
+                "invalid --preset '{raw}': expected spotify|apple_music|bilibili|club|custom"
+            )
+        })?,
+        None => LoudnessPreset::Spotify,
+    };
+    let format = match parse_arg(args, "--format") {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "wav24" | "wav" | "24" => ExportBitDepth::Wav24,
+            "wav32f" | "wav32" | "32f" | "float32" => ExportBitDepth::Wav32f,
+            "flac24" | "flac" => ExportBitDepth::Flac24,
+            _ => {
+                return Err(format!(
+                    "invalid --format '{raw}': expected wav24|wav32f|flac24"
+                ))
+            }
+        },
+        None => {
+            if output_path.to_ascii_lowercase().ends_with(".flac") {
+                ExportBitDepth::Flac24
+            } else {
+                ExportBitDepth::Wav24
+            }
+        }
+    };
+    let target_lufs_override = match parse_arg(args, "--target-lufs") {
+        Some(s) => Some(
+            s.parse::<f32>()
+                .map_err(|_| format!("invalid --target-lufs '{s}'"))?,
+        ),
+        None => None,
+    };
+    let true_peak_ceiling_override = match parse_arg(args, "--true-peak") {
+        Some(s) => Some(
+            s.parse::<f32>()
+                .map_err(|_| format!("invalid --true-peak '{s}'"))?,
+        ),
+        None => None,
+    };
+    let target_sample_rate = match parse_arg(args, "--sample-rate") {
+        Some(s) => Some(
+            s.parse::<u32>()
+                .map_err(|_| format!("invalid --sample-rate '{s}'"))?,
+        ),
+        None => None,
+    };
+    let json_mode = args.iter().any(|a| a == "--json");
+
+    let res = export_master_audio_file(&MasterExportRequest {
+        input_path,
+        output_path,
+        format,
+        preset,
+        target_lufs_override,
+        true_peak_ceiling_override,
+        target_sample_rate,
+    })
+    .map_err(|e| format!("master export failed: {e}"))?;
+
+    if json_mode {
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    } else {
+        Ok(format!(
+            "=== VEORA MASTER EXPORT ===\nOutput:      {} ({:.1} KB, {:?}, {} Hz, {} ch, {:.2} s)\nPreset:      {}\nLoudness:    {:.2} -> {:.2} LUFS (target {:.1} LUFS, gain {:+.2} dB)\nTrue Peak:   {:.2} -> {:.2} dBTP (ceiling {:.2} dBTP)\nCompliance:  {}",
+            res.output_path,
+            res.file_size_bytes as f64 / 1024.0,
+            res.format,
+            res.sample_rate,
+            res.channels,
+            res.duration_sec,
+            res.preset.label(),
+            res.qc.before_lufs,
+            res.qc.after_lufs,
+            res.qc.target_lufs,
+            res.qc.applied_gain_db,
+            res.qc.before_true_peak_dbtp,
+            res.qc.after_true_peak_dbtp,
+            res.qc.true_peak_ceiling_dbtp,
+            if res.qc.compliant { "PASS" } else { "WARN" }
+        ))
+    }
+}
+
+fn run_master(args: &[String]) {
+    match execute_master_command(args) {
+        Ok(out) => println!("{out}"),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1614,6 +1717,43 @@ mod tests {
         assert!(st2.enabled);
         assert!(st2.separator_model_ready);
         assert!(st2.rmvpe_model_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_master_export_json_supports_streaming_presets_and_flac24() {
+        let tmp = unique_tmp_dir("veora_cli_master");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("dry.wav");
+        let out_flac = tmp.join("bilibili_master.flac");
+
+        let sr = 48_000u32;
+        let n = sr as usize;
+        let ch: Vec<f32> = (0..n)
+            .map(|i| 0.14 * (2.0 * std::f32::consts::PI * 330.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let buf = veora_dsp::AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap();
+        export_wav(&buf, &src, WavBitDepth::Float32, sr).unwrap();
+
+        let json_out = execute_master_command(&sv(&[
+            "master",
+            "--input",
+            &src.to_string_lossy(),
+            "--output",
+            &out_flac.to_string_lossy(),
+            "--preset",
+            "bilibili",
+            "--json",
+        ]))
+        .unwrap();
+        let parsed: veora_dsp::MasterExportResult = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed.format, ExportBitDepth::Flac24);
+        assert_eq!(parsed.preset, LoudnessPreset::Bilibili);
+        assert!(parsed.qc.compliant);
+        assert!((parsed.qc.after_lufs - (-14.0)).abs() <= 0.8);
+        assert!(parsed.qc.after_true_peak_dbtp <= -0.95);
+        assert!(out_flac.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

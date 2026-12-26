@@ -907,6 +907,29 @@ export interface MasteringQcReport {
   compliant: boolean;
 }
 
+export type LoudnessPreset = "spotify" | "apple_music" | "bilibili" | "club" | "custom";
+
+export interface MasterExportRequest {
+  input_path: string;
+  output_path: string;
+  format: ExportBitDepth;
+  preset: LoudnessPreset;
+  target_lufs_override?: number | null;
+  true_peak_ceiling_override?: number | null;
+  target_sample_rate?: number | null;
+}
+
+export interface MasterExportResult {
+  output_path: string;
+  format: ExportBitDepth;
+  preset: LoudnessPreset;
+  sample_rate: number;
+  channels: number;
+  duration_sec: number;
+  file_size_bytes: number;
+  qc: MasteringQcReport;
+}
+
 export type LocalOnnxExecutionProvider = "auto" | "cpu" | "cuda" | "coreml" | "directml";
 
 export interface LocalOnnxStatus {

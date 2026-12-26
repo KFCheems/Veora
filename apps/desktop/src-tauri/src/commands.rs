@@ -26,9 +26,10 @@ use veora_core::{
     VoiceHuntRequest,
 };
 use veora_dsp::{
-    decode_audio_file, export_wav, inspect_vocal_quality, AcousticVenueParams, ChoreographyMode,
-    CurationConfig, ExpressionParams, HarmonyRole, SceneMonitorMode, StagePosition,
-    VocalQualityReport, WavBitDepth,
+    decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
+    AcousticVenueParams, ChoreographyMode, CurationConfig, ExpressionParams, HarmonyRole,
+    MasterExportRequest, MasterExportResult, SceneMonitorMode, StagePosition, VocalQualityReport,
+    WavBitDepth,
 };
 use veora_nn::DistillationReport;
 
@@ -1200,6 +1201,17 @@ pub async fn configure_local_onnx(
 }
 
 #[tauri::command]
+pub async fn export_master_with_preset(
+    request: MasterExportRequest,
+) -> Result<MasterExportResult, String> {
+    tokio::task::spawn_blocking(move || {
+        export_master_audio_file(&request).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn submit_neural_train_job(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1450,5 +1462,22 @@ mod tests {
         let status = probe_local_onnx(&merged);
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(serialized.contains("\"execution_provider\":\"cuda\""));
+    }
+
+    #[test]
+    fn master_export_preset_ipc_payload_matches_ui_schema() {
+        let req_json = r#"{
+            "input_path": "/tmp/in.wav",
+            "output_path": "/tmp/out.flac",
+            "format": "flac24",
+            "preset": "apple_music",
+            "target_lufs_override": null,
+            "true_peak_ceiling_override": null,
+            "target_sample_rate": 48000
+        }"#;
+        let req: MasterExportRequest = serde_json::from_str(req_json).unwrap();
+        assert_eq!(req.format, veora_dsp::ExportBitDepth::Flac24);
+        assert_eq!(req.preset, veora_dsp::LoudnessPreset::AppleMusic);
+        assert_eq!(req.target_sample_rate, Some(48_000));
     }
 }

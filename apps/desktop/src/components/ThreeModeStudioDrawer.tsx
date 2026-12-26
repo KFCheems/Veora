@@ -6,6 +6,7 @@ import {
   Activity,
   AlertTriangle,
   Database,
+  Download,
   FolderOpen,
   Layers,
   Plus,
@@ -23,8 +24,11 @@ import type {
   DatasetCurationOutcome,
   DefectKind,
   DiagnosticState,
+  ExportBitDepth,
   FallbackPolicy,
   HuntTier,
+  LoudnessPreset,
+  MasterExportResult,
   ModelTier,
   NeuralDiagnosticsReport,
   NeuralNodeConfig,
@@ -69,6 +73,18 @@ const HUNT_TIER_LABEL: Record<HuntTier, string> = {
   l2_zero_shot_audition: "L2 · 零样本秒出试听通道",
   l3_autonomous_sourcing_and_train: "L3 · 全网寻声 → 提纯 → 自训闭环",
 };
+
+const LOUDNESS_PRESETS: { id: LoudnessPreset; label: string }[] = [
+  { id: "spotify", label: "Spotify (-14 LUFS / -1.0 dBTP)" },
+  { id: "apple_music", label: "Apple Music (-16 LUFS / -1.0 dBTP)" },
+  { id: "bilibili", label: "Bilibili (-14 LUFS / -1.0 dBTP)" },
+  { id: "club", label: "Club (-11 LUFS / -0.8 dBTP)" },
+];
+
+function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
 
 function fmtSec(sec: number): string {
   const m = Math.floor(Math.max(0, sec) / 60);
@@ -221,6 +237,125 @@ export function ThreeModeStudioDrawer({
     rmvpe_model_path: null,
     execution_provider: "auto",
   });
+
+  // Mode 1/3 Master Export & Streaming Loudness Presets
+  const [masterPreset, setMasterPreset] = useState<LoudnessPreset>("spotify");
+  const [masterFormat, setMasterFormat] = useState<ExportBitDepth>("flac24");
+  const [masterExportBusy, setMasterExportBusy] = useState(false);
+  const [masterExportResult, setMasterExportResult] = useState<MasterExportResult | null>(null);
+
+  const runMasterExport = async (sourcePath: string, defaultBase: string) => {
+    if (!sourcePath.trim()) {
+      onToast("请先准备可导出的成品母带或精修干声", true);
+      return;
+    }
+    const ext = masterFormat === "flac24" ? "flac" : "wav";
+    const filterName = masterFormat === "flac24" ? "24-bit FLAC Lossless" : "Studio WAV";
+    const picked = await save({
+      defaultPath: `${defaultBase}_${masterPreset}.${ext}`,
+      filters: [{ name: filterName, extensions: [ext] }],
+    });
+    if (!picked) return;
+    setMasterExportBusy(true);
+    try {
+      const res = await invoke<MasterExportResult>("export_master_with_preset", {
+        request: {
+          input_path: sourcePath,
+          output_path: picked,
+          format: masterFormat,
+          preset: masterPreset,
+          target_lufs_override: null,
+          true_peak_ceiling_override: null,
+          target_sample_rate: null,
+        },
+      });
+      setMasterExportResult(res);
+      onToast(
+        `母带导出完成 (${res.format.toUpperCase()} · ${fmtBytes(res.file_size_bytes)})：${res.qc.after_lufs.toFixed(1)} LUFS / ${res.qc.after_true_peak_dbtp.toFixed(2)} dBTP`,
+        !res.qc.compliant
+      );
+    } catch (e) {
+      onToast(`母带导出失败: ${e}`, true);
+    } finally {
+      setMasterExportBusy(false);
+    }
+  };
+
+  const renderMasterExportStrip = (sourcePath: string, defaultBase: string, title: string) => (
+    <div
+      style={{
+        border: "1px solid var(--border-subtle)",
+        borderRadius: 6,
+        padding: "7px 9px",
+        background: "rgba(8, 16, 22, 0.52)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 6,
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
+        <strong>{title}</strong>
+        <span className="mono" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+          BS.1770-4 LUFS + 4x True-Peak
+        </span>
+      </div>
+      <div className="tm-row" style={{ gap: 6, flexWrap: "wrap" }}>
+        <select
+          value={masterPreset}
+          onChange={(e) => setMasterPreset(e.target.value as LoudnessPreset)}
+          style={{ fontSize: 11, padding: "4px 6px", flex: 1, minWidth: 165 }}
+        >
+          {LOUDNESS_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+        <select
+          value={masterFormat}
+          onChange={(e) => setMasterFormat(e.target.value as ExportBitDepth)}
+          style={{ fontSize: 11, padding: "4px 6px" }}
+        >
+          <option value="flac24">24-bit FLAC</option>
+          <option value="wav24">24-bit WAV</option>
+          <option value="wav32f">32-bit Float WAV</option>
+        </select>
+        <button
+          className="cta-cyan"
+          disabled={masterExportBusy || !sourcePath.trim()}
+          onClick={() => runMasterExport(sourcePath, defaultBase)}
+        >
+          <Download size={12} /> {masterExportBusy ? "归一化导出中..." : "一键导出母带"}
+        </button>
+      </div>
+      {masterExportResult && (
+        <div
+          className="mono"
+          style={{
+            fontSize: 10.5,
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "62%" }}>
+            {masterExportResult.output_path} ({fmtBytes(masterExportResult.file_size_bytes)})
+          </span>
+          <span
+            className={`tm-badge ${masterExportResult.qc.compliant ? "neon" : ""}`}
+            style={{ color: masterExportResult.qc.compliant ? "#7dffb0" : "#fbbf24" }}
+          >
+            {masterExportResult.qc.before_lufs.toFixed(1)} → {masterExportResult.qc.after_lufs.toFixed(1)} LUFS ·{" "}
+            {masterExportResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP{" "}
+            {masterExportResult.qc.compliant ? "PASS" : "WARN"}
+          </span>
+        </div>
+      )}
+    </div>
+  );
 
   const runNodeDiagnostics = async () => {
     setDiagBusy(true);
@@ -1918,6 +2053,15 @@ export function ThreeModeStudioDrawer({
                   ))}
                 </div>
               )}
+
+              {(patchedOutPath || vocalPath) &&
+                renderMasterExportStrip(
+                  patchedOutPath || vocalPath,
+                  patchedOutPath ? "veora_patched_vocal" : "veora_vocal_master",
+                  patchedOutPath
+                    ? "Mode 1 · 精修干声母带响度导出（24-bit WAV / FLAC）"
+                    : "Mode 1 · 当前干声母带响度导出（24-bit WAV / FLAC）"
+                )}
             </div>
           </>
         )}
@@ -2597,6 +2741,12 @@ export function ThreeModeStudioDrawer({
                     </div>
                   </div>
                 )}
+                {(autoOutcome.master_mix_path || autoOutcome.converted_vocal_path) &&
+                  renderMasterExportStrip(
+                    autoOutcome.master_mix_path || autoOutcome.converted_vocal_path || "",
+                    "veora_cover_master",
+                    "Mode 3 · 流媒体响度预设一键母带导出（24-bit WAV / FLAC）"
+                  )}
                 {autoOutcome.qc_report && (
                   <div className="tm-row" style={{ fontSize: 11, justifyContent: "space-between" }}>
                     <span>
