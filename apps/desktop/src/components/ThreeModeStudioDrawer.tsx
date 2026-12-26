@@ -39,6 +39,9 @@ import type {
   VocalDefect,
   VocalQualityReport,
   AutonomousCoverOutcome,
+  ConfigureLocalOnnxPayload,
+  LocalOnnxExecutionProvider,
+  LocalOnnxStatus,
   VoiceHuntPlan,
   WaveformPeaks,
 } from "../types";
@@ -207,6 +210,18 @@ export function ThreeModeStudioDrawer({
     fallback_policy: "allow_preview_with_warning",
   });
 
+  // Pure-Rust Local ONNX Runtime backend (Mel-Band RoFormer + RMVPE)
+  const [onnxStatus, setOnnxStatus] = useState<LocalOnnxStatus | null>(null);
+  const [onnxExpanded, setOnnxExpanded] = useState(false);
+  const [onnxBusy, setOnnxBusy] = useState(false);
+  const [onnxForm, setOnnxForm] = useState<ConfigureLocalOnnxPayload>({
+    enabled: false,
+    ort_dylib_path: null,
+    separator_model_path: null,
+    rmvpe_model_path: null,
+    execution_provider: "auto",
+  });
+
   const runNodeDiagnostics = async () => {
     setDiagBusy(true);
     setNodeExpanded(true);
@@ -268,10 +283,62 @@ export function ThreeModeStudioDrawer({
       .catch(() => undefined);
   }, []);
 
+  const refreshLocalOnnxStatus = useCallback(() => {
+    invoke<LocalOnnxStatus>("get_local_onnx_status")
+      .then((s) => {
+        setOnnxStatus(s);
+        setOnnxForm({
+          enabled: s.enabled,
+          ort_dylib_path: s.ort_dylib_resolved,
+          separator_model_path: s.separator_model_path,
+          rmvpe_model_path: s.rmvpe_model_path,
+          execution_provider: s.execution_provider,
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const pickOnnxPath = async (field: "ort_dylib_path" | "separator_model_path" | "rmvpe_model_path") => {
+    try {
+      const selected = await open({
+        multiple: false,
+        filters:
+          field === "ort_dylib_path"
+            ? [{ name: "ONNX Runtime Library", extensions: ["so", "dll", "dylib"] }]
+            : [{ name: "ONNX Checkpoint", extensions: ["onnx"] }],
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        setOnnxForm((prev) => ({ ...prev, [field]: selected }));
+      }
+    } catch (e) {
+      onToast(`选择文件失败: ${e}`, true);
+    }
+  };
+
+  const saveAndProbeLocalOnnx = async () => {
+    setOnnxBusy(true);
+    try {
+      const s = await invoke<LocalOnnxStatus>("configure_local_onnx", { payload: onnxForm });
+      setOnnxStatus(s);
+      const readyCount = (s.separator_model_ready ? 1 : 0) + (s.rmvpe_model_ready ? 1 : 0);
+      onToast(
+        s.compiled_in && s.enabled && s.ort_dylib_exists && readyCount > 0
+          ? `本地 ONNX 已就绪 (${s.execution_provider.toUpperCase()} · ${readyCount}/2 模型可用)`
+          : s.warnings[0] ?? "本地 ONNX 配置已保存",
+        !s.compiled_in || (s.enabled && (!s.ort_dylib_exists || readyCount === 0))
+      );
+    } catch (e) {
+      onToast(`保存本地 ONNX 配置失败: ${e}`, true);
+    } finally {
+      setOnnxBusy(false);
+    }
+  };
+
   useEffect(() => {
     refreshVault();
     refreshNodeStatus();
-  }, [refreshVault, refreshNodeStatus]);
+    refreshLocalOnnxStatus();
+  }, [refreshVault, refreshNodeStatus, refreshLocalOnnxStatus]);
 
   useEffect(() => {
     let active = true;
@@ -1256,7 +1323,44 @@ export function ThreeModeStudioDrawer({
               {diagBusy ? "诊断中..." : "一键诊断"}
             </button>
             <button
-              onClick={() => setNodeExpanded((v) => !v)}
+              onClick={() => {
+                setOnnxExpanded((v) => !v);
+                setNodeExpanded(false);
+              }}
+              style={{
+                fontSize: 10.5,
+                padding: "2px 8px",
+                borderColor:
+                  onnxStatus?.compiled_in &&
+                  onnxStatus.enabled &&
+                  onnxStatus.ort_dylib_exists &&
+                  (onnxStatus.separator_model_ready || onnxStatus.rmvpe_model_ready)
+                    ? "rgba(125,255,176,0.45)"
+                    : undefined,
+                color:
+                  onnxStatus?.compiled_in &&
+                  onnxStatus.enabled &&
+                  onnxStatus.ort_dylib_exists &&
+                  (onnxStatus.separator_model_ready || onnxStatus.rmvpe_model_ready)
+                    ? "#7dffb0"
+                    : undefined,
+              }}
+              title={onnxStatus?.warnings[0] ?? "配置纯 Rust 本地 ONNX Runtime（RoFormer / RMVPE）"}
+            >
+              {onnxExpanded
+                ? "收起 ONNX"
+                : onnxStatus?.compiled_in &&
+                    onnxStatus.enabled &&
+                    onnxStatus.ort_dylib_exists &&
+                    (onnxStatus.separator_model_ready || onnxStatus.rmvpe_model_ready)
+                  ? `本地 ONNX ✓`
+                  : "本地 ONNX"}
+            </button>
+            <button
+              onClick={() => {
+                setNodeExpanded((v) => !v);
+                setOnnxExpanded(false);
+              }}
               style={{ fontSize: 10.5, padding: "2px 8px" }}
             >
               {nodeExpanded ? "收起配置" : "节点配置"}
@@ -1349,6 +1453,128 @@ export function ThreeModeStudioDrawer({
             {nodeStatus?.warnings && nodeStatus.warnings.length > 0 && (
               <div style={{ color: "#fbbf24", fontSize: 10.5 }}>
                 {nodeStatus.warnings[0]}
+              </div>
+            )}
+          </div>
+        )}
+
+        {onnxExpanded && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={onnxForm.enabled}
+                  onChange={(e) => setOnnxForm({ ...onnxForm, enabled: e.target.checked })}
+                />
+                <span>启用本地 ONNX 离线神经推理（零 Python）</span>
+              </label>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <select
+                  value={onnxForm.execution_provider}
+                  onChange={(e) =>
+                    setOnnxForm({
+                      ...onnxForm,
+                      execution_provider: e.target.value as LocalOnnxExecutionProvider,
+                    })
+                  }
+                  style={{ padding: "3px 6px", fontSize: 10.5 }}
+                >
+                  <option value="auto">EP: Auto (GPU→CPU)</option>
+                  <option value="cuda">EP: CUDA</option>
+                  <option value="coreml">EP: CoreML</option>
+                  <option value="directml">EP: DirectML</option>
+                  <option value="cpu">EP: CPU</option>
+                </select>
+                <button className="cta-cyan" onClick={saveAndProbeLocalOnnx} disabled={onnxBusy}>
+                  {onnxBusy ? "探测中..." : "保存并探测"}
+                </button>
+              </div>
+            </div>
+
+            <div className="tm-row">
+              <input
+                type="text"
+                placeholder="ONNX Runtime 动态库路径 (libonnxruntime.so / .dll / .dylib，留空读 ORT_DYLIB_PATH)"
+                value={onnxForm.ort_dylib_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, ort_dylib_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button onClick={() => pickOnnxPath("ort_dylib_path")} style={{ fontSize: 10.5, padding: "3px 7px" }}>
+                选择库
+              </button>
+            </div>
+
+            <div className="tm-row">
+              <input
+                type="text"
+                placeholder="Mel-Band / BS-RoFormer 人声分离权重 (.onnx)"
+                value={onnxForm.separator_model_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, separator_model_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("separator_model_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选分离模型
+              </button>
+            </div>
+
+            <div className="tm-row">
+              <input
+                type="text"
+                placeholder="RMVPE 高精度音高提取权重 (.onnx)"
+                value={onnxForm.rmvpe_model_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, rmvpe_model_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("rmvpe_model_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选 RMVPE
+              </button>
+            </div>
+
+            {onnxStatus && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 10 }}>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.compiled_in ? "#7dffb0" : "#fbbf24" }}
+                >
+                  [{onnxStatus.compiled_in ? "COMPILED" : "FEATURE OFF"}] local-onnx
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.ort_dylib_exists ? "#7dffb0" : "#f87171" }}
+                >
+                  [{onnxStatus.ort_dylib_exists ? "OK" : "MISSING"}] ORT dylib
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.separator_model_ready ? "#7dffb0" : "var(--ink-secondary)" }}
+                >
+                  [{onnxStatus.separator_model_ready ? "READY" : "NONE"}] RoFormer
+                </span>
+                <span
+                  className="mono"
+                  style={{ color: onnxStatus.rmvpe_model_ready ? "#7dffb0" : "var(--ink-secondary)" }}
+                >
+                  [{onnxStatus.rmvpe_model_ready ? "READY" : "NONE"}] RMVPE
+                </span>
+              </div>
+            )}
+
+            {onnxStatus?.warnings && onnxStatus.warnings.length > 0 && (
+              <div style={{ color: "#fbbf24", fontSize: 10.5 }}>
+                {onnxStatus.warnings.join(" · ")}
               </div>
             )}
           </div>

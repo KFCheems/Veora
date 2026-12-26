@@ -30,7 +30,7 @@
 - [x] **[Mastering QC] ITU-R BS.1770-4 集成响度（LUFS）与 4x True-Peak 真峰值纯 Rust 母带归一化**（Radar 2026-12-26）：在 `veora-dsp` 实现零依赖纯 Rust K-weighting 响度计与 4x 过采样 True-Peak 限幅器，接入 Mode 3 混音母带导出与 Mode 1 局部修补后响度一致性校准（目标 -14 LUFS / <= -1.0 dBTP），杜绝高音削波与修补段音量跳变。 — Round 25
 - [x] **[CLI Vault & Slice Manager] CLI 全生命周期资产管理与切片剔除子命令 (`veora vault` / `veora curate-prune`)**：在 `veora-cli` 补齐 `veora vault list|health|update|remove` 与 `veora curate-prune` 子命令及 `--json` 输出，实现纯终端无头自动化运维与桌面端 100% 能力对齐。 — Round 26
 - [x] **[Red-Team / Prune] Round 28 红队压测与瘦身剪枝轮**：审查新增本地推理/母带响度与 CLI 资产管理链路的峰值内存、跨平台兼容、静默降级零容忍审计及全链路 RTF/RSS 复测。 — Round 28
-- [ ] **[Desktop Local ONNX Panel] 桌面端本地 ONNX 后端配置与就绪状态面板**：在 Tauri IPC 与 `ThreeModeStudioDrawer` 节点栏接入 `get_local_onnx_status` / `configure_local_onnx`，支持一键配置 `ORT_DYLIB_PATH`、Mel-Band RoFormer / RMVPE `.onnx` 路径与 EP（Auto/CUDA/CoreML/DirectML/CPU）并实时展示就绪徽章。
+- [x] **[Desktop Local ONNX Panel] 桌面端本地 ONNX 后端配置与就绪状态面板**：在 Tauri IPC 与 `ThreeModeStudioDrawer` 节点栏接入 `get_local_onnx_status` / `configure_local_onnx`，支持一键配置 `ORT_DYLIB_PATH`、Mel-Band RoFormer / RMVPE `.onnx` 路径与 EP（Auto/CUDA/CoreML/DirectML/CPU）并实时展示就绪徽章。 — Round 29
 - [ ] **[Mode 1/3 Master Export & Loudness Preset] 桌面端一键导出 24-bit WAV/FLAC 母带与流媒体响度预设**：为 Mode 3 成品与 Mode 1 精修后干声增加流媒体母带预设（Spotify -14 LUFS / Apple Music -16 LUFS / Bilibili -14 LUFS / Club -11 LUFS）与 24-bit FLAC/WAV 一键导出，实时回报验证后的 `MasteringQcReport`。
 - [ ] **[Mode 2/3 Dataset Augmentation & De-Reverb Pre-Clean] 人工喂料/全网拉源前置去混响与静音切分加速**：在 `veora-core::dataset::curate_dataset_files` 增加可选 `--pre-dereverb` 开关（联动远端 UVR-DeReverb 或纯 Rust 谱去混响）与批量并行提纯，进一步提升 RVC v2 48k 炼丹底噪纯净度。
 - [ ] **[Red-Team / Prune] Round 32 红队压测与瘦身剪枝轮**：审查桌面端 Local ONNX 配置、母带导出与数据集前置去混响链路的峰值内存、静默降级与全链路 RTF/RSS 复测。

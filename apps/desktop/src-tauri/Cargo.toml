@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+local-onnx = ["veora-core/local-onnx"]
+
 [lib]
 name = "veora_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

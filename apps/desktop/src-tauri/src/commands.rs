@@ -13,12 +13,13 @@ use veora_core::{
     StemAuditionWindow,
     download_community_rvc_model, execute_autonomous_cover_with_progress, AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, CommunityDownloadOutcome,
-    CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_neural_node,
-    register_trained_voice_to_vault, render_music_video, submit_neural_train,
+    CommunityDownloadRequest, hunt_voice_waterfall, poll_neural_train, probe_local_onnx,
+    probe_neural_node, register_trained_voice_to_vault, render_music_video, submit_neural_train,
     batch_auto_patch_vocal_buffer_with_node, surgical_patch_vocal_buffer_with_node,
     BatchAutoPatchRequest, BatchAutoPatchResult, CacheStats, CharacterAssetCard, CharacterAssetVault,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
-    HardwareStatus, LivingScene, ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig,
+    HardwareStatus, LivingScene, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
+    ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig,
     NeuralNodeStatus, NeuralTrainJobStatus, NeuralTrainRequest, PipelineOrchestrator,
     RegisterAssetInput, SceneDirector, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
     UpdateAssetInput, VaultHealthReport, VideoExportRequest, VideoExportResult, VoiceHuntPlan,
@@ -1135,6 +1136,69 @@ pub async fn configure_neural_bridge(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigureLocalOnnxPayload {
+    pub enabled: bool,
+    pub ort_dylib_path: Option<String>,
+    pub separator_model_path: Option<String>,
+    pub rmvpe_model_path: Option<String>,
+    pub execution_provider: LocalOnnxExecutionProvider,
+}
+
+fn normalize_opt_path(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn apply_local_onnx_payload(
+    base: LocalOnnxConfig,
+    payload: ConfigureLocalOnnxPayload,
+) -> LocalOnnxConfig {
+    LocalOnnxConfig {
+        enabled: payload.enabled,
+        ort_dylib_path: normalize_opt_path(payload.ort_dylib_path),
+        separator_model_path: normalize_opt_path(payload.separator_model_path),
+        rmvpe_model_path: normalize_opt_path(payload.rmvpe_model_path),
+        execution_provider: payload.execution_provider,
+        ..base
+    }
+}
+
+#[tauri::command]
+pub async fn get_local_onnx_status(
+    state: State<'_, AppState>,
+) -> Result<LocalOnnxStatus, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = LocalOnnxConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        Ok(probe_local_onnx(&cfg))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn configure_local_onnx(
+    state: State<'_, AppState>,
+    payload: ConfigureLocalOnnxPayload,
+) -> Result<LocalOnnxStatus, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let base = LocalOnnxConfig::load(&data_dir).unwrap_or_default();
+        let cfg = apply_local_onnx_payload(base, payload);
+        cfg.save(&data_dir).map_err(|e| e.to_string())?;
+        Ok(probe_local_onnx(&cfg))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn submit_neural_train_job(
     app: AppHandle,
@@ -1357,5 +1421,34 @@ mod tests {
         let dl_req: CommunityDownloadRequest = serde_json::from_str(dl_json).unwrap();
         assert_eq!(dl_req.repo_id, "owner/kokoro-rvc");
         assert_eq!(dl_req.max_file_size_mb, 256);
+    }
+
+    #[test]
+    fn local_onnx_ipc_payload_and_status_roundtrip() {
+        let payload_json = r#"{
+            "enabled": true,
+            "ort_dylib_path": "  /usr/lib64/libonnxruntime.so  ",
+            "separator_model_path": "/models/mel_band_roformer.onnx",
+            "rmvpe_model_path": "   ",
+            "execution_provider": "cuda"
+        }"#;
+        let payload: ConfigureLocalOnnxPayload = serde_json::from_str(payload_json).unwrap();
+        let merged = apply_local_onnx_payload(LocalOnnxConfig::default(), payload);
+        assert!(merged.enabled);
+        assert_eq!(
+            merged.ort_dylib_path.as_deref(),
+            Some("/usr/lib64/libonnxruntime.so")
+        );
+        assert_eq!(
+            merged.separator_model_path.as_deref(),
+            Some("/models/mel_band_roformer.onnx")
+        );
+        assert_eq!(merged.rmvpe_model_path, None);
+        assert_eq!(merged.execution_provider, LocalOnnxExecutionProvider::Cuda);
+        assert_eq!(merged.separator_sample_rate, 44_100);
+
+        let status = probe_local_onnx(&merged);
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(serialized.contains("\"execution_provider\":\"cuda\""));
     }
 }

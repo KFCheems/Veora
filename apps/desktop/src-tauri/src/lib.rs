@@ -123,6 +123,8 @@ pub fn run() {
             commands::get_neural_bridge_status,
             commands::diagnose_neural_bridge,
             commands::configure_neural_bridge,
+            commands::get_local_onnx_status,
+            commands::configure_local_onnx,
             commands::submit_neural_train_job,
             commands::poll_neural_train_job,
         ])

@@ -907,6 +907,29 @@ export interface MasteringQcReport {
   compliant: boolean;
 }
 
+export type LocalOnnxExecutionProvider = "auto" | "cpu" | "cuda" | "coreml" | "directml";
+
+export interface LocalOnnxStatus {
+  compiled_in: boolean;
+  enabled: boolean;
+  execution_provider: LocalOnnxExecutionProvider;
+  ort_dylib_resolved: string | null;
+  ort_dylib_exists: boolean;
+  separator_model_ready: boolean;
+  separator_model_path: string | null;
+  rmvpe_model_ready: boolean;
+  rmvpe_model_path: string | null;
+  warnings: string[];
+}
+
+export interface ConfigureLocalOnnxPayload {
+  enabled: boolean;
+  ort_dylib_path: string | null;
+  separator_model_path: string | null;
+  rmvpe_model_path: string | null;
+  execution_provider: LocalOnnxExecutionProvider;
+}
+
 export interface AutonomousCoverOutcome {
   plan: VoiceHuntPlan;
   executed_tier: HuntTier;
