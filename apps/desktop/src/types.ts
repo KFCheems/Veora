@@ -616,6 +616,23 @@ export interface CurationReport {
   slices: CuratedSliceMeta[];
 }
 
+export type DatasetReadinessGrade =
+  | "studio_ready"
+  | "usable_with_caution"
+  | "not_recommended";
+
+export interface DatasetReadinessReport {
+  score: number;
+  grade: DatasetReadinessGrade;
+  duration_score: number;
+  snr_score: number;
+  purity_score: number;
+  voicing_score: number;
+  recommended_epochs: number;
+  risks: string[];
+  suggested_config?: CurationConfig | null;
+}
+
 export interface DatasetCurationOutcome {
   voice_name: string;
   output_dir: string;
@@ -624,6 +641,7 @@ export interface DatasetCurationOutcome {
   exported_slice_paths: string[];
   vvoice_capsule_path: string | null;
   pre_dereverb_backend?: string | null;
+  readiness?: DatasetReadinessReport | null;
   curation: CurationReport;
 }
 

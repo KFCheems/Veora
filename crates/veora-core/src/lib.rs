@@ -28,8 +28,9 @@ pub use blob_store::{BlobMeta, BlobStore};
 pub use conductor::{apply_direction, sample_gesture_automation};
 pub use dag::PipelineOrchestrator;
 pub use dataset::{
-    curate_dataset_files, curate_dataset_files_with_node, prune_curated_dataset_slices,
-    DatasetCurationOutcome,
+    curate_dataset_files, curate_dataset_files_with_node, evaluate_dataset_readiness,
+    prune_curated_dataset_slices, DatasetCurationOutcome, DatasetReadinessGrade,
+    DatasetReadinessReport,
 };
 pub use db::StateDb;
 pub use director::SceneDirector;

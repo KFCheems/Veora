@@ -31,6 +31,238 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Quantified pre-training readiness tier for a curated voice dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetReadinessGrade {
+    /// Score >= 80: clean, cohesive, long enough for studio RVC v2 48k fine-tuning.
+    StudioReady,
+    /// Score 55..80: usable for training, but review risk flags or adjust epochs/curation.
+    UsableWithCaution,
+    /// Score < 55: high risk of noisy/overfit/bleed model; re-curate or add cleaner source audio.
+    NotRecommended,
+}
+
+/// Quantified 0–100 pre-training readiness gate preventing wasted remote GPU training runs on
+/// noisy, short, or multi-speaker datasets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetReadinessReport {
+    pub score: u8,
+    pub grade: DatasetReadinessGrade,
+    pub duration_score: u8,
+    pub snr_score: u8,
+    pub purity_score: u8,
+    pub voicing_score: u8,
+    pub recommended_epochs: u32,
+    pub risks: Vec<String>,
+    #[serde(default)]
+    pub suggested_config: Option<CurationConfig>,
+}
+
+fn lerp_score(val: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    if val <= x0 {
+        return y0;
+    }
+    if val >= x1 {
+        return y1;
+    }
+    let t = (val - x0) / (x1 - x0).max(1e-6);
+    y0 + t * (y1 - y0)
+}
+
+/// Evaluate a curated dataset's readiness (0–100) for studio RVC v2 48k / Seed-VC training.
+///
+/// Scores accepted clean vocal duration (35%), mean SNR (25%), dominant-speaker cosine purity
+/// (25%), and mean voiced ratio (15%), emitting actionable risk warnings and an auto-tuned
+/// `CurationConfig` suggestion whenever readiness falls below `75/100`.
+pub fn evaluate_dataset_readiness(
+    report: &CurationReport,
+    current_cfg: Option<&CurationConfig>,
+) -> DatasetReadinessReport {
+    let dur = if report.accepted_duration_sec.is_finite() {
+        report.accepted_duration_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let snr = if report.mean_snr_db.is_finite() {
+        report.mean_snr_db
+    } else {
+        0.0
+    };
+    let sim = if report.mean_speaker_similarity.is_finite() {
+        report.mean_speaker_similarity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut voiced_sum = 0.0_f32;
+    let mut voiced_cnt = 0usize;
+    for s in &report.slices {
+        if s.accepted && s.voiced_ratio.is_finite() {
+            voiced_sum += s.voiced_ratio.clamp(0.0, 1.0);
+            voiced_cnt += 1;
+        }
+    }
+    let mean_voiced = if voiced_cnt > 0 {
+        voiced_sum / voiced_cnt as f32
+    } else {
+        0.0
+    };
+
+    let dur_f = if dur >= 300.0 {
+        lerp_score(dur, 300.0, 85.0, 600.0, 100.0)
+    } else if dur >= 120.0 {
+        lerp_score(dur, 120.0, 65.0, 300.0, 85.0)
+    } else if dur >= 30.0 {
+        lerp_score(dur, 30.0, 35.0, 120.0, 65.0)
+    } else {
+        lerp_score(dur, 0.0, 0.0, 30.0, 35.0)
+    };
+    let snr_f = if snr >= 18.0 {
+        lerp_score(snr, 18.0, 80.0, 24.0, 100.0)
+    } else if snr >= 12.0 {
+        lerp_score(snr, 12.0, 55.0, 18.0, 80.0)
+    } else {
+        lerp_score(snr, 6.0, 10.0, 12.0, 55.0)
+    };
+    let purity_f = if sim >= 0.82 {
+        lerp_score(sim, 0.82, 80.0, 0.90, 100.0)
+    } else if sim >= 0.72 {
+        lerp_score(sim, 0.72, 55.0, 0.82, 80.0)
+    } else {
+        lerp_score(sim, 0.55, 10.0, 0.72, 55.0)
+    };
+    let voicing_f = if mean_voiced >= 0.45 {
+        lerp_score(mean_voiced, 0.45, 75.0, 0.65, 100.0)
+    } else {
+        lerp_score(mean_voiced, 0.20, 15.0, 0.45, 75.0)
+    };
+
+    let mut weighted = 0.35 * dur_f + 0.25 * snr_f + 0.25 * purity_f + 0.15 * voicing_f;
+    if report.accepted_slices == 0 || dur < 10.0 {
+        weighted = weighted.min(25.0);
+    }
+    let score = weighted.round().clamp(0.0, 100.0) as u8;
+    let grade = if score >= 80 {
+        DatasetReadinessGrade::StudioReady
+    } else if score >= 55 {
+        DatasetReadinessGrade::UsableWithCaution
+    } else {
+        DatasetReadinessGrade::NotRecommended
+    };
+
+    let recommended_epochs = if dur < 60.0 {
+        120
+    } else if dur < 300.0 {
+        200
+    } else {
+        300
+    };
+
+    let mut risks = Vec::new();
+    if report.accepted_slices == 0 || dur < 10.0 {
+        risks.push(
+            "有效干声时长不足 10s，无法支撑高保真 RVC v2 声学收敛，请补充干声或放宽筛选阈值。"
+                .to_string(),
+        );
+    } else if dur < 60.0 {
+        risks.push(format!(
+            "有效干声仅 {:.1}s（< 1 分钟），高轮数训练易过拟合电音，建议补充素材或将训练轮数控制在 120 epoch 内。",
+            dur
+        ));
+    } else if dur < 180.0 {
+        risks.push(format!(
+            "有效干声 {:.1}s（建议 3–10 分钟以覆盖完整音域与情感动态）。",
+            dur
+        ));
+    }
+    if report.accepted_slices > 0 && snr < 14.0 {
+        risks.push(format!(
+            "平均信噪比偏低（{:.1} dB < 14 dB），建议开启「前置去混响 + 人声分离」再重筛。",
+            snr
+        ));
+    }
+    if report.accepted_slices > 0 && sim < 0.78 {
+        risks.push(format!(
+            "声纹凝聚度偏低（{:.1}% < 78%），可能混入旁白/和声，建议提高声纹相似度阈值并人工剔除异类切片。",
+            sim * 100.0
+        ));
+    }
+    if report.candidate_slices > 0 {
+        let clip_ratio =
+            report.rejection_breakdown.hard_clipped as f32 / report.candidate_slices as f32;
+        if clip_ratio > 0.15 {
+            risks.push(format!(
+                "削波淘汰率高达 {:.0}%（{} 段），源音频存在明显爆音过载。",
+                clip_ratio * 100.0,
+                report.rejection_breakdown.hard_clipped
+            ));
+        }
+        let reject_ratio = report.rejected_slices as f32 / report.candidate_slices as f32;
+        if reject_ratio > 0.75 && dur < 120.0 {
+            risks.push(format!(
+                "整体淘汰率 {:.0}% 偏高，可尝试开启前置人声分离/去混响或适度下调 SNR 阈值。",
+                reject_ratio * 100.0
+            ));
+        }
+    }
+
+    let suggested_config = if score < 75 {
+        let mut tuned = current_cfg.cloned().unwrap_or_default();
+        let mut changed = false;
+        if snr < 16.0 || report.rejection_breakdown.low_snr > report.accepted_slices {
+            if !tuned.dereverb_lead {
+                tuned.dereverb_lead = true;
+                changed = true;
+            }
+            if !tuned.separate_vocals {
+                tuned.separate_vocals = true;
+                changed = true;
+            }
+            if dur < 60.0 && tuned.min_snr_db > 8.0 {
+                tuned.min_snr_db = 8.0;
+                changed = true;
+            }
+        }
+        if sim < 0.80 || report.rejection_breakdown.off_speaker_outlier > 0 {
+            if tuned.min_speaker_similarity < 0.80 {
+                tuned.min_speaker_similarity = 0.80;
+                changed = true;
+            }
+            if !tuned.separate_vocals {
+                tuned.separate_vocals = true;
+                changed = true;
+            }
+        }
+        if dur < 60.0 && tuned.min_slice_sec > 1.2 {
+            tuned.min_slice_sec = 1.2;
+            changed = true;
+        }
+        if changed {
+            Some(tuned)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    DatasetReadinessReport {
+        score,
+        grade,
+        duration_score: dur_f.round().clamp(0.0, 100.0) as u8,
+        snr_score: snr_f.round().clamp(0.0, 100.0) as u8,
+        purity_score: purity_f.round().clamp(0.0, 100.0) as u8,
+        voicing_score: voicing_f.round().clamp(0.0, 100.0) as u8,
+        recommended_epochs,
+        risks,
+        suggested_config,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetCurationOutcome {
     pub voice_name: String,
@@ -42,6 +274,8 @@ pub struct DatasetCurationOutcome {
     pub vvoice_report: Option<DistillationReport>,
     #[serde(default)]
     pub pre_dereverb_backend: Option<String>,
+    #[serde(default)]
+    pub readiness: Option<DatasetReadinessReport>,
     pub curation: CurationReport,
 }
 
@@ -314,6 +548,7 @@ pub fn curate_dataset_files_with_node(
         vvoice_capsule_path,
         vvoice_report,
         pre_dereverb_backend,
+        readiness: Some(evaluate_dataset_readiness(&curation, Some(cfg))),
         curation,
     };
 
@@ -465,6 +700,7 @@ pub fn prune_curated_dataset_slices(
     } else {
         0.0
     };
+    outcome.readiness = Some(evaluate_dataset_readiness(&outcome.curation, None));
 
     write_manifest_atomic(manifest_path, &outcome)?;
     Ok(outcome)
@@ -567,7 +803,88 @@ mod tests {
         .expect_err("pruning all slices must be rejected");
         assert!(err_all.to_string().contains("at least 1 clean slice"));
 
+        // Readiness report is populated on curate and refreshed after manual slice pruning.
+        let r_before = outcome.readiness.as_ref().expect("curate must populate readiness");
+        let r_after = pruned.readiness.as_ref().expect("prune must refresh readiness");
+        assert!(r_before.score <= 100 && r_after.score <= 100);
+        assert!(r_after.duration_score <= r_before.duration_score);
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dataset_readiness_gate_scores_studio_vs_poor_and_suggests_tuning() {
+        use veora_dsp::{CuratedSliceMeta, RejectionBreakdown};
+
+        let studio_report = CurationReport {
+            total_input_files: 6,
+            total_input_sec: 720.0,
+            candidate_slices: 120,
+            accepted_slices: 110,
+            accepted_duration_sec: 540.0,
+            rejected_slices: 10,
+            rejection_breakdown: RejectionBreakdown::default(),
+            mean_snr_db: 25.0,
+            mean_speaker_similarity: 0.92,
+            warnings: vec![],
+            slices: vec![CuratedSliceMeta {
+                id: 0,
+                source_label: "s0".into(),
+                start_sec: 0.0,
+                end_sec: 5.0,
+                duration_sec: 5.0,
+                snr_db: 25.0,
+                voiced_ratio: 0.70,
+                peak_dbfs: -3.0,
+                speaker_similarity: 0.92,
+                accepted: true,
+                reject_reason: None,
+            }],
+        };
+        let good = evaluate_dataset_readiness(&studio_report, None);
+        assert_eq!(good.grade, DatasetReadinessGrade::StudioReady);
+        assert!(good.score >= 90, "expected >= 90, got {}", good.score);
+        assert_eq!(good.recommended_epochs, 300);
+        assert!(good.suggested_config.is_none());
+
+        let poor_report = CurationReport {
+            total_input_files: 2,
+            total_input_sec: 60.0,
+            candidate_slices: 10,
+            accepted_slices: 2,
+            accepted_duration_sec: 8.0,
+            rejected_slices: 8,
+            rejection_breakdown: RejectionBreakdown {
+                low_snr: 6,
+                off_speaker_outlier: 2,
+                ..Default::default()
+            },
+            mean_snr_db: 9.0,
+            mean_speaker_similarity: 0.68,
+            warnings: vec![],
+            slices: vec![CuratedSliceMeta {
+                id: 0,
+                source_label: "p0".into(),
+                start_sec: 0.0,
+                end_sec: 4.0,
+                duration_sec: 4.0,
+                snr_db: 9.0,
+                voiced_ratio: f32::NAN,
+                peak_dbfs: -1.0,
+                speaker_similarity: 0.68,
+                accepted: true,
+                reject_reason: None,
+            }],
+        };
+        let bad = evaluate_dataset_readiness(&poor_report, Some(&CurationConfig::default()));
+        assert_eq!(bad.grade, DatasetReadinessGrade::NotRecommended);
+        assert!(bad.score <= 25, "expected hard cap <= 25 for <10s dataset, got {}", bad.score);
+        assert_eq!(bad.recommended_epochs, 120);
+        assert!(!bad.risks.is_empty());
+        let tuned = bad.suggested_config.expect("poor dataset should propose tuned CurationConfig");
+        assert!(tuned.dereverb_lead);
+        assert!(tuned.separate_vocals);
+        assert!(tuned.min_speaker_similarity >= 0.80);
     }
 
     #[test]

@@ -746,6 +746,21 @@ fn run_curate(args: &[String]) {
     if let Some(ref db) = outcome.pre_dereverb_backend {
         println!("  Pre-DeReverb: {db}");
     }
+    if let Some(ref gate) = outcome.readiness {
+        println!(
+            "  Readiness:  {}/100 ({:?}) | dur={} snr={} purity={} voiced={} | recommended_epochs={}",
+            gate.score,
+            gate.grade,
+            gate.duration_score,
+            gate.snr_score,
+            gate.purity_score,
+            gate.voicing_score,
+            gate.recommended_epochs
+        );
+        for risk in &gate.risks {
+            println!("  [RISK] {risk}");
+        }
+    }
     println!("  Slices dir: {}", outcome.slices_dir);
     println!("  Manifest:   {}", outcome.manifest_path);
     if let Some(cap) = &outcome.vvoice_capsule_path {

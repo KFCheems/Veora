@@ -1485,7 +1485,7 @@ export function ThreeModeStudioDrawer({
     setCurateInputs((prev) => Array.from(new Set([...prev, ...list])));
   };
 
-  const runCurate = async () => {
+  const runCurateWithConfig = async (activeCfg: CurationConfig) => {
     if (curateInputs.length === 0 || !curateOutDir.trim()) {
       onToast("请先添加原始音源并选择输出目录", true);
       return;
@@ -1498,12 +1498,13 @@ export function ThreeModeStudioDrawer({
         inputPaths: curateInputs,
         outputDir: curateOutDir,
         voiceName: curateVoiceName.trim() || "VoiceStar",
-        config: curateCfg,
+        config: activeCfg,
         forgeVvoice,
       });
       setCurateOutcome(res);
+      const gateTag = res.readiness ? ` · 炼丹就绪度 ${res.readiness.score}/100` : "";
       onToast(
-        `声纹提纯完成：保留 ${res.curation.accepted_slices}/${res.curation.candidate_slices} 段 (${res.curation.accepted_duration_sec.toFixed(1)}s)`
+        `声纹提纯完成：保留 ${res.curation.accepted_slices}/${res.curation.candidate_slices} 段 (${res.curation.accepted_duration_sec.toFixed(1)}s)${gateTag}`
       );
     } catch (e) {
       onToast(`提纯失败: ${e}`, true);
@@ -1511,6 +1512,8 @@ export function ThreeModeStudioDrawer({
       setCurateBusy(false);
     }
   };
+
+  const runCurate = () => runCurateWithConfig(curateCfg);
 
   const toggleSliceAudition = async (slicePath: string) => {
     if (playingSlicePath === slicePath) {
@@ -3338,6 +3341,98 @@ export function ThreeModeStudioDrawer({
                   {curateOutcome.curation.rejection_breakdown.hard_clipped} · 杂音/旁白说话人{" "}
                   {curateOutcome.curation.rejection_breakdown.off_speaker_outlier}
                 </div>
+
+                {curateOutcome.readiness && (
+                  <div
+                    style={{
+                      marginTop: 6,
+                      padding: "7px 9px",
+                      borderRadius: 6,
+                      border: `1px solid ${
+                        curateOutcome.readiness.grade === "studio_ready"
+                          ? "rgba(125,255,176,0.35)"
+                          : curateOutcome.readiness.grade === "usable_with_caution"
+                          ? "rgba(251,191,36,0.4)"
+                          : "rgba(239,91,91,0.45)"
+                      }`,
+                      background: "rgba(9, 16, 24, 0.58)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <div className="tm-row" style={{ justifyContent: "space-between", fontSize: 11 }}>
+                      <span style={{ fontWeight: 600 }}>
+                        炼丹就绪门控：
+                        <span
+                          className="mono"
+                          style={{
+                            marginLeft: 4,
+                            color:
+                              curateOutcome.readiness.grade === "studio_ready"
+                                ? "#7dffb0"
+                                : curateOutcome.readiness.grade === "usable_with_caution"
+                                ? "#fbbf24"
+                                : "#f87171",
+                          }}
+                        >
+                          {curateOutcome.readiness.score}/100 (
+                          {curateOutcome.readiness.grade === "studio_ready"
+                            ? "录音棚级就绪"
+                            : curateOutcome.readiness.grade === "usable_with_caution"
+                            ? "谨慎可用"
+                            : "不建议直接炼丹"}
+                          )
+                        </span>
+                      </span>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <button
+                          onClick={() => {
+                            if (curateOutcome.readiness) {
+                              setTrainEpochs(curateOutcome.readiness.recommended_epochs);
+                              onToast(
+                                `已同步推荐训练轮数：${curateOutcome.readiness.recommended_epochs} epochs`
+                              );
+                            }
+                          }}
+                        >
+                          采用推荐 {curateOutcome.readiness.recommended_epochs} ep
+                        </button>
+                        {curateOutcome.readiness.suggested_config && (
+                          <button
+                            className="cta-cyan"
+                            disabled={curateBusy}
+                            onClick={() => {
+                              const nextCfg = curateOutcome.readiness?.suggested_config;
+                              if (nextCfg) {
+                                setCurateCfg(nextCfg);
+                                void runCurateWithConfig(nextCfg);
+                              }
+                            }}
+                          >
+                            应用推荐参数重筛
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+                      子项评分：时长 {curateOutcome.readiness.duration_score} · SNR{" "}
+                      {curateOutcome.readiness.snr_score} · 声纹纯度{" "}
+                      {curateOutcome.readiness.purity_score} · 有声率{" "}
+                      {curateOutcome.readiness.voicing_score}
+                    </div>
+                    {curateOutcome.readiness.risks.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#fbbf24" }}>
+                        {curateOutcome.readiness.risks.map((risk, idx) => (
+                          <div key={idx} style={{ display: "flex", gap: 5 }}>
+                            <AlertTriangle size={11} style={{ flexShrink: 0, marginTop: 2 }} />
+                            <span>{risk}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {curateOutcome.exported_slice_paths.length > 0 && (() => {
                   const acceptedMetas = curateOutcome.curation.slices.filter((s) => s.accepted);
