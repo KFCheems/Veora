@@ -996,6 +996,20 @@ export interface MasterExportResult {
   qc: MasteringQcReport;
 }
 
+export interface VocalBackingRemixResult {
+  output_path: string;
+  format: ExportBitDepth;
+  preset: LoudnessPreset;
+  sample_rate: number;
+  channels: number;
+  duration_sec: number;
+  file_size_bytes: number;
+  vocal_gain_db: number;
+  backing_gain_db: number;
+  reverb_wet: number;
+  qc: MasteringQcReport;
+}
+
 export interface WaveformPitchOverlay {
   num_bins: number;
   duration_seconds: number;

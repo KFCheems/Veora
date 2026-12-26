@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 40,
-  "last_mode": "red_team_prune",
+  "round_count": 41,
+  "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-26T17:58:00Z",
+  "last_updated_utc": "2026-12-26T18:40:00Z",
   "baseline": {
-    "workspace_tests_passed": 112,
+    "workspace_tests_passed": 116,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 747,
+    "desktop_vite_build_ms": 746,
     "curate_114s_audio_ms": 70,
     "curate_114s_max_rss_kb": 61648,
     "curate_114s_dereverb_ms": 190,
@@ -60,6 +60,7 @@
     "R37: Local ONNX Chunked RVC v2 (added configurable rvc_chunk_secs=20s & rvc_overlap_secs=2s to LocalOnnxConfig; implemented pure-Rust RvcChunkWindow planner & complementary half-Hann overlap-add accumulator with zero-seam reconstruction; upgraded convert_vocal_rvc_local_onnx to load ContentVec/RMVPE/RVC ONNX sessions once and stream long tracks through bounded sliding windows with automatic resample back to input.sample_rate; added CLI `veora onnx configure --rvc-chunk-secs --rvc-overlap-secs`; 105/105 Rust + 58/58 local-onnx + 4/4 Python tests)",
     "R38: Mode 1 Pitch-Brush & Quick Repair (added pitch_brush_semitones, apply_pitch_brush_to_f0_track & effective_pitch_shift_semitones in veora-core::patch; wired per-frame F0 sculpting directly into local ONNX RVC v2 surgical window resynthesis & .vvoice HNM preview with 30ms cosine boundary taper and transparent scalar-transpose warning for remote /v1/convert; added CLI `veora patch --pitch-brush`; added dialog-free Tauri `quick_patch_vocal_window` snapshot command; upgraded Mode 1 Canvas with drag-to-select phrase, interactive Pitch-Brush F0 sculpting with live emerald preview, one-click octave-jump auto-fix, stacked undo/redo & instant A/B blind audition; 107/107 Rust + 60/60 local-onnx + 4/4 Python tests, Vite 728ms)",
     "R39: Mode 3 Batch Cover Queue & Vault Auto-Tagging (added VocalRangeProfile, analyze_vocal_range_buffer/file, recommend_transpose_semitones & CharacterAssetVault::auto_tag_asset_range with auto-recommended transpose in execute_autonomous_cover_with_progress; added sequential BatchCoverQueueRequest/Outcome & execute_batch_cover_queue_with_progress with isolated per-item dirs, optional BS.1770-4 FLAC24/WAV24 streaming master export, error isolation & cooperative AtomicBool cancel; added CLI `veora vault tag-range` & `veora batch-cover`, Tauri IPCs & Desktop Mode 3 Vault range badges + Batch Cover Queue UI; 109/109 Rust + 62/62 local-onnx + 4/4 Python tests, Vite 752ms)",
-    "R40: Red-Team & Prune (fixed triple-overlap & self-overlapping Hann fade-ramp bug in plan_rvc_chunk_windows on short-tail tracks preserving <1e-5 unity-gain reconstruction; closed silent RMVPE->YIN-FFT fallback in patch::try_local_onnx_patch with StrictStudio fail-closed & explicit preview warnings; capped sanitize_slug to 48 chars & enforced MAX_BATCH_COVER_QUEUE_ITEMS=64 in execute_batch_cover_queue_with_progress; added bounded MAX_MODE1_SNAPSHOTS=24 retention pruning in quick_patch_vocal_window preventing multi-GB disk bloat; verified 0 TODO/FIXME, 112/112 Rust + 64/64 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 747ms, 214s inspect-qc 430ms / 110.7 MB RSS, WAV24 master 840ms / 76.0 MB RSS, FLAC24 980ms, 8-defect patch 910ms)"
+    "R40: Red-Team & Prune (fixed triple-overlap & self-overlapping Hann fade-ramp bug in plan_rvc_chunk_windows on short-tail tracks preserving <1e-5 unity-gain reconstruction; closed silent RMVPE->YIN-FFT fallback in patch::try_local_onnx_patch with StrictStudio fail-closed & explicit preview warnings; capped sanitize_slug to 48 chars & enforced MAX_BATCH_COVER_QUEUE_ITEMS=64 in execute_batch_cover_queue_with_progress; added bounded MAX_MODE1_SNAPSHOTS=24 retention pruning in quick_patch_vocal_window preventing multi-GB disk bloat; verified 0 TODO/FIXME, 112/112 Rust + 64/64 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 747ms, 214s inspect-qc 430ms / 110.7 MB RSS, WAV24 master 840ms / 76.0 MB RSS, FLAC24 980ms, 8-defect patch 910ms)",
+    "R41: Mode 1 Backing-Context Audition & Instant Remix (added VocalBackingRemixRequest/Result & remix_vocal_with_backing_file in veora-dsp::mixer with sample-rate/stereo alignment, MasteringMixer vocal+FDN reverb+pocket-ducking bounce & verified BS.1770-4 LUFS/4x True-Peak WAV24/FLAC24 export; added CLI `veora remix --vocal --backing --output --vocal-gain-db --backing-gain-db --reverb-wet --preset --format --json`; added Tauri `remix_vocal_with_backing` IPC; upgraded Mode 1 Desktop UI with auto-handoff backing track from Mode 3, clock-locked A/B blind audition over live backing mix & one-click lossless remix master export; 116/116 Rust + 64/64 local-onnx + 4/4 Python tests, Vite 746ms)"
   ]
 }

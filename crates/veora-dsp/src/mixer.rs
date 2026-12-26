@@ -548,6 +548,181 @@ pub fn export_master_audio_file(req: &MasterExportRequest) -> Result<MasterExpor
     })
 }
 
+fn default_remix_reverb_wet() -> f32 {
+    0.12
+}
+
+fn default_remix_format() -> ExportBitDepth {
+    ExportBitDepth::Flac24
+}
+
+/// Request to remix a surgically patched vocal stem with its original backing track and export a
+/// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalBackingRemixRequest {
+    pub vocal_path: String,
+    pub backing_path: String,
+    pub output_path: String,
+    /// Vocal level trim in dB (clamped `-18.0..=18.0`, default `0.0`).
+    #[serde(default)]
+    pub vocal_gain_db: f32,
+    /// Backing level trim in dB (clamped `-24.0..=12.0`, default `0.0`).
+    #[serde(default)]
+    pub backing_gain_db: f32,
+    /// Vocal FDN space reverb wet mix (clamped `0.0..=0.45`, default `0.12`).
+    #[serde(default = "default_remix_reverb_wet")]
+    pub reverb_wet: f32,
+    #[serde(default = "default_remix_format")]
+    pub format: ExportBitDepth,
+    #[serde(default)]
+    pub preset: LoudnessPreset,
+    #[serde(default)]
+    pub target_lufs_override: Option<f32>,
+    #[serde(default)]
+    pub true_peak_ceiling_override: Option<f32>,
+    #[serde(default)]
+    pub target_sample_rate: Option<u32>,
+}
+
+/// Verified outcome of [`remix_vocal_with_backing_file`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalBackingRemixResult {
+    pub output_path: String,
+    pub format: ExportBitDepth,
+    pub preset: LoudnessPreset,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub duration_sec: f32,
+    pub file_size_bytes: u64,
+    pub vocal_gain_db: f32,
+    pub backing_gain_db: f32,
+    pub reverb_wet: f32,
+    pub qc: MasteringQcReport,
+}
+
+/// Decode a patched vocal track and its companion backing track, align sample rate and stereo frame
+/// length, bounce through the studio `MasteringMixer` (vocal EQ/de-esser/compressor/FDN reverb +
+/// vocal-pocket backing ducking), enforce BS.1770-4 integrated LUFS & 4x True-Peak ceiling, and
+/// atomically export 24-bit WAV / 32-bit float WAV / 24-bit FLAC.
+pub fn remix_vocal_with_backing_file(
+    req: &VocalBackingRemixRequest,
+) -> Result<VocalBackingRemixResult, DspError> {
+    if req.vocal_path.trim().is_empty()
+        || req.backing_path.trim().is_empty()
+        || req.output_path.trim().is_empty()
+    {
+        return Err(DspError::Encode(
+            "vocal_path, backing_path, and output_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut vocal = decode_audio_file(Path::new(req.vocal_path.trim()))?;
+    let mut backing = decode_audio_file(Path::new(req.backing_path.trim()))?;
+    if vocal.num_frames() == 0 || vocal.num_channels() == 0 {
+        return Err(DspError::EmptyBuffer);
+    }
+    if backing.num_frames() == 0 || backing.num_channels() == 0 {
+        return Err(DspError::EmptyBuffer);
+    }
+
+    let target_sr = req.target_sample_rate.unwrap_or(crate::INTERNAL_SAMPLE_RATE);
+    if !(8_000..=192_000).contains(&target_sr) {
+        return Err(DspError::InvalidSampleRate(target_sr));
+    }
+
+    sanitize_non_finite_in_place(&mut vocal);
+    sanitize_non_finite_in_place(&mut backing);
+
+    if vocal.sample_rate != target_sr {
+        vocal = resample_buffer(&vocal, target_sr)?;
+    }
+    if backing.sample_rate != target_sr {
+        backing = resample_buffer(&backing, target_sr)?;
+    }
+
+    let mut vocal_stereo = vocal.to_stereo();
+    let mut backing_stereo = backing.to_stereo();
+    let frames = vocal_stereo.num_frames().max(backing_stereo.num_frames());
+    vocal_stereo.resize_frames(frames);
+    backing_stereo.resize_frames(frames);
+
+    let vocal_gain_db = if req.vocal_gain_db.is_finite() {
+        req.vocal_gain_db.clamp(-18.0, 18.0)
+    } else {
+        0.0
+    };
+    let backing_gain_db = if req.backing_gain_db.is_finite() {
+        req.backing_gain_db.clamp(-24.0, 12.0)
+    } else {
+        0.0
+    };
+    let reverb_wet = if req.reverb_wet.is_finite() {
+        req.reverb_wet.clamp(0.0, 0.45)
+    } else {
+        default_remix_reverb_wet()
+    };
+
+    let (preset_lufs, preset_ceiling) = req.preset.target_lufs_and_ceiling();
+    let target_lufs = req
+        .target_lufs_override
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset_lufs)
+        .clamp(-30.0, -5.0);
+    let ceiling_dbtp = req
+        .true_peak_ceiling_override
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset_ceiling)
+        .clamp(-6.0, -0.1);
+
+    let mut params = MixRackParams {
+        vocal_gain_db,
+        backing_gain_db,
+        dry_wet: 1.0,
+        auto_lufs_match: false,
+        master_target_lufs: target_lufs,
+        true_peak_ceiling_dbtp: ceiling_dbtp,
+        ..Default::default()
+    };
+    params.reverb.enabled = reverb_wet > 1e-4;
+    params.reverb.mix = reverb_wet;
+
+    let silence = AudioBuffer::zeros(target_sr, 2, frames)?;
+    let (mut mixed, _) = render_master_offline(
+        &backing_stereo,
+        &vocal_stereo,
+        &vocal_stereo,
+        &backing_stereo,
+        &silence,
+        &params,
+    )?;
+
+    let qc = normalize_master_lufs_true_peak(&mut mixed, target_lufs, ceiling_dbtp)?;
+
+    let out_path = Path::new(req.output_path.trim());
+    match req.format {
+        ExportBitDepth::Wav24 => export_wav(&mixed, out_path, WavBitDepth::Int24, target_sr)?,
+        ExportBitDepth::Wav32f => export_wav(&mixed, out_path, WavBitDepth::Float32, target_sr)?,
+        ExportBitDepth::Flac24 => export_flac_24bit(&mixed, out_path, target_sr)?,
+    }
+
+    let file_size_bytes = std::fs::metadata(out_path)?.len();
+    let duration_sec = mixed.num_frames() as f32 / target_sr as f32;
+
+    Ok(VocalBackingRemixResult {
+        output_path: out_path.to_string_lossy().to_string(),
+        format: req.format,
+        preset: req.preset,
+        sample_rate: target_sr,
+        channels: mixed.num_channels(),
+        duration_sec,
+        file_size_bytes,
+        vocal_gain_db,
+        backing_gain_db,
+        reverb_wet,
+        qc,
+    })
+}
+
 /// Verified ITU-R BS.1770-4 integrated loudness & 4x oversampled True-Peak mastering QC report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MasteringQcReport {
@@ -964,6 +1139,96 @@ mod tests {
 
         let dec = decode_audio_file(&out_flac).unwrap();
         assert!(dec.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn remix_vocal_with_backing_file_mixes_normalizes_and_exports_wav24_and_flac24() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_remix_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let vocal_path = tmp_dir.join("patched_vocal.wav");
+        let backing_path = tmp_dir.join("backing.wav");
+        let out_flac = tmp_dir.join("remixed_master.flac");
+
+        let vocal = make_stereo_sine(48_000, 1.2, 440.0, 0.25);
+        let backing = make_stereo_sine(48_000, 1.5, 220.0, 0.18);
+        export_wav(&vocal, &vocal_path, WavBitDepth::Int24, 48_000).unwrap();
+        export_wav(&backing, &backing_path, WavBitDepth::Int24, 48_000).unwrap();
+
+        let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+            vocal_path: vocal_path.to_string_lossy().to_string(),
+            backing_path: backing_path.to_string_lossy().to_string(),
+            output_path: out_flac.to_string_lossy().to_string(),
+            vocal_gain_db: 1.5,
+            backing_gain_db: -2.0,
+            reverb_wet: 0.15,
+            format: ExportBitDepth::Flac24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(48_000),
+        })
+        .unwrap();
+
+        assert!(res.qc.compliant, "remixed master QC failed: {:?}", res.qc);
+        assert!((res.qc.after_lufs - (-14.0)).abs() <= 0.8);
+        assert!(res.qc.after_true_peak_dbtp <= -0.95);
+        assert!((res.duration_sec - 1.5).abs() < 0.05);
+        assert_eq!(res.channels, 2);
+        assert!(res.file_size_bytes > 100);
+        assert!(out_flac.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn remix_vocal_with_backing_file_sanitizes_non_finite_params_and_mismatched_rates() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_remix_nan_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let vocal_path = tmp_dir.join("vocal_44k.wav");
+        let backing_path = tmp_dir.join("backing_48k.wav");
+        let out_wav = tmp_dir.join("remixed.wav");
+
+        let mut vocal = make_stereo_sine(44_100, 1.0, 330.0, 0.30);
+        vocal.channels[0][10] = f32::NAN;
+        let backing = make_stereo_sine(48_000, 1.0, 165.0, 0.20);
+        export_wav(&vocal, &vocal_path, WavBitDepth::Float32, 44_100).unwrap();
+        export_wav(&backing, &backing_path, WavBitDepth::Int24, 48_000).unwrap();
+
+        let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+            vocal_path: vocal_path.to_string_lossy().to_string(),
+            backing_path: backing_path.to_string_lossy().to_string(),
+            output_path: out_wav.to_string_lossy().to_string(),
+            vocal_gain_db: f32::NAN,
+            backing_gain_db: f32::INFINITY,
+            reverb_wet: f32::NEG_INFINITY,
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Bilibili,
+            target_lufs_override: Some(f32::NAN),
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(48_000),
+        })
+        .unwrap();
+
+        assert_eq!(res.vocal_gain_db, 0.0);
+        assert_eq!(res.backing_gain_db, 0.0);
+        assert!(res.reverb_wet.is_finite());
+        assert!(res.qc.compliant);
+        assert!(res.qc.after_true_peak_dbtp <= -0.95);
+        let decoded = decode_audio_file(&out_wav).unwrap();
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert!(decoded.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -130,6 +130,7 @@ pub fn run() {
             commands::get_local_onnx_status,
             commands::configure_local_onnx,
             commands::export_master_with_preset,
+            commands::remix_vocal_with_backing,
             commands::submit_neural_train_job,
             commands::poll_neural_train_job,
             commands::cancel_neural_train_job,

@@ -29,6 +29,7 @@ import type {
   HuntTier,
   LoudnessPreset,
   MasterExportResult,
+  VocalBackingRemixResult,
   ModelTier,
   NeuralDiagnosticsReport,
   NeuralNodeConfig,
@@ -116,6 +117,13 @@ export function ThreeModeStudioDrawer({
 
   // Mode 1: QC & Surgical Patch
   const [vocalPath, setVocalPath] = useState("");
+  const [mode1BackingPath, setMode1BackingPath] = useState("");
+  const [abWithBacking, setAbWithBacking] = useState(true);
+  const [remixVocalGainDb, setRemixVocalGainDb] = useState(0);
+  const [remixBackingGainDb, setRemixBackingGainDb] = useState(0);
+  const [remixReverbWet, setRemixReverbWet] = useState(0.12);
+  const [remixBusy, setRemixBusy] = useState(false);
+  const [remixResult, setRemixResult] = useState<VocalBackingRemixResult | null>(null);
   const [capsulePath, setCapsulePath] = useState("");
   const [qcBusy, setQcBusy] = useState(false);
   const [qcReport, setQcReport] = useState<VocalQualityReport | null>(null);
@@ -144,9 +152,19 @@ export function ThreeModeStudioDrawer({
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const abSourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const abBuffersRef = useRef<{ a: AudioBuffer | null; b: AudioBuffer | null; startedAt: number; offset: number }>({
+  const abBackingSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const abBuffersRef = useRef<{
+    a: AudioBuffer | null;
+    b: AudioBuffer | null;
+    backing?: AudioBuffer | null;
+    backingKey?: string;
+    startedAt: number;
+    offset: number;
+  }>({
     a: null,
     b: null,
+    backing: null,
+    backingKey: "",
     startedAt: 0,
     offset: 0,
   });
@@ -552,7 +570,13 @@ export function ThreeModeStudioDrawer({
     } catch {
       // already stopped
     }
+    try {
+      abBackingSourceRef.current?.stop();
+    } catch {
+      // already stopped
+    }
     abSourceRef.current = null;
+    abBackingSourceRef.current = null;
     setAbPlaying(null);
   }, []);
 
@@ -902,30 +926,61 @@ export function ThreeModeStudioDrawer({
       await ctx.resume();
     }
 
-    // Lazy-load ±1.0s window WAV slices for instant A/B switching (previous snapshot vs patched)
-    if (!abBuffersRef.current.a || !abBuffersRef.current.b) {
+    const backingKey = `${mode1BackingPath.trim()}|${patchReq.start_sec.toFixed(3)}|${patchReq.end_sec.toFixed(3)}`;
+    const needsBacking = abWithBacking && mode1BackingPath.trim().length > 0;
+
+    // Lazy-load ±1.0s window WAV slices for instant A/B switching (previous snapshot vs patched + optional synced backing)
+    if (
+      !abBuffersRef.current.a ||
+      !abBuffersRef.current.b ||
+      (needsBacking && (!abBuffersRef.current.backing || abBuffersRef.current.backingKey !== backingKey))
+    ) {
       setAbLoading(true);
       try {
         const compareBeforePath =
           historyIdx > 0 && patchHistory[historyIdx - 1]
             ? patchHistory[historyIdx - 1].path
             : vocalPath;
-        const [aB64, bB64] = await Promise.all([
-          invoke<string>("read_audio_window_wav_b64", {
-            audioPath: compareBeforePath,
-            startSec: patchReq.start_sec,
-            endSec: patchReq.end_sec,
-            padSec: 1.0,
-          }),
-          invoke<string>("read_audio_window_wav_b64", {
-            audioPath: patchedOutPath,
-            startSec: patchReq.start_sec,
-            endSec: patchReq.end_sec,
-            padSec: 1.0,
-          }),
-        ]);
-        abBuffersRef.current.a = await decodeB64Wav(ctx, aB64);
-        abBuffersRef.current.b = await decodeB64Wav(ctx, bB64);
+        const tasks: Promise<string>[] = [];
+        const needAB = !abBuffersRef.current.a || !abBuffersRef.current.b;
+        if (needAB) {
+          tasks.push(
+            invoke<string>("read_audio_window_wav_b64", {
+              audioPath: compareBeforePath,
+              startSec: patchReq.start_sec,
+              endSec: patchReq.end_sec,
+              padSec: 1.0,
+            }),
+            invoke<string>("read_audio_window_wav_b64", {
+              audioPath: patchedOutPath,
+              startSec: patchReq.start_sec,
+              endSec: patchReq.end_sec,
+              padSec: 1.0,
+            })
+          );
+        }
+        const needBackingFetch =
+          needsBacking && (!abBuffersRef.current.backing || abBuffersRef.current.backingKey !== backingKey);
+        if (needBackingFetch) {
+          tasks.push(
+            invoke<string>("read_audio_window_wav_b64", {
+              audioPath: mode1BackingPath.trim(),
+              startSec: patchReq.start_sec,
+              endSec: patchReq.end_sec,
+              padSec: 1.0,
+            })
+          );
+        }
+        const results = await Promise.all(tasks);
+        let idx = 0;
+        if (needAB) {
+          abBuffersRef.current.a = await decodeB64Wav(ctx, results[idx++]);
+          abBuffersRef.current.b = await decodeB64Wav(ctx, results[idx++]);
+        }
+        if (needBackingFetch) {
+          abBuffersRef.current.backing = await decodeB64Wav(ctx, results[idx++]);
+          abBuffersRef.current.backingKey = backingKey;
+        }
       } catch (e) {
         onToast(`载入 A/B 试听片段失败: ${e}`, true);
         setAbLoading(false);
@@ -946,20 +1001,96 @@ export function ThreeModeStudioDrawer({
     }
     stopAbPlayback();
 
+    const startAt = ctx.currentTime + 0.015;
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(ctx.destination);
+    const vGain = ctx.createGain();
+    vGain.gain.setValueAtTime(Math.pow(10, remixVocalGainDb / 20), startAt);
+    src.connect(vGain);
+    vGain.connect(ctx.destination);
+
+    if (needsBacking && abBuffersRef.current.backing) {
+      const bSrc = ctx.createBufferSource();
+      bSrc.buffer = abBuffersRef.current.backing;
+      const bGain = ctx.createGain();
+      bGain.gain.setValueAtTime(Math.pow(10, remixBackingGainDb / 20), startAt);
+      bSrc.connect(bGain);
+      bGain.connect(ctx.destination);
+      abBackingSourceRef.current = bSrc;
+      bSrc.start(startAt, Math.min(offset, Math.max(0, abBuffersRef.current.backing.duration - 0.02)));
+    }
+
     src.onended = () => {
       if (abSourceRef.current === src) {
+        try {
+          abBackingSourceRef.current?.stop();
+        } catch {
+          // already stopped
+        }
         abSourceRef.current = null;
+        abBackingSourceRef.current = null;
         setAbPlaying(null);
       }
     };
-    abBuffersRef.current.startedAt = ctx.currentTime;
+    abBuffersRef.current.startedAt = startAt;
     abBuffersRef.current.offset = offset;
     abSourceRef.current = src;
     setAbPlaying(side);
-    src.start(0, offset);
+    src.start(startAt, offset);
+  };
+
+  const pickMode1Backing = async () => {
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "Audio", extensions: ["wav", "flac", "mp3", "m4a", "ogg", "aac"] }],
+    });
+    if (typeof picked === "string" && picked.trim()) {
+      setMode1BackingPath(picked);
+      abBuffersRef.current.backing = null;
+      abBuffersRef.current.backingKey = "";
+    }
+  };
+
+  const runMode1BackingRemix = async () => {
+    const activeVocal = (patchedOutPath || vocalPath).trim();
+    if (!activeVocal || !mode1BackingPath.trim()) {
+      onToast("请先选择精修干声与原曲伴奏轨后再导出重混母带", true);
+      return;
+    }
+    const ext = masterFormat === "flac24" ? "flac" : "wav";
+    const filterName = masterFormat === "flac24" ? "24-bit FLAC Lossless" : "Studio WAV";
+    const picked = await save({
+      defaultPath: `veora_mode1_remix_${masterPreset}.${ext}`,
+      filters: [{ name: filterName, extensions: [ext] }],
+    });
+    if (!picked) return;
+    setRemixBusy(true);
+    try {
+      const res = await invoke<VocalBackingRemixResult>("remix_vocal_with_backing", {
+        request: {
+          vocal_path: activeVocal,
+          backing_path: mode1BackingPath.trim(),
+          output_path: picked,
+          vocal_gain_db: remixVocalGainDb,
+          backing_gain_db: remixBackingGainDb,
+          reverb_wet: remixReverbWet,
+          format: masterFormat,
+          preset: masterPreset,
+          target_lufs_override: null,
+          true_peak_ceiling_override: null,
+          target_sample_rate: null,
+        },
+      });
+      setRemixResult(res);
+      onToast(
+        `带伴奏母带重混完成 (${res.format.toUpperCase()} · ${fmtBytes(res.file_size_bytes)})：${res.qc.after_lufs.toFixed(1)} LUFS / ${res.qc.after_true_peak_dbtp.toFixed(2)} dBTP`,
+        !res.qc.compliant
+      );
+    } catch (e) {
+      onToast(`带伴奏重混母带失败: ${e}`, true);
+    } finally {
+      setRemixBusy(false);
+    }
   };
 
   const hasActivePitchBrush = pitchBrush.some((v) => Math.abs(v) > 0.05);
@@ -2893,6 +3024,16 @@ export function ThreeModeStudioDrawer({
                         />
                         盲听 X/Y
                       </label>
+                      {mode1BackingPath.trim() && (
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={abWithBacking}
+                            onChange={(e) => setAbWithBacking(e.target.checked)}
+                          />
+                          叠合伴奏试听
+                        </label>
+                      )}
                       {abBlind && !abRevealed && (
                         <button onClick={() => setAbRevealed(true)}>揭晓</button>
                       )}
@@ -2914,6 +3055,80 @@ export function ThreeModeStudioDrawer({
                       <span>{w}</span>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {(patchedOutPath || vocalPath) && (
+                <div
+                  style={{
+                    border: "1px solid var(--border-subtle)",
+                    borderRadius: 6,
+                    padding: "7px 9px",
+                    background: "rgba(10, 18, 28, 0.54)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div className="tm-row" style={{ justifyContent: "space-between", fontSize: 11 }}>
+                    <span style={{ fontWeight: 600 }}>Mode 1 · 原曲伴奏同步试听与一键重混母带</span>
+                    <button onClick={pickMode1Backing}>
+                      <FolderOpen size={11} /> {mode1BackingPath ? "更换伴奏轨" : "载入原曲伴奏"}
+                    </button>
+                  </div>
+                  {mode1BackingPath && (
+                    <>
+                      <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        伴奏轨：{mode1BackingPath}
+                      </div>
+                      <div className="tm-row" style={{ fontSize: 11, flexWrap: "wrap", gap: 8 }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          人声 <span className="mono">{remixVocalGainDb >= 0 ? `+${remixVocalGainDb.toFixed(1)}` : remixVocalGainDb.toFixed(1)} dB</span>
+                          <input
+                            type="range"
+                            min={-12}
+                            max={12}
+                            step={0.5}
+                            value={remixVocalGainDb}
+                            onChange={(e) => setRemixVocalGainDb(Number(e.target.value))}
+                            style={{ width: 64 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          伴奏 <span className="mono">{remixBackingGainDb >= 0 ? `+${remixBackingGainDb.toFixed(1)}` : remixBackingGainDb.toFixed(1)} dB</span>
+                          <input
+                            type="range"
+                            min={-18}
+                            max={6}
+                            step={0.5}
+                            value={remixBackingGainDb}
+                            onChange={(e) => setRemixBackingGainDb(Number(e.target.value))}
+                            style={{ width: 64 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          空间混响 <span className="mono">{Math.round(remixReverbWet * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={0.4}
+                            step={0.02}
+                            value={remixReverbWet}
+                            onChange={(e) => setRemixReverbWet(Number(e.target.value))}
+                            style={{ width: 58 }}
+                          />
+                        </label>
+                        <button className="cta-cyan" onClick={runMode1BackingRemix} disabled={remixBusy}>
+                          <Download size={11} /> {remixBusy ? "重混母带中..." : `一键重混导出 (${masterFormat.toUpperCase()})`}
+                        </button>
+                      </div>
+                      {remixResult && (
+                        <div className="mono" style={{ fontSize: 10, color: remixResult.qc.compliant ? "#7dffb0" : "#fbbf24" }}>
+                          已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP · {fmtBytes(remixResult.file_size_bytes)} · {remixResult.output_path}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
 
@@ -3624,6 +3839,11 @@ export function ThreeModeStudioDrawer({
                           stopStemPlayback();
                           const vp = autoOutcome.converted_vocal_path ?? "";
                           setVocalPath(vp);
+                          if (autoOutcome.backing_stem_path) {
+                            setMode1BackingPath(autoOutcome.backing_stem_path);
+                            abBuffersRef.current.backing = null;
+                            abBuffersRef.current.backingKey = "";
+                          }
                           setQcReport(autoOutcome.qc_report);
                           if (vp) {
                             invoke<WaveformPeaks>("get_audio_waveform_peaks", {

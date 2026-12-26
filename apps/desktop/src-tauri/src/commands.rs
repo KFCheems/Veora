@@ -29,8 +29,9 @@ use veora_core::{
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
-    AcousticVenueParams, ChoreographyMode, CurationConfig, ExpressionParams, HarmonyRole,
-    MasterExportRequest, MasterExportResult, SceneMonitorMode, StagePosition, VocalQualityReport,
+    remix_vocal_with_backing_file, AcousticVenueParams, ChoreographyMode, CurationConfig,
+    ExpressionParams, HarmonyRole, MasterExportRequest, MasterExportResult, SceneMonitorMode,
+    StagePosition, VocalBackingRemixRequest, VocalBackingRemixResult, VocalQualityReport,
     WavBitDepth,
 };
 use veora_nn::DistillationReport;
@@ -1371,6 +1372,17 @@ pub async fn export_master_with_preset(
 }
 
 #[tauri::command]
+pub async fn remix_vocal_with_backing(
+    request: VocalBackingRemixRequest,
+) -> Result<VocalBackingRemixResult, String> {
+    tokio::task::spawn_blocking(move || {
+        remix_vocal_with_backing_file(&request).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn submit_neural_train_job(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1758,5 +1770,23 @@ mod tests {
         assert!(dir.join("patch_0000000000000004_000004.wav").is_file());
         assert!(dir.join("patch_0000000000000006_000006.wav").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remix_vocal_with_backing_ipc_schema_roundtrip() {
+        let raw = r#"{
+            "vocal_path": "/tmp/patched_vocal.wav",
+            "backing_path": "/tmp/backing.wav",
+            "output_path": "/tmp/remixed.flac",
+            "vocal_gain_db": 1.5,
+            "backing_gain_db": -2.0,
+            "reverb_wet": 0.14,
+            "format": "flac24",
+            "preset": "spotify"
+        }"#;
+        let req: VocalBackingRemixRequest = serde_json::from_str(raw).unwrap();
+        assert_eq!(req.vocal_gain_db, 1.5);
+        assert_eq!(req.backing_gain_db, -2.0);
+        assert!((req.reverb_wet - 0.14).abs() < 1e-6);
     }
 }

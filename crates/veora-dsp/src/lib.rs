@@ -47,9 +47,10 @@ pub use live_pitch::LivePitchShifter;
 pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
 pub use mixer::{
     compute_auto_vocal_match_gain_db, export_master_audio_file,
-    match_patch_loudness_and_true_peak, normalize_master_lufs_true_peak, render_master_offline,
-    LoudnessPreset, MasterExportRequest, MasterExportResult, MasteringMixer, MasteringQcReport,
-    MixRackParams, MonitorMode,
+    match_patch_loudness_and_true_peak, normalize_master_lufs_true_peak,
+    remix_vocal_with_backing_file, render_master_offline, LoudnessPreset, MasterExportRequest,
+    MasterExportResult, MasteringMixer, MasteringQcReport, MixRackParams, MonitorMode,
+    VocalBackingRemixRequest, VocalBackingRemixResult,
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, MusicalMode, PhraseSegment};

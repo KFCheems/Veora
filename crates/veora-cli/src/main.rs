@@ -17,8 +17,8 @@ use veora_core::{
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
-    AcousticVenueParams, CurationConfig, ExportBitDepth, LoudnessPreset, MasterExportRequest,
-    VenuePreset, WavBitDepth,
+    remix_vocal_with_backing_file, AcousticVenueParams, CurationConfig, ExportBitDepth,
+    LoudnessPreset, MasterExportRequest, VenuePreset, VocalBackingRemixRequest, WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -62,6 +62,7 @@ USAGE:
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
   veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--json]
+  veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
   veora produce --song <audio> [--voice <voice.vvoice|vocal.wav>] [OPTIONS]
   veora --version
 
@@ -127,6 +128,7 @@ async fn main() {
         "inspect-qc" => run_inspect_qc(&args),
         "patch" => run_patch(&args),
         "master" => run_master(&args),
+        "remix" => run_remix(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
         _ => {
@@ -1745,6 +1747,100 @@ fn run_master(args: &[String]) {
     }
 }
 
+fn execute_remix_command(args: &[String]) -> Result<String, String> {
+    let vocal = parse_arg(args, "--vocal")
+        .ok_or_else(|| "Error: --vocal <vocal.wav> is required for `veora remix`.".to_string())?;
+    let backing = parse_arg(args, "--backing")
+        .ok_or_else(|| "Error: --backing <backing.wav> is required for `veora remix`.".to_string())?;
+    let output = parse_arg(args, "--output")
+        .ok_or_else(|| "Error: --output <out.flac|out.wav> is required for `veora remix`.".to_string())?;
+    let preset_raw = parse_arg(args, "--preset").unwrap_or_else(|| "spotify".to_string());
+    let preset = LoudnessPreset::from_name(&preset_raw).ok_or_else(|| {
+        format!(
+            "Error: unknown --preset '{preset_raw}'. Expected spotify | apple_music | bilibili | club | custom."
+        )
+    })?;
+    let format = match parse_arg(args, "--format") {
+        Some(f) => match f.to_ascii_lowercase().as_str() {
+            "wav24" | "wav" => ExportBitDepth::Wav24,
+            "wav32f" | "wav32" | "f32" => ExportBitDepth::Wav32f,
+            "flac24" | "flac" => ExportBitDepth::Flac24,
+            other => {
+                return Err(format!(
+                    "Error: unknown --format '{other}'. Expected wav24 | wav32f | flac24."
+                ));
+            }
+        },
+        None => {
+            if output.to_ascii_lowercase().ends_with(".flac") {
+                ExportBitDepth::Flac24
+            } else {
+                ExportBitDepth::Wav24
+            }
+        }
+    };
+    let vocal_gain_db = parse_arg(args, "--vocal-gain-db")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let backing_gain_db = parse_arg(args, "--backing-gain-db")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let reverb_wet = parse_arg(args, "--reverb-wet")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.12);
+    let target_lufs_override =
+        parse_arg(args, "--target-lufs").and_then(|v| v.parse::<f32>().ok());
+    let true_peak_ceiling_override =
+        parse_arg(args, "--true-peak").and_then(|v| v.parse::<f32>().ok());
+    let target_sample_rate =
+        parse_arg(args, "--sample-rate").and_then(|v| v.parse::<u32>().ok());
+    let json_mode = args.iter().any(|a| a == "--json");
+
+    let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+        vocal_path: vocal,
+        backing_path: backing,
+        output_path: output,
+        vocal_gain_db,
+        backing_gain_db,
+        reverb_wet,
+        format,
+        preset,
+        target_lufs_override,
+        true_peak_ceiling_override,
+        target_sample_rate,
+    })
+    .map_err(|e| format!("Remix export failed: {e}"))?;
+
+    if json_mode {
+        serde_json::to_string_pretty(&res).map_err(|e| format!("JSON serialize failed: {e}"))
+    } else {
+        Ok(format!(
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}% | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            res.output_path,
+            res.format,
+            res.sample_rate,
+            res.duration_sec,
+            res.file_size_bytes,
+            res.vocal_gain_db,
+            res.backing_gain_db,
+            res.reverb_wet * 100.0,
+            res.qc.after_lufs,
+            res.qc.after_true_peak_dbtp,
+            res.qc.compliant
+        ))
+    }
+}
+
+fn run_remix(args: &[String]) {
+    match execute_remix_command(args) {
+        Ok(out) => println!("{out}"),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1987,6 +2083,53 @@ mod tests {
         assert!(parsed.qc.compliant);
         assert!((parsed.qc.after_lufs - (-14.0)).abs() <= 0.8);
         assert!(parsed.qc.after_true_peak_dbtp <= -0.95);
+        assert!(out_flac.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_remix_vocal_with_backing_json_roundtrip() {
+        let tmp = unique_tmp_dir("veora_cli_remix");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let vocal = tmp.join("vocal.wav");
+        let backing = tmp.join("backing.wav");
+        let out_flac = tmp.join("remixed.flac");
+
+        let sr = 48_000u32;
+        let n = sr as usize;
+        let v_ch: Vec<f32> = (0..n)
+            .map(|i| 0.22 * (2.0 * PI * 440.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let b_ch: Vec<f32> = (0..n)
+            .map(|i| 0.16 * (2.0 * PI * 220.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        export_wav(&AudioBuffer::from_planar(sr, vec![v_ch.clone(), v_ch]).unwrap(), &vocal, WavBitDepth::Int24, sr).unwrap();
+        export_wav(&AudioBuffer::from_planar(sr, vec![b_ch.clone(), b_ch]).unwrap(), &backing, WavBitDepth::Int24, sr).unwrap();
+
+        let json_out = execute_remix_command(&sv(&[
+            "remix",
+            "--vocal",
+            &vocal.to_string_lossy(),
+            "--backing",
+            &backing.to_string_lossy(),
+            "--output",
+            &out_flac.to_string_lossy(),
+            "--vocal-gain-db",
+            "1.0",
+            "--backing-gain-db",
+            "-1.5",
+            "--reverb-wet",
+            "0.15",
+            "--preset",
+            "spotify",
+            "--json",
+        ]))
+        .unwrap();
+        let parsed: veora_dsp::VocalBackingRemixResult = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed.format, ExportBitDepth::Flac24);
+        assert_eq!(parsed.preset, LoudnessPreset::Spotify);
+        assert!(parsed.qc.compliant);
         assert!(out_flac.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
