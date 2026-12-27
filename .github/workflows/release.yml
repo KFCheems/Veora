@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.2.0)"
+        description: "Release tag to build and publish (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
         type: string
 
 permissions:
@@ -260,6 +260,11 @@ jobs:
           fail_on_unmatched_files: true
           files: release-assets/*
           body: |
-            ## Veora ${{ steps.meta.outputs.tag }} — 100% Pure-Native Living Acoustic Engine
+            ## Veora ${{ steps.meta.outputs.tag }} — Three-Mode Closed-Loop AI Vocal Cover Workstation
 
-            Zero Python, zero PyTorch, zero external runtime dependencies. Every binary ships complete with `veora-nn` on-device neural Voice DNA distillation (`.vvoice`), Harmonic-Plus-Noise (HNM) synthesis, 3D binaural spatialization, and Create From Void.
+            Pure-Rust single-binary CLI & Tauri v2 + React 19 Desktop Workstation with optional local `ort 2.0` ONNX inference (`Mel-Band RoFormer + RMVPE + ContentVec + RVC v2`) and pluggable remote GPU studio neural bridge (`StrictStudio` fail-closed / transparent preview warnings):
+            - **Mode 1 (Existing Voice Model)**: One-click studio cover, automatic vocal crack QC, interactive F0 Pitch-Brush surgical repair with undo/redo & backing-context A/B blind audition, studio harmony stem, vocal breath/comp expression, and low-latency live microphone VC preview.
+            - **Mode 2 (Manual Audio Feed)**: Parallel batch vocal curation, 67-D medoid speaker clustering, smart near-duplicate chorus pruning, 0–100 training readiness gate, pitch/vowel coverage diagnostics, and remote GPU `/v1/train` with live loss telemetry.
+            - **Mode 3 (Autonomous AI)**: 3-Tier Voice Hunter Waterfall (L1 Vault/Community → L2 Zero-Shot Seed-VC → L3 Public Sourcing → Curate → Train), CharacterAssetVault health & vocal-range auto-tagging, cancellable/resumable batch cover queue, duet phrase router, ITU-R BS.1770-4 LUFS & 4x True-Peak mastering presets, and streaming ZIP32 stem archival.
+
+            See [CHANGELOG.md](./CHANGELOG.md) for the full list of changes.

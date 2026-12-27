@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 57,
+  "round_count": 58,
   "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-27T11:25:00Z",
+  "last_updated_utc": "2026-12-27T15:02:00Z",
   "baseline": {
     "workspace_tests_passed": 151,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 786,
+    "desktop_vite_build_ms": 775,
     "duet_214s_stereo_ms": 910,
     "duet_214s_stereo_max_rss_kb": 288492,
     "archive_zip32_102mb_ms": 60,
@@ -85,6 +85,7 @@
     "R54: Mode 2/3 Dataset Pitch & Phoneme Coverage Analyzer (added zero-dep pure-Rust PitchBandBucket, DatasetCoverageReport, CoverageAccumulator & analyze_dataset_pitch_and_phoneme_coverage in veora-core::dataset with 5-register MIDI F0 histogram [<C3..>=C5], p5/p50/p95 pitch span, high-register scarcity detection, single-pass 3-band formant/vowel Shannon-entropy balance score & actionable supplement suggestions; wired incrementally into curate_dataset_files_with_node & refreshed on prune_curated_dataset_slices; surfaced in CLI `veora curate` & Desktop Mode 2 Readiness Gate card with 5-register bar chart and high-pitch scarcity badge; 146/146 Rust + 83/83 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 843ms)",
     "R55: Mode 3 Duet / Multi-Character Phrase Router (added pure-Rust DuetVoiceRole, DuetRoutingMode [AlternatingPhrases/StrictAlternate/ChorusBoth], DuetSegment, DuetPhrasePlan, DuetCoverRequest/Outcome, plan_duet_phrases, compose_duet_vocal_buffer & execute_duet_cover_file in veora-core::hunter reusing veora_dsp::segment_vocal_phrases with equal-power cosine/sine phrase transitions, constant-power stereo pan spread on BothDuet chorus sections, -3 dB headroom trim, NaN/Inf sanitization & optional BS.1770-4 backing remix; added CLI `veora duet`, Tauri `execute_duet_cover_cmd` IPC & Desktop Mode 3 Duet Phrase Router card with A/B/Both timeline bar; 148/148 Rust + 85/85 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 730ms)",
     "R56: Red-Team & Prune (eliminated 3 full-track stereo clones in hunter::compose_duet_vocal_buffer saving ~240 MB peak RSS on 4-min stereo duets + skipped sin/cos on steady-state samples + early-dropped lead_a/lead_b/duet_buf before backing remix in execute_duet_cover_file; replaced unbounded CoverageAccumulator::voiced_midis Vec<f32> in dataset.rs with O(1) 337-bin quarter-tone stack histogram [~2.7 KB] & added quantile accuracy test; verified apply_vocal_expression_in_place 0-alloc & NaN/Inf-safe; verified 0 TODO/FIXME, 149/149 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 733ms, 214s release benchmarks: inspect-qc 500ms/124.8MB, master WAV24 980ms/85.5MB, duet 910ms/281.7MB, curate 1.30s/204.0MB)",
-    "R57: Mode 2/3 Smart Near-Duplicate Slice Deduplicator (added SliceRejectReason::NearDuplicate, RejectionBreakdown::near_duplicate, CurationConfig::{deduplicate_slices, dedup_similarity_threshold} with serde defaults & stack-allocated 32-bin gain-invariant RMS+ZCR TemporalFingerprint with ±1 bin shift-tolerant cosine matching in veora-dsp::purity; greedily keeps highest-purity/SNR take while pruning repeated choruses & duplicate uploads without merging distinct pitches; sanitized NaN thresholds in veora-core::dataset::evaluate_dataset_readiness; wired CLI `veora curate --no-dedup --dedup-threshold` & Desktop Mode 2 toggle + breakdown counter; 151/151 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 786ms)"
+    "R57: Mode 2/3 Smart Near-Duplicate Slice Deduplicator (added SliceRejectReason::NearDuplicate, RejectionBreakdown::near_duplicate, CurationConfig::{deduplicate_slices, dedup_similarity_threshold} with serde defaults & stack-allocated 32-bin gain-invariant RMS+ZCR TemporalFingerprint with ±1 bin shift-tolerant cosine matching in veora-dsp::purity; greedily keeps highest-purity/SNR take while pruning repeated choruses & duplicate uploads without merging distinct pitches; sanitized NaN thresholds in veora-core::dataset::evaluate_dataset_readiness; wired CLI `veora curate --no-dedup --dedup-threshold` & Desktop Mode 2 toggle + breakdown counter; 151/151 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 786ms)",
+    "R58: [P0] v2-next 收口验收与合入 main 发布 v0.3.0 Release (aligned workspace/Tauri/package.json/neural-node versions to 0.3.0 + Cargo.lock, updated README.md & release.yml body, authored CHANGELOG.md, verified 151/151 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, --frozen-lockfile Vite 775ms, --locked release CLI v0.3.0; fast-forward merged v2-next into main, tagged & pushed v0.3.0 triggering cross-platform GitHub Release workflow, and pushed Feishu milestone report)"
   ]
 }

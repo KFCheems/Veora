@@ -1,5 +1,14 @@
 # Veora Evolution Backlog
 
+## [P0] v2-next 收口验收与合入 main 发新 Release（来源：2026-12-27 周度架构审计）
+- **状态**：已完成（已消费 — Round 58，已合入 `main` 并发布 `v0.3.0` Release Tag）
+- **背景**：`v2-next` 已累计 65+ commits 并打通本地纯 Rust `ort 2.0` ONNX 链路、三态工作台 UI 与 BS.1770-4 LUFS 质检，而 GitHub Release 仍停留在 `v0.2.0`。
+- **验收目标**：
+  1. [x] 梳理 `v2-next` 相对 `main` 的核心变更，同步更新 README、版本号（`0.3.0`）与 `CHANGELOG.md`；
+  2. [x] 确认全工作区测试（151 Rust + 86 `local-onnx` + 4 Python）、`--locked` CLI Release 构建、桌面端构建与 `clippy -D warnings` 0 警告；
+  3. [x] 无损 fast-forward 合入 `main`、推送 `v0.3.0` Release Tag 触发三端发版流水线并推送飞书里程碑战报。
+
+
 高杠杆进化提案池（按 3:1 进化/剪枝机制推进，每轮认领 1 项并标记已消费）。
 
 - [x] **[Mode 1] 自动破音巡检与手术级局部精修引擎** (`veora-dsp::qc` + `veora-core::patch` + CLI `inspect-qc`/`patch` + Tauri) — Round 1 (`5c727a6`)

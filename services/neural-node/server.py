@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB JSON control payload cap
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 DEFAULT_BS_ROFORMER_CKPT = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
