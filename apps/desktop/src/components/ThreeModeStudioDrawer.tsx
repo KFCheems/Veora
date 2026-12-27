@@ -298,6 +298,8 @@ export function ThreeModeStudioDrawer({
     rvc_model_path: null,
     rvc_index_path: null,
     rvc_index_rate: 0.5,
+    session_pool_max_mb: 2048,
+    prefer_fp16: true,
     execution_provider: "auto",
   });
 
@@ -664,6 +666,8 @@ export function ThreeModeStudioDrawer({
           rvc_model_path: s.rvc_model_path,
           rvc_index_path: s.rvc_index_path ?? null,
           rvc_index_rate: s.rvc_index_rate ?? 0.5,
+          session_pool_max_mb: s.session_pool_max_mb ?? 2048,
+          prefer_fp16: s.prefer_fp16 ?? true,
           execution_provider: s.execution_provider,
         });
       })
@@ -711,6 +715,19 @@ export function ThreeModeStudioDrawer({
       );
     } catch (e) {
       onToast(`保存本地 ONNX 配置失败: ${e}`, true);
+    } finally {
+      setOnnxBusy(false);
+    }
+  };
+
+  const clearOnnxSessionPool = async () => {
+    setOnnxBusy(true);
+    try {
+      await invoke("clear_local_onnx_session_pool_cmd");
+      refreshLocalOnnxStatus();
+      onToast("已清空本地 ONNX 内存会话缓存池并释放显存/内存");
+    } catch (e) {
+      onToast(`清空 ONNX 缓存池失败: ${e}`, true);
     } finally {
       setOnnxBusy(false);
     }
@@ -2742,6 +2759,51 @@ export function ThreeModeStudioDrawer({
               </label>
             </div>
 
+            <div className="tm-row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <label
+                className="mono"
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 10.5 }}
+              >
+                <span>会话缓存池上限</span>
+                <select
+                  value={onnxForm.session_pool_max_mb ?? 2048}
+                  onChange={(e) =>
+                    setOnnxForm({
+                      ...onnxForm,
+                      session_pool_max_mb: parseInt(e.target.value, 10),
+                    })
+                  }
+                  style={{ padding: "2px 6px", fontSize: 10.5 }}
+                >
+                  <option value={0}>关闭 (0 MB)</option>
+                  <option value={512}>512 MB</option>
+                  <option value={1024}>1024 MB</option>
+                  <option value={2048}>2048 MB (默认)</option>
+                  <option value={4096}>4096 MB</option>
+                  <option value={8192}>8192 MB</option>
+                </select>
+              </label>
+              <label
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 10.5, cursor: "pointer" }}
+                title="GPU/CoreML/DirectML 优先启用 FP16 推理以降低显存与延迟"
+              >
+                <input
+                  type="checkbox"
+                  checked={onnxForm.prefer_fp16 ?? true}
+                  onChange={(e) => setOnnxForm({ ...onnxForm, prefer_fp16: e.target.checked })}
+                />
+                <span>FP16 量化优先</span>
+              </label>
+              <button
+                onClick={clearOnnxSessionPool}
+                disabled={onnxBusy}
+                style={{ fontSize: 10.5, padding: "2px 8px", marginLeft: "auto" }}
+                title="立即释放常驻内存/显存中的 ONNX 推理会话"
+              >
+                释放缓存池
+              </button>
+            </div>
+
             {onnxStatus && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 10 }}>
                 <span
@@ -2786,6 +2848,30 @@ export function ThreeModeStudioDrawer({
                 >
                   [{onnxStatus.rvc_index_ready ? "READY" : "NONE"}] Index (
                   {(onnxStatus.rvc_index_rate ?? 0.5).toFixed(2)})
+                </span>
+                {onnxStatus.session_pool && (
+                  <span
+                    className="mono"
+                    style={{
+                      color:
+                        onnxStatus.session_pool.resident_sessions > 0
+                          ? "#7dffb0"
+                          : "var(--ink-secondary)",
+                    }}
+                  >
+                    [POOL {onnxStatus.session_pool.resident_sessions}s ·{" "}
+                    {(onnxStatus.session_pool.resident_bytes / (1024 * 1024)).toFixed(0)}/
+                    {onnxStatus.session_pool_max_mb ?? 2048}MB · H:{onnxStatus.session_pool.hits}/M:
+                    {onnxStatus.session_pool.misses}]
+                  </span>
+                )}
+                <span
+                  className="mono"
+                  style={{
+                    color: onnxStatus.prefer_fp16 ? "#a78bfa" : "var(--ink-secondary)",
+                  }}
+                >
+                  [{onnxStatus.prefer_fp16 ? "FP16" : "FP32"}]
                 </span>
               </div>
             )}

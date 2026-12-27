@@ -1063,6 +1063,16 @@ export interface WaveformPitchOverlay {
 
 export type LocalOnnxExecutionProvider = "auto" | "cpu" | "cuda" | "coreml" | "directml";
 
+export interface OnnxSessionPoolStats {
+  enabled: boolean;
+  resident_sessions: number;
+  resident_bytes: number;
+  max_bytes: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+}
+
 export interface LocalOnnxStatus {
   compiled_in: boolean;
   enabled: boolean;
@@ -1080,6 +1090,9 @@ export interface LocalOnnxStatus {
   rvc_index_ready?: boolean;
   rvc_index_path?: string | null;
   rvc_index_rate?: number;
+  session_pool_max_mb?: number;
+  prefer_fp16?: boolean;
+  session_pool?: OnnxSessionPoolStats;
   warnings: string[];
 }
 
@@ -1092,6 +1105,8 @@ export interface ConfigureLocalOnnxPayload {
   rvc_model_path: string | null;
   rvc_index_path?: string | null;
   rvc_index_rate?: number;
+  session_pool_max_mb?: number;
+  prefer_fp16?: boolean;
   execution_provider: LocalOnnxExecutionProvider;
 }
 

@@ -49,13 +49,15 @@ pub use hunter::{
     VoiceHuntRequest,
 };
 pub use local_onnx::{
-    compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx, decode_rmvpe_salience,
-    extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx, normalize_overlap_add_in_place,
-    overlap_add_rvc_chunk, plan_rvc_chunk_windows, prepare_rvc_pitch_tensors, probe_local_onnx,
-    quantize_rvc_f0_coarse, resample_f0_contour_to_grid, resolve_ort_dylib_path,
-    separate_stems_local_onnx, separate_wav_file_local_onnx, upsample_contentvec_2x,
-    LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result, LocalOnnxRvcRequest,
-    LocalOnnxRvcResult, LocalOnnxStatus, RvcChunkWindow, RvcFeatureIndex,
+    clear_local_onnx_session_pool, compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx,
+    decode_rmvpe_salience, extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx,
+    local_onnx_session_pool_stats, normalize_overlap_add_in_place, overlap_add_rvc_chunk,
+    plan_rvc_chunk_windows, prepare_rvc_pitch_tensors, probe_local_onnx, quantize_rvc_f0_coarse,
+    resample_f0_contour_to_grid, resolve_ort_dylib_path, separate_stems_local_onnx,
+    separate_wav_file_local_onnx, upsample_contentvec_2x, LocalOnnxConfig,
+    LocalOnnxExecutionProvider, LocalOnnxF0Result, LocalOnnxRvcRequest, LocalOnnxRvcResult,
+    LocalOnnxStatus, OnnxSessionKey, OnnxSessionPool, OnnxSessionPoolStats, RvcChunkWindow,
+    RvcFeatureIndex,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

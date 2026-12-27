@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
@@ -60,6 +61,14 @@ fn default_rvc_overlap_secs() -> f32 {
 
 fn default_rvc_index_rate() -> f32 {
     0.5
+}
+
+fn default_session_pool_max_mb() -> u64 {
+    2048
+}
+
+fn default_prefer_fp16() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -149,6 +158,12 @@ pub struct LocalOnnxConfig {
     pub separator_overlap: usize,
     /// Optional intra-op CPU threads (`0` = ONNX Runtime default).
     pub intra_threads: usize,
+    /// Maximum resident memory budget (MiB) for the LRU `ort::Session` warm pool (`0` disables caching, default: 2048 MiB).
+    #[serde(default = "default_session_pool_max_mb")]
+    pub session_pool_max_mb: u64,
+    /// Enable FP16/memory-pattern execution optimizations on GPU/NPU EPs when supported (default: true).
+    #[serde(default = "default_prefer_fp16")]
+    pub prefer_fp16: bool,
 }
 
 impl Default for LocalOnnxConfig {
@@ -171,6 +186,8 @@ impl Default for LocalOnnxConfig {
             separator_chunk_samples: 352_800,
             separator_overlap: 2,
             intra_threads: 0,
+            session_pool_max_mb: default_session_pool_max_mb(),
+            prefer_fp16: default_prefer_fp16(),
         }
     }
 }
@@ -214,6 +231,209 @@ impl LocalOnnxConfig {
     }
 }
 
+/// Telemetry snapshot for the resident local ONNX LRU session pool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OnnxSessionPoolStats {
+    pub enabled: bool,
+    pub resident_sessions: usize,
+    pub resident_bytes: u64,
+    pub max_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+/// Cache key uniquely identifying an ONNX model file + modification state + runtime config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnnxSessionKey {
+    pub canonical_path: PathBuf,
+    pub mtime_nanos: u128,
+    pub file_bytes: u64,
+    pub execution_provider: LocalOnnxExecutionProvider,
+    pub intra_threads: usize,
+    pub prefer_fp16: bool,
+}
+
+impl OnnxSessionKey {
+    pub fn from_file(model_path: &Path, cfg: &LocalOnnxConfig) -> Result<Self, CoreError> {
+        let meta = fs::metadata(model_path).map_err(|e| {
+            CoreError::ModelNotFound(format!(
+                "ONNX checkpoint not readable ({}): {e}",
+                model_path.display()
+            ))
+        })?;
+        let canonical_path = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(Self {
+            canonical_path,
+            mtime_nanos,
+            file_bytes: meta.len(),
+            execution_provider: cfg.execution_provider,
+            intra_threads: cfg.intra_threads,
+            prefer_fp16: cfg.prefer_fp16,
+        })
+    }
+}
+
+struct PoolEntry<T> {
+    key: OnnxSessionKey,
+    value: Arc<Mutex<T>>,
+    estimated_bytes: u64,
+    last_used_tick: u64,
+}
+
+/// Memory-bounded LRU pool for resident ONNX sessions (zero external dependencies).
+pub struct OnnxSessionPool<T> {
+    entries: Vec<PoolEntry<T>>,
+    max_entries: usize,
+    max_bytes: u64,
+    resident_bytes: u64,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl<T> OnnxSessionPool<T> {
+    pub fn new(max_entries: usize, max_bytes: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries: max_entries.clamp(1, 16),
+            max_bytes,
+            resident_bytes: 0,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes;
+        if max_bytes == 0 {
+            self.clear();
+        } else {
+            self.evict_until_within(0);
+        }
+    }
+
+    pub fn lookup(&mut self, key: &OnnxSessionKey) -> Option<Arc<Mutex<T>>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| &e.key == key) {
+            self.tick = self.tick.saturating_add(1);
+            entry.last_used_tick = self.tick;
+            self.hits = self.hits.saturating_add(1);
+            return Some(Arc::clone(&entry.value));
+        }
+        None
+    }
+
+    pub fn insert(
+        &mut self,
+        key: OnnxSessionKey,
+        value: Arc<Mutex<T>>,
+        estimated_bytes: u64,
+    ) {
+        self.misses = self.misses.saturating_add(1);
+        if self.max_bytes == 0 {
+            return;
+        }
+        // Remove any existing entry for the same canonical path (e.g. replaced mtime/EP).
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.key.canonical_path == key.canonical_path)
+        {
+            let old = self.entries.swap_remove(pos);
+            self.resident_bytes = self.resident_bytes.saturating_sub(old.estimated_bytes);
+        }
+        if estimated_bytes > self.max_bytes {
+            // Single model exceeds total pool budget: skip caching to honor strict memory cap.
+            return;
+        }
+        self.evict_until_within(estimated_bytes);
+        self.tick = self.tick.saturating_add(1);
+        self.resident_bytes = self.resident_bytes.saturating_add(estimated_bytes);
+        self.entries.push(PoolEntry {
+            key,
+            value,
+            estimated_bytes,
+            last_used_tick: self.tick,
+        });
+    }
+
+    fn evict_until_within(&mut self, incoming_bytes: u64) {
+        while !self.entries.is_empty()
+            && (self.resident_bytes.saturating_add(incoming_bytes) > self.max_bytes
+                || self.entries.len() >= self.max_entries)
+        {
+            if let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_tick)
+            {
+                let evicted = self.entries.swap_remove(lru_idx);
+                self.resident_bytes = self.resident_bytes.saturating_sub(evicted.estimated_bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        self.resident_bytes = 0;
+        self.evictions = self.evictions.saturating_add(count as u64);
+        count
+    }
+
+    pub fn stats(&self) -> OnnxSessionPoolStats {
+        OnnxSessionPoolStats {
+            enabled: self.max_bytes > 0,
+            resident_sessions: self.entries.len(),
+            resident_bytes: self.resident_bytes,
+            max_bytes: self.max_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+}
+
+/// Return live telemetry for the resident local ONNX LRU session pool.
+pub fn local_onnx_session_pool_stats() -> OnnxSessionPoolStats {
+    #[cfg(feature = "local-onnx")]
+    {
+        runtime::pool_stats()
+    }
+    #[cfg(not(feature = "local-onnx"))]
+    {
+        OnnxSessionPoolStats::default()
+    }
+}
+
+/// Release all resident local ONNX sessions to immediately reclaim RAM/VRAM.
+pub fn clear_local_onnx_session_pool() -> usize {
+    #[cfg(feature = "local-onnx")]
+    {
+        runtime::clear_pool()
+    }
+    #[cfg(not(feature = "local-onnx"))]
+    {
+        0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalOnnxStatus {
     pub compiled_in: bool,
@@ -239,6 +459,12 @@ pub struct LocalOnnxStatus {
     pub rvc_index_path: Option<String>,
     #[serde(default = "default_rvc_index_rate")]
     pub rvc_index_rate: f32,
+    #[serde(default = "default_session_pool_max_mb")]
+    pub session_pool_max_mb: u64,
+    #[serde(default = "default_prefer_fp16")]
+    pub prefer_fp16: bool,
+    #[serde(default)]
+    pub session_pool: OnnxSessionPoolStats,
     pub warnings: Vec<String>,
 }
 
@@ -469,6 +695,13 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         );
     }
 
+    let session_pool_max_mb = cfg.session_pool_max_mb.min(16_384);
+    let mut session_pool = local_onnx_session_pool_stats();
+    if session_pool.max_bytes == 0 && session_pool_max_mb > 0 {
+        session_pool.max_bytes = session_pool_max_mb * 1024 * 1024;
+        session_pool.enabled = compiled_in && cfg.enabled;
+    }
+
     LocalOnnxStatus {
         compiled_in,
         enabled: cfg.enabled,
@@ -486,6 +719,9 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         rvc_index_ready,
         rvc_index_path: cfg.rvc_index_path.clone(),
         rvc_index_rate,
+        session_pool_max_mb,
+        prefer_fp16: cfg.prefer_fp16,
+        session_pool,
         warnings,
     }
 }
@@ -1412,6 +1648,65 @@ mod runtime {
     use super::*;
 
     static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    static SESSION_POOL: OnceLock<Mutex<OnnxSessionPool<Session>>> = OnceLock::new();
+
+    fn session_pool() -> &'static Mutex<OnnxSessionPool<Session>> {
+        SESSION_POOL.get_or_init(|| {
+            Mutex::new(OnnxSessionPool::new(
+                6,
+                default_session_pool_max_mb() * 1024 * 1024,
+            ))
+        })
+    }
+
+    pub(super) fn pool_stats() -> OnnxSessionPoolStats {
+        session_pool()
+            .lock()
+            .map(|p| p.stats())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn clear_pool() -> usize {
+        session_pool().lock().map(|mut p| p.clear()).unwrap_or(0)
+    }
+
+    fn ep_label_for(ep: LocalOnnxExecutionProvider) -> &'static str {
+        match ep {
+            LocalOnnxExecutionProvider::Cpu => "cpu",
+            LocalOnnxExecutionProvider::Cuda => "cuda",
+            LocalOnnxExecutionProvider::CoreMl => "coreml",
+            LocalOnnxExecutionProvider::DirectMl => "directml",
+            LocalOnnxExecutionProvider::Auto => "auto",
+        }
+    }
+
+    fn acquire_cached_session(
+        env: &ort::environment::Environment,
+        model_path: &Path,
+        cfg: &LocalOnnxConfig,
+    ) -> Result<(Arc<Mutex<Session>>, &'static str), CoreError> {
+        let ep_label = ep_label_for(cfg.execution_provider);
+        let max_bytes = cfg.session_pool_max_mb.min(16_384).saturating_mul(1024 * 1024);
+        let key = OnnxSessionKey::from_file(model_path, cfg)?;
+
+        if let Ok(mut pool) = session_pool().lock() {
+            pool.set_max_bytes(max_bytes);
+            if let Some(hit) = pool.lookup(&key) {
+                return Ok((hit, ep_label));
+            }
+        }
+
+        // Build ONNX session outside the pool lock so concurrent cache hits never stall.
+        let (session, _) = build_session(env, model_path, cfg)?;
+        let estimated_bytes = key.file_bytes.saturating_mul(2).max(1024 * 1024);
+        let arc = Arc::new(Mutex::new(session));
+
+        if let Ok(mut pool) = session_pool().lock() {
+            pool.set_max_bytes(max_bytes);
+            pool.insert(key, Arc::clone(&arc), estimated_bytes);
+        }
+        Ok((arc, ep_label))
+    }
 
     fn get_or_init_ort_env(cfg: &LocalOnnxConfig) -> Result<ort::environment::Environment, CoreError> {
         if let Some(env) = ORT_ENV.get() {
@@ -1452,7 +1747,9 @@ mod runtime {
         let mut builder = Session::builder(env)
             .map_err(|e| CoreError::Other(format!("ort Session::builder failed: {e}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| CoreError::Other(format!("ort optimization level failed: {e}")))?;
+            .map_err(|e| CoreError::Other(format!("ort optimization level failed: {e}")))?
+            .with_memory_pattern(true)
+            .map_err(|e| CoreError::Other(format!("ort memory pattern failed: {e}")))?;
 
         if cfg.intra_threads > 0 {
             builder = builder
@@ -1504,7 +1801,10 @@ mod runtime {
             CoreError::ModelNotFound("local_onnx.separator_model_path is not configured".to_string())
         })?;
         let env = get_or_init_ort_env(cfg)?;
-        let (mut session, ep_label) = build_session(&env, Path::new(model_path), cfg)?;
+        let (session_arc, ep_label) = acquire_cached_session(&env, Path::new(model_path), cfg)?;
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX separator session mutex poisoned".to_string()))?;
 
         // Inspect static chunk size if model expects fixed [1, 2, N] waveform input.
         let mut chunk_samples = cfg.separator_chunk_samples.max(4096);
@@ -1718,7 +2018,10 @@ mod runtime {
             CoreError::ModelNotFound("local_onnx.rmvpe_model_path is not configured".to_string())
         })?;
         let env = get_or_init_ort_env(cfg)?;
-        let (mut session, ep_label) = build_session(&env, Path::new(model_path), cfg)?;
+        let (session_arc, ep_label) = acquire_cached_session(&env, Path::new(model_path), cfg)?;
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX separator session mutex poisoned".to_string()))?;
 
         let mono_16k = if sample_rate != RMVPE_SAMPLE_RATE {
             let buf = AudioBuffer::from_planar(sample_rate, vec![mono_audio.to_vec()])?;
@@ -1825,7 +2128,10 @@ mod runtime {
             )
         })?;
         let env = get_or_init_ort_env(cfg)?;
-        let (mut session, ep_label) = build_session(&env, Path::new(model_path), cfg)?;
+        let (session_arc, ep_label) = acquire_cached_session(&env, Path::new(model_path), cfg)?;
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX separator session mutex poisoned".to_string()))?;
         let (feats, frames, dim) = run_contentvec_session(&mut session, mono_16k)?;
         Ok((feats, frames, dim, format!("local-onnx:contentvec:{ep_label}")))
     }
@@ -1896,7 +2202,10 @@ mod runtime {
         let windows = plan_rvc_chunk_windows(mono_16k.len(), chunk_16k, overlap_16k);
 
         let env = get_or_init_ort_env(cfg)?;
-        let (mut cv_session, _cv_ep) = build_session(&env, Path::new(contentvec_path), cfg)?;
+        let (cv_arc, _cv_ep) = acquire_cached_session(&env, Path::new(contentvec_path), cfg)?;
+        let mut cv_session = cv_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX ContentVec session mutex poisoned".to_string()))?;
         let effective_index_rate = req
             .index_rate
             .unwrap_or(cfg.rvc_index_rate);
@@ -1918,15 +2227,25 @@ mod runtime {
         } else {
             None
         };
-        let mut rmvpe_session = if req.f0_override_10ms.is_none() {
+        let rmvpe_arc = if req.f0_override_10ms.is_none() {
             let rmvpe_path = cfg.rmvpe_model_path.as_deref().ok_or_else(|| {
                 CoreError::ModelNotFound("local_onnx.rmvpe_model_path is not configured".to_string())
             })?;
-            Some(build_session(&env, Path::new(rmvpe_path), cfg)?.0)
+            Some(acquire_cached_session(&env, Path::new(rmvpe_path), cfg)?.0)
         } else {
             None
         };
-        let (mut rvc_session, ep_label) = build_session(&env, &rvc_path, cfg)?;
+        let mut rmvpe_session = match rmvpe_arc.as_ref() {
+            Some(arc) => Some(
+                arc.lock()
+                    .map_err(|_| CoreError::Other("local ONNX RMVPE session mutex poisoned".to_string()))?,
+            ),
+            None => None,
+        };
+        let (rvc_arc, ep_label) = acquire_cached_session(&env, &rvc_path, cfg)?;
+        let mut rvc_session = rvc_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX RVC session mutex poisoned".to_string()))?;
         let num_inputs = rvc_session.inputs().len();
         let speaker_id = req.speaker_id.unwrap_or(cfg.rvc_speaker_id).max(0);
         let rvc_sr = cfg.rvc_sample_rate.max(16_000);
@@ -2493,5 +2812,79 @@ mod tests {
         idx.blend_features_in_place(&mut query, 4, 0.5, 2).unwrap();
         assert!(query.iter().all(|v| v.is_finite()));
         assert!(query[0] > query[1], "nearest extreme-magnitude neighbor must dominate");
+    }
+
+    #[test]
+    fn onnx_session_pool_hits_evicts_lru_by_byte_budget_and_invalidates_on_mtime() {
+        let mut pool: OnnxSessionPool<u32> = OnnxSessionPool::new(4, 1000);
+        let k1 = OnnxSessionKey {
+            canonical_path: PathBuf::from("/models/roformer.onnx"),
+            mtime_nanos: 100,
+            file_bytes: 200,
+            execution_provider: LocalOnnxExecutionProvider::Auto,
+            intra_threads: 0,
+            prefer_fp16: true,
+        };
+        let k2 = OnnxSessionKey {
+            canonical_path: PathBuf::from("/models/rmvpe.onnx"),
+            mtime_nanos: 100,
+            file_bytes: 200,
+            execution_provider: LocalOnnxExecutionProvider::Auto,
+            intra_threads: 0,
+            prefer_fp16: true,
+        };
+        let k3 = OnnxSessionKey {
+            canonical_path: PathBuf::from("/models/rvc.onnx"),
+            mtime_nanos: 100,
+            file_bytes: 300,
+            execution_provider: LocalOnnxExecutionProvider::Auto,
+            intra_threads: 0,
+            prefer_fp16: true,
+        };
+
+        pool.insert(k1.clone(), Arc::new(Mutex::new(1)), 400);
+        pool.insert(k2.clone(), Arc::new(Mutex::new(2)), 400);
+        // Touch k1 so k2 becomes the LRU entry.
+        assert_eq!(*pool.lookup(&k1).unwrap().lock().unwrap(), 1);
+        assert_eq!(pool.stats().hits, 1);
+
+        // Inserting k3 (500 bytes) exceeds 1000-byte budget (800 + 500 = 1300) -> evicts LRU k2.
+        pool.insert(k3.clone(), Arc::new(Mutex::new(3)), 500);
+        assert!(pool.lookup(&k2).is_none(), "LRU entry k2 must be evicted");
+        assert!(pool.lookup(&k1).is_some(), "MRU entry k1 must remain resident");
+        assert!(pool.lookup(&k3).is_some());
+        assert_eq!(pool.stats().evictions, 1);
+        assert_eq!(pool.stats().resident_bytes, 900);
+
+        // Changing mtime invalidates stale cache entry automatically.
+        let mut k1_updated = k1.clone();
+        k1_updated.mtime_nanos = 200;
+        assert!(pool.lookup(&k1_updated).is_none());
+        pool.insert(k1_updated.clone(), Arc::new(Mutex::new(11)), 400);
+        assert_eq!(*pool.lookup(&k1_updated).unwrap().lock().unwrap(), 11);
+        assert_eq!(pool.stats().resident_sessions, 2);
+    }
+
+    #[test]
+    fn onnx_session_pool_zero_budget_bypasses_cache_and_clear_releases_all() {
+        let mut pool: OnnxSessionPool<u32> = OnnxSessionPool::new(4, 0);
+        let k = OnnxSessionKey {
+            canonical_path: PathBuf::from("/models/rvc.onnx"),
+            mtime_nanos: 1,
+            file_bytes: 100,
+            execution_provider: LocalOnnxExecutionProvider::Cpu,
+            intra_threads: 4,
+            prefer_fp16: false,
+        };
+        pool.insert(k.clone(), Arc::new(Mutex::new(9)), 200);
+        assert!(pool.lookup(&k).is_none());
+        assert_eq!(pool.stats().resident_sessions, 0);
+
+        pool.set_max_bytes(1024);
+        pool.insert(k.clone(), Arc::new(Mutex::new(9)), 200);
+        assert_eq!(pool.stats().resident_sessions, 1);
+        assert_eq!(pool.clear(), 1);
+        assert_eq!(pool.stats().resident_sessions, 0);
+        assert_eq!(pool.stats().resident_bytes, 0);
     }
 }

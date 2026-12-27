@@ -11,22 +11,23 @@ use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, build_stem_audition_window_from_paths,
     build_waveform_peaks, build_waveform_pitch_overlay, cancel_neural_train,
-    curate_dataset_files_with_node, diagnose_neural_node, download_community_rvc_model,
-    encode_wav_window_pcm16_b64, execute_autonomous_cover_with_progress,
-    execute_batch_cover_queue_with_progress, hunt_voice_waterfall,
-    poll_neural_train, probe_local_onnx, probe_neural_node, prune_curated_dataset_slices,
-    register_trained_voice_to_vault, render_music_video, submit_neural_train,
-    surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome, AutonomousCoverRequest,
-    AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult, BatchCoverQueueItem,
-    BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
+    clear_local_onnx_session_pool, curate_dataset_files_with_node, diagnose_neural_node,
+    download_community_rvc_model, encode_wav_window_pcm16_b64,
+    execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
+    hunt_voice_waterfall, local_onnx_session_pool_stats, poll_neural_train, probe_local_onnx,
+    probe_neural_node,
+    prune_curated_dataset_slices, register_trained_voice_to_vault, render_music_video,
+    submit_neural_train, surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome,
+    AutonomousCoverRequest, AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult,
+    BatchCoverQueueItem, BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
     ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig, NeuralNodeStatus, NeuralTrainJobStatus,
-    NeuralTrainRequest, PipelineOrchestrator, RegisterAssetInput, SceneDirector,
-    StemAuditionWindow, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState, UpdateAssetInput,
-    VaultHealthReport, VideoExportRequest, VideoExportResult, VoiceHuntPlan, VoiceHuntRequest,
-    WaveformPitchOverlay,
+    NeuralTrainRequest, OnnxSessionPoolStats, PipelineOrchestrator, RegisterAssetInput,
+    SceneDirector, StemAuditionWindow, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
+    UpdateAssetInput, VaultHealthReport, VideoExportRequest, VideoExportResult, VoiceHuntPlan,
+    VoiceHuntRequest, WaveformPitchOverlay,
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
@@ -1333,6 +1334,10 @@ pub struct ConfigureLocalOnnxPayload {
     pub rvc_index_path: Option<String>,
     #[serde(default)]
     pub rvc_index_rate: Option<f32>,
+    #[serde(default)]
+    pub session_pool_max_mb: Option<u64>,
+    #[serde(default)]
+    pub prefer_fp16: Option<bool>,
     pub execution_provider: LocalOnnxExecutionProvider,
 }
 
@@ -1356,6 +1361,11 @@ fn apply_local_onnx_payload(
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 1.0))
         .unwrap_or(base.rvc_index_rate);
+    let session_pool_max_mb = payload
+        .session_pool_max_mb
+        .map(|v| v.min(16_384))
+        .unwrap_or(base.session_pool_max_mb);
+    let prefer_fp16 = payload.prefer_fp16.unwrap_or(base.prefer_fp16);
     LocalOnnxConfig {
         enabled: payload.enabled,
         ort_dylib_path: normalize_opt_path(payload.ort_dylib_path),
@@ -1365,6 +1375,8 @@ fn apply_local_onnx_payload(
         rvc_model_path: normalize_opt_path(payload.rvc_model_path),
         rvc_index_path: normalize_opt_path(payload.rvc_index_path),
         rvc_index_rate,
+        session_pool_max_mb,
+        prefer_fp16,
         execution_provider: payload.execution_provider,
         ..base
     }
@@ -1397,6 +1409,16 @@ pub async fn configure_local_onnx(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_local_onnx_session_pool_cmd() -> Result<OnnxSessionPoolStats, String> {
+    tokio::task::spawn_blocking(|| {
+        let _ = clear_local_onnx_session_pool();
+        local_onnx_session_pool_stats()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1989,6 +2011,8 @@ mod tests {
             "rmvpe_model_path": "   ",
             "contentvec_model_path": "/models/contentvec_768.onnx",
             "rvc_model_path": "/models/singer_rvc_v2.onnx",
+            "session_pool_max_mb": 4096,
+            "prefer_fp16": false,
             "execution_provider": "cuda"
         }"#;
         let payload: ConfigureLocalOnnxPayload = serde_json::from_str(payload_json).unwrap();
@@ -2012,11 +2036,16 @@ mod tests {
             Some("/models/singer_rvc_v2.onnx")
         );
         assert_eq!(merged.execution_provider, LocalOnnxExecutionProvider::Cuda);
+        assert_eq!(merged.session_pool_max_mb, 4096);
+        assert!(!merged.prefer_fp16);
         assert_eq!(merged.separator_sample_rate, 44_100);
 
         let status = probe_local_onnx(&merged);
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(serialized.contains("\"execution_provider\":\"cuda\""));
+        assert!(serialized.contains("\"session_pool_max_mb\":4096"));
+        assert!(serialized.contains("\"prefer_fp16\":false"));
+        assert!(serialized.contains("\"session_pool\":"));
         assert!(serialized.contains("\"contentvec_model_ready\":false"));
         assert!(serialized.contains("\"rvc_model_ready\":false"));
     }

@@ -4,16 +4,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, curate_dataset_files_with_node,
-    default_data_dir, diagnose_neural_node, download_community_rvc_model, execute_autonomous_cover,
-    execute_batch_cover_queue_with_progress, hunt_voice_waterfall, native_simd_profile,
-    poll_neural_train, probe_local_onnx, probe_neural_node, prune_curated_dataset_slices,
-    register_trained_voice_to_vault, submit_neural_train, surgical_patch_vocal_buffer_with_node,
-    AutonomousCoverRequest, BatchAutoPatchRequest, BatchCoverQueueItem, BatchCoverQueueRequest,
-    CharacterAssetVault, CommunityDownloadRequest, ExportRequest, FallbackPolicy, LocalOnnxConfig,
-    LocalOnnxExecutionProvider, ModelTier, NeuralNodeConfig, NeuralTrainRequest, PipelineConfig,
-    PipelineOrchestrator, PublicSourcingConfig, RegisterAssetInput, SceneDirector,
-    SurgicalPatchRequest, TrainJobState, UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
+    batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, clear_local_onnx_session_pool,
+    curate_dataset_files_with_node, default_data_dir, diagnose_neural_node,
+    download_community_rvc_model, execute_autonomous_cover,
+    execute_batch_cover_queue_with_progress, hunt_voice_waterfall, local_onnx_session_pool_stats,
+    native_simd_profile, poll_neural_train, probe_local_onnx, probe_neural_node,
+    prune_curated_dataset_slices, register_trained_voice_to_vault, submit_neural_train,
+    surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest, BatchAutoPatchRequest,
+    BatchCoverQueueItem, BatchCoverQueueRequest, CharacterAssetVault, CommunityDownloadRequest,
+    ExportRequest, FallbackPolicy, LocalOnnxConfig, LocalOnnxExecutionProvider, ModelTier,
+    NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
+    PublicSourcingConfig, RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState,
+    UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
@@ -57,7 +59,7 @@ USAGE:
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
   veora node (status [--url <url>] [--json] | diagnose [--url <url>] [--json] | configure --url <url> [--token <tok>] [--policy strict|preview] [--timeout <sec>])
-  veora onnx (status [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--contentvec-model <path.onnx>] [--rvc-model <path.onnx>] [--rvc-sr <hz>] [--speaker-id <id>] [--rvc-chunk-secs <sec>] [--rvc-overlap-secs <sec>] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
+  veora onnx (status [--json] | clear-pool [--json] | configure [--dylib <path>] [--separator-model <path.onnx>] [--rmvpe-model <path.onnx>] [--contentvec-model <path.onnx>] [--rvc-model <path.onnx>] [--rvc-index <path>] [--index-rate <0..1>] [--rvc-sr <hz>] [--speaker-id <id>] [--rvc-chunk-secs <sec>] [--rvc-overlap-secs <sec>] [--pool-max-mb <0..16384>] [--fp16|--no-fp16] [--ep auto|cpu|cuda|coreml|directml] [--enable|--disable] [--json])
   veora train (--dataset <slices_dir> --name <VoiceName> [--epochs 200] [--wait] [--json] | status --job-id <id> [--auto-register] [--json] | cancel --job-id <id> [--json])
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
@@ -1571,10 +1573,17 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             let mut out = format!(
-                "[Veora Local ONNX] compiled_in={} enabled={} ep={} dylib={} (exists={}) separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={}",
+                "[Veora Local ONNX] compiled_in={} enabled={} ep={} fp16={} pool={}/{}MB (sessions={}, hits={}, misses={}, evictions={}) dylib={} (exists={}) separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={}",
                 status.compiled_in,
                 status.enabled,
                 status.execution_provider.as_str(),
+                status.prefer_fp16,
+                status.session_pool.resident_bytes / (1024 * 1024),
+                status.session_pool_max_mb,
+                status.session_pool.resident_sessions,
+                status.session_pool.hits,
+                status.session_pool.misses,
+                status.session_pool.evictions,
                 status.ort_dylib_resolved.as_deref().unwrap_or("<unresolved>"),
                 status.ort_dylib_exists,
                 status.separator_model_ready,
@@ -1651,6 +1660,18 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                     .parse::<LocalOnnxExecutionProvider>()
                     .map_err(|e| e.to_string())?;
             }
+            if let Some(pool_str) = parse_arg(args, "--pool-max-mb") {
+                cfg.session_pool_max_mb = pool_str
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --pool-max-mb '{pool_str}'"))?
+                    .min(16_384);
+            }
+            if args.iter().any(|a| a == "--fp16") {
+                cfg.prefer_fp16 = true;
+            }
+            if args.iter().any(|a| a == "--no-fp16") {
+                cfg.prefer_fp16 = false;
+            }
             if args.iter().any(|a| a == "--enable") {
                 cfg.enabled = true;
             }
@@ -1663,9 +1684,11 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             Ok(format!(
-                "[Veora Local ONNX] Saved config -> enabled={} ep={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2}",
+                "[Veora Local ONNX] Saved config -> enabled={} ep={} fp16={} pool_max_mb={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2}",
                 status.enabled,
                 status.execution_provider.as_str(),
+                status.prefer_fp16,
+                status.session_pool_max_mb,
                 status.ort_dylib_exists,
                 status.separator_model_ready,
                 status.rmvpe_model_ready,
@@ -1675,8 +1698,19 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 status.rvc_index_rate
             ))
         }
+        "clear-pool" => {
+            let released = clear_local_onnx_session_pool();
+            let stats = local_onnx_session_pool_stats();
+            if as_json {
+                return serde_json::to_string_pretty(&stats).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Local ONNX] Cleared session pool -> released={} resident_sessions={} resident_bytes={} evictions={}",
+                released, stats.resident_sessions, stats.resident_bytes, stats.evictions
+            ))
+        }
         other => Err(format!(
-            "Unknown onnx subcommand '{other}'. Expected: status | configure"
+            "Unknown onnx subcommand '{other}'. Expected: status | configure | clear-pool"
         )),
     }
 }
@@ -2100,6 +2134,9 @@ mod tests {
                 "16",
                 "--rvc-overlap-secs",
                 "1.5",
+                "--pool-max-mb",
+                "1024",
+                "--no-fp16",
                 "--ep",
                 "cuda",
                 "--enable",
@@ -2111,6 +2148,8 @@ mod tests {
         let st: veora_core::LocalOnnxStatus = serde_json::from_str(&cfg_json).unwrap();
         assert!(st.enabled);
         assert_eq!(st.execution_provider, LocalOnnxExecutionProvider::Cuda);
+        assert_eq!(st.session_pool_max_mb, 1024);
+        assert!(!st.prefer_fp16);
         assert!(st.ort_dylib_exists);
         assert!(st.separator_model_ready);
         assert!(st.rmvpe_model_ready);
@@ -2120,10 +2159,19 @@ mod tests {
         let status_json = execute_onnx_command(&sv(&["onnx", "status", "--json"]), &tmp).unwrap();
         let st2: veora_core::LocalOnnxStatus = serde_json::from_str(&status_json).unwrap();
         assert!(st2.enabled);
+        assert_eq!(st2.session_pool_max_mb, 1024);
+        assert!(!st2.prefer_fp16);
         assert!(st2.separator_model_ready);
         assert!(st2.rmvpe_model_ready);
         assert!(st2.contentvec_model_ready);
         assert!(st2.rvc_model_ready);
+
+        let clear_json =
+            execute_onnx_command(&sv(&["onnx", "clear-pool", "--json"]), &tmp).unwrap();
+        let pool_stats: veora_core::OnnxSessionPoolStats =
+            serde_json::from_str(&clear_json).unwrap();
+        assert_eq!(pool_stats.resident_sessions, 0);
+        assert_eq!(pool_stats.resident_bytes, 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
