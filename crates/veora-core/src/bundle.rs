@@ -141,6 +141,7 @@ pub fn export_cover_archive_bundle(
     ];
 
     let mut stems = Vec::new();
+    let mut stem_crcs: Vec<u32> = Vec::new();
     let mut total_stem_bytes: u64 = 0;
     let mut warnings = request.warnings.clone();
 
@@ -161,7 +162,8 @@ pub fn export_cover_archive_bundle(
         }
         let meta = fs::metadata(src)?;
         let len = meta.len();
-        if total_stem_bytes.saturating_add(len) > MAX_ARCHIVE_TOTAL_BYTES {
+        let remaining_budget = MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(total_stem_bytes);
+        if len > remaining_budget {
             return Err(CoreError::Other(format!(
                 "Archive size cap exceeded (> {} MiB) while adding {role} stem",
                 MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
@@ -176,8 +178,10 @@ pub fn export_cover_archive_bundle(
             .unwrap_or_else(|| "wav".to_string());
         let file_name = format!("{role}.{ext}");
         let dst = stems_dir.join(&file_name);
-        let (copied_bytes, sha256) = copy_and_hash_streaming(src, &dst)?;
+        let (copied_bytes, sha256, crc32) =
+            copy_and_hash_streaming(src, &dst, remaining_budget)?;
         total_stem_bytes = total_stem_bytes.saturating_add(copied_bytes);
+        stem_crcs.push(crc32);
         stems.push(ArchivedStemEntry {
             role: role.to_string(),
             archive_rel_path: format!("stems/{file_name}"),
@@ -231,14 +235,25 @@ pub fn export_cover_archive_bundle(
 
     if request.create_zip {
         let zip_final = out_root.join(format!("{slug}.zip"));
-        let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(result.stems.len() + 2);
-        entries.push((format!("{slug}/COVER_REPORT.md"), report_md_path.clone()));
-        entries.push((format!("{slug}/cover_report.json"), report_json_path.clone()));
-        for st in &result.stems {
-            entries.push((
-                format!("{slug}/{}", st.archive_rel_path),
-                archive_dir.join(&st.archive_rel_path),
-            ));
+        let md_crc = crc32_of_bytes(md_content.as_bytes());
+        let json_crc = crc32_of_bytes(&json_bytes);
+        let mut entries: Vec<ZipEntryInput> = Vec::with_capacity(result.stems.len() + 2);
+        entries.push(ZipEntryInput {
+            name: format!("{slug}/COVER_REPORT.md"),
+            path: report_md_path.clone(),
+            precomputed: Some((md_crc, md_content.len() as u64)),
+        });
+        entries.push(ZipEntryInput {
+            name: format!("{slug}/cover_report.json"),
+            path: report_json_path.clone(),
+            precomputed: Some((json_crc, json_bytes.len() as u64)),
+        });
+        for (st, &crc32) in result.stems.iter().zip(stem_crcs.iter()) {
+            entries.push(ZipEntryInput {
+                name: format!("{slug}/{}", st.archive_rel_path),
+                path: archive_dir.join(&st.archive_rel_path),
+                precomputed: Some((crc32, st.size_bytes)),
+            });
         }
         let zip_bytes = write_store_zip_atomic(&zip_final, &entries)?;
         result.zip_path = Some(zip_final.to_string_lossy().to_string());
@@ -248,12 +263,23 @@ pub fn export_cover_archive_bundle(
     Ok(result)
 }
 
-fn copy_and_hash_streaming(src: &Path, dst: &Path) -> Result<(u64, String), CoreError> {
+fn crc32_of_bytes(bytes: &[u8]) -> u32 {
+    let mut h = Crc32Hasher::new();
+    h.update(bytes);
+    h.finalize()
+}
+
+fn copy_and_hash_streaming(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<(u64, String, u32), CoreError> {
     let tmp = dst.with_extension(format!("tmp_{}", Uuid::new_v4()));
     let mut guard = TempFileCleanup(Some(tmp.clone()));
     let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(src)?);
     let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, File::create(&tmp)?);
-    let mut hasher = Sha256::new();
+    let mut sha_hasher = Sha256::new();
+    let mut crc_hasher = Crc32Hasher::new();
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
     let mut total = 0u64;
 
@@ -262,21 +288,27 @@ fn copy_and_hash_streaming(src: &Path, dst: &Path) -> Result<(u64, String), Core
         if n == 0 {
             break;
         }
-        writer.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
         total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(CoreError::Other(format!(
+                "Archive streaming copy exceeded remaining budget ({max_bytes} bytes)"
+            )));
+        }
+        writer.write_all(&buf[..n])?;
+        sha_hasher.update(&buf[..n]);
+        crc_hasher.update(&buf[..n]);
     }
     writer.flush()?;
     drop(writer);
     fs::rename(&tmp, dst)?;
     guard.0 = None;
 
-    let digest = hasher.finalize();
+    let digest = sha_hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
         hex.push_str(&format!("{b:02x}"));
     }
-    Ok((total, hex))
+    Ok((total, hex, crc_hasher.finalize()))
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -324,22 +356,36 @@ fn render_markdown_report(
     md.push('\n');
 
     if let Some(mqc) = &req.mastering_qc {
+        let fmt_f = |v: f32| if v.is_finite() { format!("{v:.2}") } else { "N/A".to_string() };
         md.push_str("## Mastering QC (ITU-R BS.1770-4)\n\n");
         md.push_str(&format!(
-            "- **Integrated Loudness**: {:.2} → {:.2} LUFS (target {:.2} LUFS)\n",
-            mqc.before_lufs, mqc.after_lufs, mqc.target_lufs
+            "- **Integrated Loudness**: {} → {} LUFS (target {} LUFS)\n",
+            fmt_f(mqc.before_lufs),
+            fmt_f(mqc.after_lufs),
+            fmt_f(mqc.target_lufs)
         ));
         md.push_str(&format!(
-            "- **True Peak (4x OS)**: {:.2} → {:.2} dBTP\n",
-            mqc.before_true_peak_dbtp, mqc.after_true_peak_dbtp
+            "- **True Peak (4x OS)**: {} → {} dBTP\n",
+            fmt_f(mqc.before_true_peak_dbtp),
+            fmt_f(mqc.after_true_peak_dbtp)
         ));
         md.push_str(&format!("- **Compliant**: `{}`\n\n", mqc.compliant));
     }
 
     if let Some(vqc) = &req.vocal_qc {
+        let score_s = if vqc.health_score.is_finite() {
+            format!("{:.1}", vqc.health_score)
+        } else {
+            "N/A".to_string()
+        };
+        let peak_s = if vqc.peak_dbfs.is_finite() {
+            format!("{:.2}", vqc.peak_dbfs)
+        } else {
+            "N/A".to_string()
+        };
         md.push_str("## Vocal QC Inspection\n\n");
-        md.push_str(&format!("- **Health Score**: {:.1} / 100\n", vqc.health_score));
-        md.push_str(&format!("- **Peak Level**: {:.2} dBFS\n", vqc.peak_dbfs));
+        md.push_str(&format!("- **Health Score**: {score_s} / 100\n"));
+        md.push_str(&format!("- **Peak Level**: {peak_s} dBFS\n"));
         md.push_str(&format!(
             "- **Detected Defects**: {}\n\n",
             vqc.defects.len()
@@ -357,8 +403,19 @@ fn render_markdown_report(
     md
 }
 
-/// Write a standard ZIP32 archive (Store method 0 + streaming CRC32) atomically with zero extra deps.
-fn write_store_zip_atomic(zip_path: &Path, entries: &[(String, PathBuf)]) -> Result<u64, CoreError> {
+struct ZipEntryInput {
+    name: String,
+    path: PathBuf,
+    precomputed: Option<(u32, u64)>,
+}
+
+/// Write a standard ZIP32 archive (Store method 0 + single-pass precomputed CRC32) atomically.
+fn write_store_zip_atomic(zip_path: &Path, entries: &[ZipEntryInput]) -> Result<u64, CoreError> {
+    if entries.len() > u16::MAX as usize {
+        return Err(CoreError::Other(
+            "ZIP32 entry count limit (65535) exceeded".to_string(),
+        ));
+    }
     let tmp = zip_path.with_extension(format!("tmp_{}", Uuid::new_v4()));
     let mut guard = TempFileCleanup(Some(tmp.clone()));
     let file = File::create(&tmp)?;
@@ -375,30 +432,43 @@ fn write_store_zip_atomic(zip_path: &Path, entries: &[(String, PathBuf)]) -> Res
     let mut offset: u64 = 0;
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
 
-    for (entry_name, src_path) in entries {
-        let name_bytes = entry_name.as_bytes().to_vec();
-        let meta = fs::metadata(src_path)?;
-        let file_len = meta.len();
-        if file_len > u32::MAX as u64 || offset.saturating_add(file_len) > u32::MAX as u64 {
+    for item in entries {
+        let name_bytes = item.name.as_bytes().to_vec();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err(CoreError::Other(
+                "ZIP32 entry filename exceeds 65535 bytes".to_string(),
+            ));
+        }
+
+        let (crc, measured_len) = if let Some((c, sz)) = item.precomputed {
+            (c, sz)
+        } else {
+            let mut crc_hasher = Crc32Hasher::new();
+            let mut r1 = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(&item.path)?);
+            let mut m = 0u64;
+            loop {
+                let n = r1.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                crc_hasher.update(&buf[..n]);
+                m = m.saturating_add(n as u64);
+            }
+            (crc_hasher.finalize(), m)
+        };
+
+        let header_and_payload = 30u64
+            .saturating_add(name_bytes.len() as u64)
+            .saturating_add(measured_len);
+        if measured_len > u32::MAX as u64
+            || offset > u32::MAX as u64
+            || offset.saturating_add(header_and_payload) > u32::MAX as u64
+        {
             return Err(CoreError::Other(
                 "ZIP32 4 GiB archive limit exceeded".to_string(),
             ));
         }
 
-        // First streaming pass: compute exact CRC32 without holding file in RAM.
-        let mut crc_hasher = Crc32Hasher::new();
-        let mut r1 = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(src_path)?);
-        let mut measured_len = 0u64;
-        loop {
-            let n = r1.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            crc_hasher.update(&buf[..n]);
-            measured_len = measured_len.saturating_add(n as u64);
-        }
-        drop(r1);
-        let crc = crc_hasher.finalize();
         let size32 = measured_len as u32;
         let local_offset = offset as u32;
 
@@ -415,18 +485,32 @@ fn write_store_zip_atomic(zip_path: &Path, entries: &[(String, PathBuf)]) -> Res
         w.write_all(&(name_bytes.len() as u16).to_le_bytes())?;
         w.write_all(&0_u16.to_le_bytes())?; // extra len
         w.write_all(&name_bytes)?;
-        offset += 30 + name_bytes.len() as u64;
+        offset = offset.saturating_add(30 + name_bytes.len() as u64);
 
-        // Second streaming pass: copy payload bytes.
-        let mut r2 = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(src_path)?);
+        // Single streaming payload pass with exact byte-count verification.
+        let mut r2 = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(&item.path)?);
+        let mut written = 0u64;
         loop {
             let n = r2.read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            written = written.saturating_add(n as u64);
+            if written > measured_len {
+                return Err(CoreError::Other(format!(
+                    "ZIP entry '{}' grew concurrently during archival",
+                    item.name
+                )));
+            }
             w.write_all(&buf[..n])?;
         }
-        offset += measured_len;
+        if written != measured_len {
+            return Err(CoreError::Other(format!(
+                "ZIP entry '{}' changed size during archival (expected {measured_len}, got {written})",
+                item.name
+            )));
+        }
+        offset = offset.saturating_add(written);
 
         central.push(CentralEntry {
             name: name_bytes,
@@ -436,6 +520,11 @@ fn write_store_zip_atomic(zip_path: &Path, entries: &[(String, PathBuf)]) -> Res
         });
     }
 
+    if offset > u32::MAX as u64 {
+        return Err(CoreError::Other(
+            "ZIP32 central directory offset exceeded 4 GiB".to_string(),
+        ));
+    }
     let cd_offset = offset as u32;
     let mut cd_size: u64 = 0;
     for ce in &central {
@@ -457,7 +546,12 @@ fn write_store_zip_atomic(zip_path: &Path, entries: &[(String, PathBuf)]) -> Res
         w.write_all(&0_u32.to_le_bytes())?; // external attrs
         w.write_all(&ce.local_offset.to_le_bytes())?;
         w.write_all(&ce.name)?;
-        cd_size += 46 + ce.name.len() as u64;
+        cd_size = cd_size.saturating_add(46 + ce.name.len() as u64);
+    }
+    if cd_size > u32::MAX as u64 {
+        return Err(CoreError::Other(
+            "ZIP32 central directory size exceeded 4 GiB".to_string(),
+        ));
     }
 
     // End of Central Directory (22 bytes)
@@ -570,6 +664,55 @@ mod tests {
         assert_eq!(res.stems.len(), 1);
         assert!(res.zip_path.is_none());
         assert!(res.warnings.iter().any(|w| w.contains("missing.flac")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_cover_archive_enforces_zip_crc_integrity_and_nan_safe_reports() {
+        let tmp = unique_tmp("veora_bundle_rt");
+        let out_dir = tmp.join("out");
+        let master = tmp.join("master.wav");
+        fs::create_dir_all(&tmp).unwrap();
+        let payload = b"VEORA_STUDIO_MASTER_CRC32_CHECK_PAYLOAD";
+        fs::write(&master, payload).unwrap();
+
+        let req = CoverArchiveRequest {
+            title: "RedTeam Float Check".to_string(),
+            character_name: Some("Tester".to_string()),
+            output_dir: out_dir.to_string_lossy().to_string(),
+            master_path: Some(master.to_string_lossy().to_string()),
+            vocal_path: Some("/bad\0path/vocal.wav".to_string()),
+            backing_path: None,
+            harmony_path: None,
+            backend_used: Some("local-onnx:rvc_v2".to_string()),
+            executed_tier: Some("l1_local_studio".to_string()),
+            mastering_qc: Some(MasteringQcReport {
+                before_lufs: f32::NAN,
+                after_lufs: -14.0,
+                target_lufs: -14.0,
+                applied_gain_db: 0.0,
+                before_true_peak_dbtp: f32::INFINITY,
+                after_true_peak_dbtp: -1.0,
+                true_peak_ceiling_dbtp: -1.0,
+                compliant: true,
+            }),
+            vocal_qc: None,
+            warnings: Vec::new(),
+            create_zip: true,
+        };
+
+        let res = export_cover_archive_bundle(&req).unwrap();
+        assert!(res.warnings.iter().any(|w| w.contains("NUL")));
+        let md = fs::read_to_string(&res.report_md_path).unwrap();
+        assert!(!md.contains("NaN"));
+        assert!(!md.contains("inf"));
+        assert!(md.contains("N/A"));
+
+        // Verify the precomputed CRC32 of the master stem appears verbatim in the ZIP32 header.
+        let expected_crc = crc32_of_bytes(payload).to_le_bytes();
+        let zip_bytes = fs::read(res.zip_path.unwrap()).unwrap();
+        assert!(zip_bytes.windows(4).any(|w| w == expected_crc));
 
         let _ = fs::remove_dir_all(&tmp);
     }

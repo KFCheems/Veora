@@ -318,7 +318,7 @@ impl<T> OnnxSessionPool<T> {
         if max_bytes == 0 {
             self.clear();
         } else {
-            self.evict_until_within(0);
+            self.evict_until_within(0, 0);
         }
     }
 
@@ -358,7 +358,7 @@ impl<T> OnnxSessionPool<T> {
             // Single model exceeds total pool budget: skip caching to honor strict memory cap.
             return;
         }
-        self.evict_until_within(estimated_bytes);
+        self.evict_until_within(estimated_bytes, 1);
         self.tick = self.tick.saturating_add(1);
         self.resident_bytes = self.resident_bytes.saturating_add(estimated_bytes);
         self.entries.push(PoolEntry {
@@ -369,10 +369,10 @@ impl<T> OnnxSessionPool<T> {
         });
     }
 
-    fn evict_until_within(&mut self, incoming_bytes: u64) {
+    fn evict_until_within(&mut self, incoming_bytes: u64, incoming_slots: usize) {
         while !self.entries.is_empty()
             && (self.resident_bytes.saturating_add(incoming_bytes) > self.max_bytes
-                || self.entries.len() >= self.max_entries)
+                || self.entries.len().saturating_add(incoming_slots) > self.max_entries)
         {
             if let Some((lru_idx, _)) = self
                 .entries
@@ -1660,14 +1660,13 @@ mod runtime {
     }
 
     pub(super) fn pool_stats() -> OnnxSessionPoolStats {
-        session_pool()
-            .lock()
-            .map(|p| p.stats())
-            .unwrap_or_default()
+        let guard = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+        guard.stats()
     }
 
     pub(super) fn clear_pool() -> usize {
-        session_pool().lock().map(|mut p| p.clear()).unwrap_or(0)
+        let mut guard = session_pool().lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear()
     }
 
     fn ep_label_for(ep: LocalOnnxExecutionProvider) -> &'static str {
@@ -1689,7 +1688,8 @@ mod runtime {
         let max_bytes = cfg.session_pool_max_mb.min(16_384).saturating_mul(1024 * 1024);
         let key = OnnxSessionKey::from_file(model_path, cfg)?;
 
-        if let Ok(mut pool) = session_pool().lock() {
+        {
+            let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
             pool.set_max_bytes(max_bytes);
             if let Some(hit) = pool.lookup(&key) {
                 return Ok((hit, ep_label));
@@ -1701,7 +1701,8 @@ mod runtime {
         let estimated_bytes = key.file_bytes.saturating_mul(2).max(1024 * 1024);
         let arc = Arc::new(Mutex::new(session));
 
-        if let Ok(mut pool) = session_pool().lock() {
+        {
+            let mut pool = session_pool().lock().unwrap_or_else(|e| e.into_inner());
             pool.set_max_bytes(max_bytes);
             pool.insert(key, Arc::clone(&arc), estimated_bytes);
         }
@@ -2886,5 +2887,42 @@ mod tests {
         assert_eq!(pool.clear(), 1);
         assert_eq!(pool.stats().resident_sessions, 0);
         assert_eq!(pool.stats().resident_bytes, 0);
+    }
+
+    #[test]
+    fn red_team_onnx_session_pool_set_max_bytes_at_capacity_and_oversize_entry() {
+        let mut pool: OnnxSessionPool<u32> = OnnxSessionPool::new(2, 1000);
+        let make_key = |name: &str| OnnxSessionKey {
+            canonical_path: PathBuf::from(format!("/models/{name}.onnx")),
+            mtime_nanos: 1,
+            file_bytes: 100,
+            execution_provider: LocalOnnxExecutionProvider::Cpu,
+            intra_threads: 4,
+            prefer_fp16: true,
+        };
+        let k1 = make_key("a");
+        let k2 = make_key("b");
+        let k_huge = make_key("huge");
+        pool.insert(k1.clone(), Arc::new(Mutex::new(1)), 300);
+        pool.insert(k2.clone(), Arc::new(Mutex::new(2)), 400);
+        assert_eq!(pool.stats().resident_sessions, 2);
+
+        // Calling set_max_bytes when at max_entries capacity must NOT spuriously evict entries.
+        pool.set_max_bytes(1000);
+        assert_eq!(pool.stats().resident_sessions, 2);
+        assert_eq!(pool.stats().evictions, 0);
+
+        // Inserting a single model larger than max_bytes must skip caching without evicting existing ones.
+        pool.insert(k_huge.clone(), Arc::new(Mutex::new(99)), 2000);
+        assert!(pool.lookup(&k_huge).is_none());
+        assert_eq!(pool.stats().resident_sessions, 2);
+        assert_eq!(pool.stats().resident_bytes, 700);
+
+        // Shrinking max_bytes below resident_bytes evicts strictly LRU (k1).
+        let _ = pool.lookup(&k2); // touch k2 so k1 is LRU
+        pool.set_max_bytes(500);
+        assert_eq!(pool.stats().resident_sessions, 1);
+        assert!(pool.lookup(&k1).is_none());
+        assert!(pool.lookup(&k2).is_some());
     }
 }

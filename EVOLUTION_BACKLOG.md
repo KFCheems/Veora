@@ -53,4 +53,8 @@
 - [x] **[Local ONNX Session Pool & Quantization] ONNX 会话常驻 LRU 缓存池与 FP16/INT8 执行优化**（Radar 2026-12-27）：在 `veora-core::local_onnx` 引入带内存上限的 `ort::Session` 常驻复用池与 Graph Optimization Level 3，避免 Mode 1 连续局部重绘与 Mode 3 批量队列反复冷加载 Mel-Band RoFormer / RMVPE / RVC v2 模型权重，显著降低批处理延迟。 — Round 49
 - [x] **[Realtime Live VC Preview] 基于纯 Rust 环形缓冲与 VAD 门控的低延迟麦克风实时选音色试音**（Radar 2026-12-27）：复用 `local-onnx` 分块 RVC v2 推理链路与静音 VAD 门控（防静音伪影），提供低延迟麦克风实时试听目标音模能力，选定角色音色后再进入整曲翻唱或精修。 — Round 50
 - [x] **[Mode 3 Smart Cover Report & Stem Zip Exporter] 成品翻唱一键打包归档（母带/干声/伴奏/和声/QC 报告）**：在 `veora-core` 与桌面端 Mode 1/3 增加一键导出完整工程归档目录与 JSON/Markdown 制作战报，方便二次混音与跨设备分发。 — Round 51
-- [ ] **[Red-Team / Prune] Round 52 红队压测与瘦身剪枝轮**：审查 ONNX LRU 会话池显存/内存驱逐边界、实时试音环形缓冲锁自由安全性及工程导出路径穿越防护，复测全链路 RTF/RSS 与死代码零容忍审计。
+- [x] **[Red-Team / Prune] Round 52 红队压测与瘦身剪枝轮**：审查 ONNX LRU 会话池显存/内存驱逐边界、实时试音环形缓冲锁自由安全性及工程导出路径穿越防护，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 52
+- [ ] **[Mode 1/3 Vocal Expression & Breath/Vibrato Preserver] 气声/颤音表现力保留与智能呼吸门控**：在 `veora-dsp::mixer` 与 Mode 1/3 混音及局部精修中接入可调气声保留/呼吸抑制与轻度动态压缩（Soft-Knee Vocal Comp），避免翻唱干声在伴奏中“发飘”或“贴脸过干”。
+- [ ] **[Mode 2/3 Dataset Pitch & Phoneme Coverage Analyzer] 炼丹数据集音域覆盖与元音均衡诊断**：在 `veora-core::dataset` 与 Mode 2 就绪度面板补充角色素材的 MIDI 音高直方图、高音区样本稀缺告警与针对性补料建议，进一步降低 RVC v2 48k 高音破音率。
+- [ ] **[Mode 3 Duet / Multi-Character Phrase Router] 双角色/多角色按乐句自动合唱编排**：扩展 `veora-core::hunter`、CLI 与 Mode 3 面板，支持指定两个角色按乐句能量/段落时间轴交替主唱与副歌合声，一轨输出双人 AI 翻唱。
+- [ ] **[Red-Team / Prune] Round 56 红队压测与瘦身剪枝轮**：审查动态压缩/呼吸门控相位与零分配热路径、数据集音高直方图边界及双角色编排内存峰值，复测全链路 RTF/RSS 与死代码零容忍审计。

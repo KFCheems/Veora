@@ -830,7 +830,15 @@ pub fn encode_pcm16_mono_b64(samples: &[f32]) -> String {
 
 /// Decode standard Base64 little-endian mono PCM16 into normalized `f32` samples.
 pub fn decode_pcm16_mono_b64(input: &str) -> Result<Vec<f32>, CoreError> {
-    let mut raw = Vec::with_capacity((input.len() / 4) * 3);
+    let max_raw_bytes = MAX_LIVE_VC_CHUNK_SAMPLES * 2;
+    let est_bytes = (input.len() / 4).saturating_mul(3);
+    // Reject absurdly oversized payloads before allocating a large intermediate buffer.
+    if est_bytes > max_raw_bytes.saturating_add(4096) {
+        return Err(CoreError::Other(format!(
+            "Live VC PCM16 payload too large (estimated {est_bytes} bytes > max {max_raw_bytes} bytes)"
+        )));
+    }
+    let mut raw = Vec::with_capacity(est_bytes.min(max_raw_bytes));
     let mut buf = [0u8; 4];
     let mut buf_len = 0usize;
     let mut pad = 0usize;
@@ -1008,5 +1016,34 @@ mod tests {
         assert!(!meta_sil.vad_active);
         assert!(meta_sil.skipped_silence);
         assert_eq!(meta_sil.backend_used, "vad-gate:silence-bypass");
+    }
+
+    #[test]
+    fn red_team_live_vc_b64_rejects_oversized_and_truncated_payloads_without_oom() {
+        // Oversized base64 payload (> MAX_LIVE_VC_CHUNK_SAMPLES * 2 bytes) fails immediately.
+        let huge = "A".repeat((MAX_LIVE_VC_CHUNK_SAMPLES * 2 * 4 / 3) + 8192);
+        let err = decode_pcm16_mono_b64(&huge).unwrap_err();
+        assert!(err.to_string().contains("too large"));
+
+        // Truncated base64 block fails cleanly.
+        assert!(decode_pcm16_mono_b64("AAA").is_err());
+
+        // Non-finite config fields sanitize cleanly & empty block never panics.
+        let mut session = LiveVcSession::new(LiveVcPreviewConfig {
+            sample_rate: 0,
+            block_ms: 0,
+            context_ms: 999_999,
+            vad_threshold_db: f32::NAN,
+            semitone_shift: f32::INFINITY,
+            formant_shift: f32::NEG_INFINITY,
+            index_rate: f32::NAN,
+            ..Default::default()
+        });
+        assert_eq!(session.config().sample_rate, 16_000);
+        assert!(session.config().vad_threshold_db.is_finite());
+        assert_eq!(session.config().semitone_shift, 0.0);
+        let (out, meta) = session.process_block(&[], None, None).unwrap();
+        assert!(out.is_empty());
+        assert!(meta.skipped_silence);
     }
 }
