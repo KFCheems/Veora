@@ -1296,6 +1296,33 @@ export interface AutonomousCoverOutcome {
   warnings: string[];
 }
 
+export interface AutonomousDuetRequest {
+  song_audio_path: string;
+  character_a: string;
+  character_b: string;
+  song_title?: string | null;
+  output_dir: string;
+  transpose_a?: number | null;
+  transpose_b?: number | null;
+  mode: DuetRoutingMode;
+  chorus_rank_threshold?: number;
+  duet_pan_width?: number;
+  balance_b_db?: number;
+  crossfade_ms?: number;
+  master_preset?: LoudnessPreset | null;
+  master_format?: ExportBitDepth | null;
+  allow_online_lookup?: boolean;
+}
+
+export interface AutonomousDuetOutcome {
+  character_a: string;
+  character_b: string;
+  cover_a: AutonomousCoverOutcome;
+  cover_b: AutonomousCoverOutcome;
+  duet: DuetCoverOutcome;
+  warnings: string[];
+}
+
 export interface StudioSessionSnapshot {
   schema_version: number;
   saved_at_unix_ms: number;

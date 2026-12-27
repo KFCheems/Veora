@@ -235,17 +235,8 @@ fn run_inspect(args: &[String]) {
 }
 
 fn run_duet(args: &[String]) {
-    let vocal_a_path = parse_arg(args, "--vocal-a").unwrap_or_else(|| {
-        eprintln!("Missing required --vocal-a <path>");
-        std::process::exit(1);
-    });
-    let vocal_b_path = parse_arg(args, "--vocal-b").unwrap_or_else(|| {
-        eprintln!("Missing required --vocal-b <path>");
-        std::process::exit(1);
-    });
     let output_dir = parse_arg(args, "--output-dir")
         .unwrap_or_else(|| "./outputs/duet".to_string());
-    let backing_path = parse_arg(args, "--backing");
     let mode = parse_arg(args, "--mode")
         .map(|m| DuetRoutingMode::from_name(&m))
         .unwrap_or_default();
@@ -269,6 +260,73 @@ fn run_duet(args: &[String]) {
         _ => ExportBitDepth::Flac24,
     });
     let as_json = args.iter().any(|a| a == "--json");
+
+    if let (Some(song_audio_path), Some(character_a), Some(character_b)) = (
+        parse_arg(args, "--song"),
+        parse_arg(args, "--char-a"),
+        parse_arg(args, "--char-b"),
+    ) {
+        let data_dir = parse_arg(args, "--data-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_data_dir);
+        let req = veora_core::AutonomousDuetRequest {
+            song_audio_path,
+            character_a,
+            character_b,
+            song_title: parse_arg(args, "--title"),
+            output_dir,
+            transpose_a: parse_arg(args, "--transpose-a").and_then(|v| v.parse::<i8>().ok()),
+            transpose_b: parse_arg(args, "--transpose-b").and_then(|v| v.parse::<i8>().ok()),
+            mode,
+            chorus_rank_threshold,
+            duet_pan_width,
+            balance_b_db,
+            crossfade_ms,
+            master_preset,
+            master_format,
+            allow_online_lookup: args.iter().any(|a| a == "--online"),
+        };
+        let outcome = veora_core::execute_autonomous_duet(&req, &data_dir).unwrap_or_else(|e| {
+            eprintln!("Autonomous duet cover failed: {e}");
+            std::process::exit(1);
+        });
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome).expect("serialize autonomous duet outcome")
+            );
+            return;
+        }
+        println!(
+            "[Veora Auto-Duet] {} + {} | {} phrases ({:.1}s) | A={:.1}s B={:.1}s Both={:.1}s | vocal_qc={}/100",
+            outcome.character_a,
+            outcome.character_b,
+            outcome.duet.plan.segments.len(),
+            outcome.duet.plan.total_duration_sec,
+            outcome.duet.plan.lead_a_sec,
+            outcome.duet.plan.lead_b_sec,
+            outcome.duet.plan.both_duet_sec,
+            outcome.duet.vocal_qc.health_score
+        );
+        println!("  Duet vocal: {}", outcome.duet.duet_vocal_path);
+        if let Some(ref master) = outcome.duet.master_mix_path {
+            println!("  Master mix: {master}");
+        }
+        for w in &outcome.warnings {
+            println!("  [WARN] {w}");
+        }
+        return;
+    }
+
+    let vocal_a_path = parse_arg(args, "--vocal-a").unwrap_or_else(|| {
+        eprintln!("Missing required --vocal-a <path> (or pass --song <path> --char-a <name> --char-b <name>)");
+        std::process::exit(1);
+    });
+    let vocal_b_path = parse_arg(args, "--vocal-b").unwrap_or_else(|| {
+        eprintln!("Missing required --vocal-b <path>");
+        std::process::exit(1);
+    });
+    let backing_path = parse_arg(args, "--backing");
 
     let req = DuetCoverRequest {
         vocal_a_path,

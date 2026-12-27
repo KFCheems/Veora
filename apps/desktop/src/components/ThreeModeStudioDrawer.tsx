@@ -56,6 +56,8 @@ import type {
   DuetCoverOutcome,
   DuetCoverRequest,
   DuetRoutingMode,
+  AutonomousDuetOutcome,
+  AutonomousDuetRequest,
   CoverArchiveResult,
   LiveVcChunkResult,
   LocalOnnxExecutionProvider,
@@ -284,6 +286,10 @@ export function ThreeModeStudioDrawer({
   const [batchQueueBusy, setBatchQueueBusy] = useState(false);
   const [batchQueueCancelling, setBatchQueueCancelling] = useState(false);
   const [batchQueueOutcome, setBatchQueueOutcome] = useState<BatchCoverQueueOutcome | null>(null);
+  const [duetInputMode, setDuetInputMode] = useState<"auto" | "stems">("auto");
+  const [duetSongPath, setDuetSongPath] = useState("");
+  const [duetCharA, setDuetCharA] = useState("");
+  const [duetCharB, setDuetCharB] = useState("");
   const [duetVocalA, setDuetVocalA] = useState("");
   const [duetVocalB, setDuetVocalB] = useState("");
   const [duetBacking, setDuetBacking] = useState("");
@@ -5088,39 +5094,90 @@ export function ThreeModeStudioDrawer({
             <div className="tm-card">
               <div className="lab-section-title">
                 <Layers size={13} />
-                <span>Mode 3 · 双角色按乐句自动合唱编排 (Duet Phrase Router)</span>
+                <span>Mode 3 · 双角色全自动合唱与乐句编排 (Duet Studio)</span>
+                <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+                  <button
+                    className={`mini-btn ${duetInputMode === "auto" ? "active" : ""}`}
+                    onClick={() => setDuetInputMode("auto")}
+                  >
+                    单曲全自动双人
+                  </button>
+                  <button
+                    className={`mini-btn ${duetInputMode === "stems" ? "active" : ""}`}
+                    onClick={() => setDuetInputMode("stems")}
+                  >
+                    已有双人干声
+                  </button>
+                </div>
               </div>
               <div style={{ fontSize: 11, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-                按乐句呼吸边界与能量自动编排角色 A / B 交替主唱与副歌双声部合唱（等功率交叉淡化 + 立体声声像分离），可选直接叠合伴奏输出 BS.1770-4 合规母带。
+                {duetInputMode === "auto"
+                  ? "单曲原歌 + 两个角色名一键闭环：自动分离伴奏 → 双角色分别寻声转换与自动移调 → 乐句交替/副歌合唱 → BS.1770-4 合规母带。"
+                  : "按乐句呼吸边界与能量自动编排角色 A / B 交替主唱与副歌双声部合唱（等功率交叉淡化 + 立体声声像分离），可选直接叠合伴奏输出 BS.1770-4 合规母带。"}
               </div>
-              <div className="tm-row">
-                <input
-                  className="tm-input"
-                  value={duetVocalA}
-                  onChange={(e) => setDuetVocalA(e.target.value)}
-                  placeholder="角色 A 干声路径 (Lead A .wav)"
-                />
-                <input
-                  className="tm-input"
-                  value={duetVocalB}
-                  onChange={(e) => setDuetVocalB(e.target.value)}
-                  placeholder="角色 B 干声路径 (Lead B .wav)"
-                />
-              </div>
-              <div className="tm-row">
-                <input
-                  className="tm-input"
-                  value={duetBacking}
-                  onChange={(e) => setDuetBacking(e.target.value)}
-                  placeholder="可选伴奏路径 (留空仅输出合唱干声)"
-                />
-                <input
-                  className="tm-input"
-                  value={duetOutDir}
-                  onChange={(e) => setDuetOutDir(e.target.value)}
-                  placeholder="输出目录 (例如 ./outputs/duet)"
-                />
-              </div>
+              {duetInputMode === "auto" ? (
+                <>
+                  <div className="tm-row">
+                    <input
+                      className="tm-input"
+                      value={duetSongPath}
+                      onChange={(e) => setDuetSongPath(e.target.value)}
+                      placeholder="原曲音频路径 (WAV/FLAC/MP3)"
+                    />
+                    <input
+                      className="tm-input"
+                      value={duetOutDir}
+                      onChange={(e) => setDuetOutDir(e.target.value)}
+                      placeholder="输出目录 (例如 ./outputs/auto_duet)"
+                    />
+                  </div>
+                  <div className="tm-row">
+                    <input
+                      className="tm-input"
+                      value={duetCharA}
+                      onChange={(e) => setDuetCharA(e.target.value)}
+                      placeholder="角色 A 名称/别名 (如 弦卷心)"
+                    />
+                    <input
+                      className="tm-input"
+                      value={duetCharB}
+                      onChange={(e) => setDuetCharB(e.target.value)}
+                      placeholder="角色 B 名称/别名 (如 初音未来)"
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="tm-row">
+                    <input
+                      className="tm-input"
+                      value={duetVocalA}
+                      onChange={(e) => setDuetVocalA(e.target.value)}
+                      placeholder="角色 A 干声路径 (Lead A .wav)"
+                    />
+                    <input
+                      className="tm-input"
+                      value={duetVocalB}
+                      onChange={(e) => setDuetVocalB(e.target.value)}
+                      placeholder="角色 B 干声路径 (Lead B .wav)"
+                    />
+                  </div>
+                  <div className="tm-row">
+                    <input
+                      className="tm-input"
+                      value={duetBacking}
+                      onChange={(e) => setDuetBacking(e.target.value)}
+                      placeholder="可选伴奏路径 (留空仅输出合唱干声)"
+                    />
+                    <input
+                      className="tm-input"
+                      value={duetOutDir}
+                      onChange={(e) => setDuetOutDir(e.target.value)}
+                      placeholder="输出目录 (例如 ./outputs/duet)"
+                    />
+                  </div>
+                </>
+              )}
               <div className="tm-row" style={{ gap: 8, flexWrap: "wrap" }}>
                 <select
                   className="tm-input"
@@ -5145,33 +5202,63 @@ export function ThreeModeStudioDrawer({
                 </label>
                 <button
                   className="cta-cyan"
-                  disabled={duetBusy || !duetVocalA.trim() || !duetVocalB.trim()}
+                  disabled={
+                    duetBusy ||
+                    (duetInputMode === "auto"
+                      ? !duetSongPath.trim() || !duetCharA.trim() || !duetCharB.trim()
+                      : !duetVocalA.trim() || !duetVocalB.trim())
+                  }
                   onClick={async () => {
                     setDuetBusy(true);
                     try {
-                      const req: DuetCoverRequest = {
-                        vocal_a_path: duetVocalA.trim(),
-                        vocal_b_path: duetVocalB.trim(),
-                        backing_path: duetBacking.trim() || null,
-                        output_dir: duetOutDir.trim() || "./outputs/duet",
-                        mode: duetMode,
-                        duet_pan_width: duetPanWidth,
-                        master_preset: "spotify",
-                        master_format: "flac24",
-                      };
-                      const res = await invoke<DuetCoverOutcome>("execute_duet_cover_cmd", { request: req });
-                      setDuetOutcome(res);
-                      onToast(
-                        `双人合唱编排完成：${res.plan.segments.length} 乐句 (A ${res.plan.lead_a_sec.toFixed(1)}s / B ${res.plan.lead_b_sec.toFixed(1)}s / 合唱 ${res.plan.both_duet_sec.toFixed(1)}s)`
-                      );
+                      if (duetInputMode === "auto") {
+                        const req: AutonomousDuetRequest = {
+                          song_audio_path: duetSongPath.trim(),
+                          character_a: duetCharA.trim(),
+                          character_b: duetCharB.trim(),
+                          output_dir: duetOutDir.trim() || "./outputs/auto_duet",
+                          mode: duetMode,
+                          duet_pan_width: duetPanWidth,
+                          master_preset: "spotify",
+                          master_format: "flac24",
+                          allow_online_lookup: allowOnline,
+                        };
+                        const res = await invoke<AutonomousDuetOutcome>(
+                          "execute_autonomous_duet_cmd",
+                          { request: req }
+                        );
+                        setDuetOutcome({
+                          ...res.duet,
+                          warnings: res.warnings,
+                        });
+                        onToast(
+                          `全自动双人合唱完成 (${res.character_a} + ${res.character_b})：${res.duet.plan.segments.length} 乐句`
+                        );
+                      } else {
+                        const req: DuetCoverRequest = {
+                          vocal_a_path: duetVocalA.trim(),
+                          vocal_b_path: duetVocalB.trim(),
+                          backing_path: duetBacking.trim() || null,
+                          output_dir: duetOutDir.trim() || "./outputs/duet",
+                          mode: duetMode,
+                          duet_pan_width: duetPanWidth,
+                          master_preset: "spotify",
+                          master_format: "flac24",
+                        };
+                        const res = await invoke<DuetCoverOutcome>("execute_duet_cover_cmd", { request: req });
+                        setDuetOutcome(res);
+                        onToast(
+                          `双人合唱编排完成：${res.plan.segments.length} 乐句 (A ${res.plan.lead_a_sec.toFixed(1)}s / B ${res.plan.lead_b_sec.toFixed(1)}s / 合唱 ${res.plan.both_duet_sec.toFixed(1)}s)`
+                        );
+                      }
                     } catch (err) {
-                      onToast(`双人合唱编排失败：${String(err)}`);
+                      onToast(`双人合唱失败：${String(err)}`);
                     } finally {
                       setDuetBusy(false);
                     }
                   }}
                 >
-                  {duetBusy ? "编排合成中..." : "生成双人合唱"}
+                  {duetBusy ? "双人合唱合成中..." : duetInputMode === "auto" ? "一键全自动双人合唱" : "生成双人合唱"}
                 </button>
               </div>
               {duetOutcome && (

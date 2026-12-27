@@ -140,6 +140,7 @@ pub fn run() {
             commands::reset_live_vc_session_cmd,
             commands::export_cover_archive_cmd,
             commands::execute_duet_cover_cmd,
+            commands::execute_autonomous_duet_cmd,
             commands::export_master_with_preset,
             commands::remix_vocal_with_backing,
             commands::load_studio_session_snapshot,

@@ -3736,6 +3736,271 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
     })
 }
 
+/// Request for the Mode 3 one-click autonomous two-character duet pipeline:
+/// takes a single source song + two character names, runs the 3-tier Voice Hunter
+/// Waterfall & vocal conversion for each character (with automatic vocal-range
+/// transposition when omitted), routes vocal phrases across A / B / BothDuet,
+/// and exports a BS.1770-4 mastered duet mix.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousDuetRequest {
+    pub song_audio_path: String,
+    pub character_a: String,
+    pub character_b: String,
+    #[serde(default)]
+    pub song_title: Option<String>,
+    pub output_dir: String,
+    #[serde(default)]
+    pub transpose_a: Option<i8>,
+    #[serde(default)]
+    pub transpose_b: Option<i8>,
+    #[serde(default)]
+    pub mode: DuetRoutingMode,
+    #[serde(default = "default_duet_chorus_rank")]
+    pub chorus_rank_threshold: f32,
+    #[serde(default = "default_duet_pan_width")]
+    pub duet_pan_width: f32,
+    #[serde(default)]
+    pub balance_b_db: f32,
+    #[serde(default = "default_duet_crossfade_ms")]
+    pub crossfade_ms: f32,
+    #[serde(default)]
+    pub master_preset: Option<LoudnessPreset>,
+    #[serde(default)]
+    pub master_format: Option<ExportBitDepth>,
+    #[serde(default)]
+    pub allow_online_lookup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousDuetOutcome {
+    pub character_a: String,
+    pub character_b: String,
+    pub cover_a: AutonomousCoverOutcome,
+    pub cover_b: AutonomousCoverOutcome,
+    pub duet: DuetCoverOutcome,
+    pub warnings: Vec<String>,
+}
+
+fn build_duet_character_prompt(character: &str, song_title: &str, transpose: Option<i8>) -> String {
+    match transpose {
+        Some(st) if st > 0 => format!("让{character}唱《{song_title}》，升{st}半音"),
+        Some(st) if st < 0 => format!("让{character}唱《{song_title}》，降{}半音", st.unsigned_abs()),
+        _ => format!("让{character}唱《{song_title}》"),
+    }
+}
+
+/// Convenience wrapper for [`execute_autonomous_duet_with_progress`] without a progress callback.
+pub fn execute_autonomous_duet(
+    req: &AutonomousDuetRequest,
+    data_dir: &Path,
+) -> Result<AutonomousDuetOutcome, CoreError> {
+    execute_autonomous_duet_with_progress(req, data_dir, |_| {})
+}
+
+/// Execute the Mode 3 autonomous one-click two-character duet pipeline end-to-end.
+pub fn execute_autonomous_duet_with_progress<F>(
+    req: &AutonomousDuetRequest,
+    data_dir: &Path,
+    mut on_progress: F,
+) -> Result<AutonomousDuetOutcome, CoreError>
+where
+    F: FnMut(&AutonomousProgressEvent),
+{
+    let char_a = req.character_a.trim();
+    let char_b = req.character_b.trim();
+    if char_a.is_empty() || char_b.is_empty() {
+        return Err(CoreError::Other(
+            "Both character_a and character_b must be non-empty".to_string(),
+        ));
+    }
+    let song_path = Path::new(req.song_audio_path.trim());
+    if !song_path.is_file() {
+        return Err(CoreError::Other(format!(
+            "source song audio file not found: '{}'",
+            req.song_audio_path
+        )));
+    }
+    let out_dir = PathBuf::from(req.output_dir.trim());
+    if req.output_dir.trim().is_empty() {
+        return Err(CoreError::Other("output_dir must not be empty".to_string()));
+    }
+    fs::create_dir_all(&out_dir)?;
+
+    let song_title = req
+        .song_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            song_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("DuetSong")
+                .to_string()
+        });
+
+    let dir_a = out_dir.join(format!("char_a_{}", sanitize_slug(char_a)));
+    let dir_b = out_dir.join(format!("char_b_{}", sanitize_slug(char_b)));
+    let dir_final = out_dir.join("duet_final");
+
+    on_progress(&AutonomousProgressEvent {
+        mode: "mode3_autonomous_duet".to_string(),
+        stage: "duet_char_a".to_string(),
+        status: "running".to_string(),
+        progress: 0.05,
+        detail: format!("Character A ({char_a}): running autonomous voice hunt & conversion"),
+        elapsed_ms: 0,
+    });
+
+    let cover_a_req = AutonomousCoverRequest {
+        prompt: build_duet_character_prompt(char_a, &song_title, req.transpose_a),
+        song_audio_path: req.song_audio_path.clone(),
+        output_dir: dir_a.to_string_lossy().into_owned(),
+        character_override: Some(char_a.to_string()),
+        song_override: Some(song_title.clone()),
+        reference_clip_path: None,
+        raw_source_paths: Vec::new(),
+        allow_online_lookup: req.allow_online_lookup,
+        allow_public_sourcing: false,
+        sourcing_config: None,
+        allow_auto_train: false,
+        train_epochs: None,
+        train_poll_interval_ms: None,
+        train_max_wait_secs: None,
+        pre_dereverb: false,
+        run_post_qc: false,
+        harmony_mode: StudioHarmonyMode::Off,
+        harmony_gain_db: -9.0,
+        breath_control: 0.0,
+        comp_amount: 0.35,
+    };
+    let cover_a = execute_autonomous_cover_with_progress(&cover_a_req, data_dir, |ev| {
+        on_progress(&AutonomousProgressEvent {
+            mode: "mode3_autonomous_duet".to_string(),
+            stage: format!("char_a:{}", ev.stage),
+            status: ev.status.clone(),
+            progress: (0.05 + ev.progress * 0.38).clamp(0.0, 1.0),
+            detail: format!("[A:{char_a}] {}", ev.detail),
+            elapsed_ms: ev.elapsed_ms,
+        });
+    })?;
+    let vocal_a_path = cover_a.converted_vocal_path.clone().ok_or_else(|| {
+        CoreError::Other(format!(
+            "Character A ('{char_a}') did not produce a converted vocal stem (completed={}, warnings={:?})",
+            cover_a.completed, cover_a.warnings
+        ))
+    })?;
+
+    on_progress(&AutonomousProgressEvent {
+        mode: "mode3_autonomous_duet".to_string(),
+        stage: "duet_char_b".to_string(),
+        status: "running".to_string(),
+        progress: 0.45,
+        detail: format!("Character B ({char_b}): running autonomous voice hunt & conversion"),
+        elapsed_ms: 0,
+    });
+
+    let cover_b_req = AutonomousCoverRequest {
+        prompt: build_duet_character_prompt(char_b, &song_title, req.transpose_b),
+        song_audio_path: req.song_audio_path.clone(),
+        output_dir: dir_b.to_string_lossy().into_owned(),
+        character_override: Some(char_b.to_string()),
+        song_override: Some(song_title),
+        reference_clip_path: None,
+        raw_source_paths: Vec::new(),
+        allow_online_lookup: req.allow_online_lookup,
+        allow_public_sourcing: false,
+        sourcing_config: None,
+        allow_auto_train: false,
+        train_epochs: None,
+        train_poll_interval_ms: None,
+        train_max_wait_secs: None,
+        pre_dereverb: false,
+        run_post_qc: false,
+        harmony_mode: StudioHarmonyMode::Off,
+        harmony_gain_db: -9.0,
+        breath_control: 0.0,
+        comp_amount: 0.35,
+    };
+    let cover_b = execute_autonomous_cover_with_progress(&cover_b_req, data_dir, |ev| {
+        on_progress(&AutonomousProgressEvent {
+            mode: "mode3_autonomous_duet".to_string(),
+            stage: format!("char_b:{}", ev.stage),
+            status: ev.status.clone(),
+            progress: (0.45 + ev.progress * 0.38).clamp(0.0, 1.0),
+            detail: format!("[B:{char_b}] {}", ev.detail),
+            elapsed_ms: ev.elapsed_ms,
+        });
+    })?;
+    let vocal_b_path = cover_b.converted_vocal_path.clone().ok_or_else(|| {
+        CoreError::Other(format!(
+            "Character B ('{char_b}') did not produce a converted vocal stem (completed={}, warnings={:?})",
+            cover_b.completed, cover_b.warnings
+        ))
+    })?;
+
+    on_progress(&AutonomousProgressEvent {
+        mode: "mode3_autonomous_duet".to_string(),
+        stage: "duet_phrase_compose".to_string(),
+        status: "running".to_string(),
+        progress: 0.85,
+        detail: format!("Composing phrase-routed duet ({char_a} + {char_b}) & BS.1770-4 master"),
+        elapsed_ms: 0,
+    });
+
+    let backing_path = cover_a
+        .backing_stem_path
+        .clone()
+        .or_else(|| cover_b.backing_stem_path.clone());
+    let duet = execute_duet_cover_file(&DuetCoverRequest {
+        vocal_a_path,
+        vocal_b_path,
+        backing_path,
+        output_dir: dir_final.to_string_lossy().into_owned(),
+        mode: req.mode,
+        chorus_rank_threshold: req.chorus_rank_threshold,
+        duet_pan_width: req.duet_pan_width,
+        balance_b_db: req.balance_b_db,
+        crossfade_ms: req.crossfade_ms,
+        master_preset: Some(req.master_preset.unwrap_or(LoudnessPreset::Spotify)),
+        master_format: Some(req.master_format.unwrap_or(ExportBitDepth::Flac24)),
+    })?;
+
+    let mut warnings = Vec::new();
+    for w in &cover_a.warnings {
+        warnings.push(format!("[A:{char_a}] {w}"));
+    }
+    for w in &cover_b.warnings {
+        warnings.push(format!("[B:{char_b}] {w}"));
+    }
+    warnings.extend(duet.warnings.clone());
+
+    on_progress(&AutonomousProgressEvent {
+        mode: "mode3_autonomous_duet".to_string(),
+        stage: "duet_phrase_compose".to_string(),
+        status: "completed".to_string(),
+        progress: 1.0,
+        detail: format!(
+            "Autonomous duet ready: {} phrases (A {:.1}s / B {:.1}s / Both {:.1}s)",
+            duet.plan.segments.len(),
+            duet.plan.lead_a_sec,
+            duet.plan.lead_b_sec,
+            duet.plan.both_duet_sec
+        ),
+        elapsed_ms: 0,
+    });
+
+    Ok(AutonomousDuetOutcome {
+        character_a: char_a.to_string(),
+        character_b: char_b.to_string(),
+        cover_a,
+        cover_b,
+        duet,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5284,5 +5549,128 @@ exit /b 0\r\n",
         assert_eq!(out.num_frames(), n);
         assert!(out.channels[0].iter().all(|s| s.is_finite()));
         assert!(out.channels[1].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn autonomous_duet_closes_full_single_song_two_character_loop() {
+        let tmp = std::env::temp_dir().join(format!("veora_auto_duet_{}", Uuid::new_v4()));
+        for name in ["Kokoro_Studio_48k", "Miku_Studio_48k"] {
+            let char_dir = tmp.join("models/characters").join(name);
+            fs::create_dir_all(&char_dir).unwrap();
+            fs::write(char_dir.join(format!("{name}.pth")), b"dummy_pth").unwrap();
+            fs::write(char_dir.join(format!("{name}.index")), b"dummy_idx").unwrap();
+        }
+        let song_wav = tmp.join("duet_song.wav");
+        write_test_sine_wav(&song_wav, 330.0, 2.0);
+
+        let (base_url, _seen) =
+            spawn_mock_studio_node(tmp.join("unused.pth"), tmp.join("unused.index"));
+        let cfg = NeuralNodeConfig {
+            endpoint_url: base_url,
+            api_token: None,
+            timeout_secs: 15,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&tmp).unwrap();
+
+        let mut progress_vals = Vec::new();
+        let outcome = execute_autonomous_duet_with_progress(
+            &AutonomousDuetRequest {
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                character_a: "Kokoro".into(),
+                character_b: "Miku".into(),
+                song_title: Some("Starlight".into()),
+                output_dir: tmp.join("duet_out").to_string_lossy().into_owned(),
+                transpose_a: Some(2),
+                transpose_b: Some(-1),
+                mode: DuetRoutingMode::AlternatingPhrases,
+                chorus_rank_threshold: 0.70,
+                duet_pan_width: 0.35,
+                balance_b_db: 0.0,
+                crossfade_ms: 45.0,
+                master_preset: Some(LoudnessPreset::Spotify),
+                master_format: Some(ExportBitDepth::Flac24),
+                allow_online_lookup: false,
+            },
+            &tmp,
+            |ev| progress_vals.push(ev.progress),
+        )
+        .unwrap();
+
+        assert!(outcome.cover_a.completed);
+        assert!(outcome.cover_b.completed);
+        assert_eq!(outcome.cover_a.executed_tier, HuntTier::L1LocalVaultHit);
+        assert_eq!(outcome.cover_b.executed_tier, HuntTier::L1LocalVaultHit);
+        assert!(Path::new(&outcome.duet.duet_vocal_path).is_file());
+        assert!(Path::new(outcome.duet.master_mix_path.as_deref().unwrap()).is_file());
+        assert!(outcome.duet.master_qc.is_some());
+        assert!(outcome.warnings.is_empty(), "strict studio duet should have 0 warnings: {:?}", outcome.warnings);
+        assert!(progress_vals.len() >= 4);
+        assert_eq!(*progress_vals.last().unwrap(), 1.0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn autonomous_duet_enforces_strict_studio_and_rejects_empty_characters() {
+        let tmp = std::env::temp_dir().join(format!("veora_auto_duet_err_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let song_wav = tmp.join("song.wav");
+        write_test_sine_wav(&song_wav, 261.63, 1.0);
+
+        // 1) Empty character name rejected immediately
+        let empty_err = execute_autonomous_duet(
+            &AutonomousDuetRequest {
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                character_a: "  ".into(),
+                character_b: "Miku".into(),
+                song_title: None,
+                output_dir: tmp.join("out_empty").to_string_lossy().into_owned(),
+                transpose_a: None,
+                transpose_b: None,
+                mode: DuetRoutingMode::AlternatingPhrases,
+                chorus_rank_threshold: 0.70,
+                duet_pan_width: 0.35,
+                balance_b_db: 0.0,
+                crossfade_ms: 45.0,
+                master_preset: None,
+                master_format: None,
+                allow_online_lookup: false,
+            },
+            &tmp,
+        );
+        assert!(empty_err.is_err());
+
+        // 2) Offline neural node under StrictStudio must fail closed cleanly (no silent DSP cover)
+        let cfg = NeuralNodeConfig {
+            endpoint_url: "http://127.0.0.1:9".into(),
+            api_token: None,
+            timeout_secs: 2,
+            fallback_policy: FallbackPolicy::StrictStudio,
+        };
+        cfg.save(&tmp).unwrap();
+        let strict_err = execute_autonomous_duet(
+            &AutonomousDuetRequest {
+                song_audio_path: song_wav.to_string_lossy().into_owned(),
+                character_a: "Kokoro".into(),
+                character_b: "Miku".into(),
+                song_title: None,
+                output_dir: tmp.join("out_strict").to_string_lossy().into_owned(),
+                transpose_a: None,
+                transpose_b: None,
+                mode: DuetRoutingMode::AlternatingPhrases,
+                chorus_rank_threshold: 0.70,
+                duet_pan_width: 0.35,
+                balance_b_db: 0.0,
+                crossfade_ms: 45.0,
+                master_preset: None,
+                master_format: None,
+                allow_online_lookup: false,
+            },
+            &tmp,
+        );
+        assert!(strict_err.is_err(), "StrictStudio with offline node must fail closed");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

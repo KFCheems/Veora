@@ -1506,6 +1506,23 @@ pub async fn execute_duet_cover_cmd(
 }
 
 #[tauri::command]
+pub async fn execute_autonomous_duet_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: veora_core::AutonomousDuetRequest,
+) -> Result<veora_core::AutonomousDuetOutcome, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        veora_core::execute_autonomous_duet_with_progress(&request, &data_dir, |ev| {
+            let _ = app.emit("veora://studio-progress", ev);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn export_master_with_preset(
     request: MasterExportRequest,
 ) -> Result<MasterExportResult, String> {
