@@ -141,6 +141,7 @@ export function ThreeModeStudioDrawer({
   const [remixPresenceDb, setRemixPresenceDb] = useState(0);
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
+  const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
   const [remixBusy, setRemixBusy] = useState(false);
   const [remixResult, setRemixResult] = useState<VocalBackingRemixResult | null>(null);
   const [capsulePath, setCapsulePath] = useState("");
@@ -1590,6 +1591,8 @@ export function ThreeModeStudioDrawer({
           target_sample_rate: null,
           reference_match_path: remixRefTonePath.trim() ? remixRefTonePath.trim() : null,
           reference_match_strength: remixRefToneStrength,
+          timing_reference_vocal_path: remixAlignRefVocalPath.trim() ? remixAlignRefVocalPath.trim() : null,
+          timing_max_shift_ms: 40.0,
         },
       });
       setRemixResult(res);
@@ -3987,6 +3990,16 @@ export function ThreeModeStudioDrawer({
                             />
                           </label>
                         )}
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选原干声路径：乐句级 GCC-PHAT 微对齐（±40 ms 安全限幅，修复抢拍/拖拍）">
+                          对齐干声
+                          <input
+                            className="veora-input"
+                            style={{ width: 130, fontSize: 10, padding: "2px 6px" }}
+                            value={remixAlignRefVocalPath}
+                            onChange={(e) => setRemixAlignRefVocalPath(e.target.value)}
+                            placeholder="原干声路径（可选）"
+                          />
+                        </label>
                         <button className="cta-cyan" onClick={runMode1BackingRemix} disabled={remixBusy}>
                           <Download size={11} /> {remixBusy ? "重混母带中..." : `一键重混导出 (${masterFormat.toUpperCase()})`}
                         </button>
@@ -3997,6 +4010,7 @@ export function ThreeModeStudioDrawer({
                           {remixResult.harmony_report ? ` · 和声 ${remixResult.harmony_report.detected_scale} (${remixResult.harmony_report.harmony_gain_db >= 0 ? "+" : ""}${remixResult.harmony_report.harmony_gain_db.toFixed(1)} dB)` : ""}
                           {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
                           {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
+                          {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
                           {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                         </div>
                       )}

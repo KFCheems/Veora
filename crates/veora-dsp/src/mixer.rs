@@ -4,6 +4,10 @@ use std::path::Path;
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde::{Deserialize, Serialize};
 
+use crate::alignment::{
+    micro_align_vocal_phrases_in_place, PhraseAlignmentReport,
+    PHRASE_MICRO_ALIGN_DEFAULT_MAX_SHIFT_MS,
+};
 use crate::codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
 use crate::dynamics::{
     DeEsserParams, PocketDuckerParams, SidechainPocketDucker, SplitBandDeEsser, VocalCompressor,
@@ -1469,6 +1473,10 @@ pub fn generate_studio_harmony_stem(
     ))
 }
 
+fn default_timing_align_max_ms() -> f32 {
+    PHRASE_MICRO_ALIGN_DEFAULT_MAX_SHIFT_MS
+}
+
 /// Request to remix a surgically patched vocal stem with its original backing track and export a
 /// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1519,6 +1527,12 @@ pub struct VocalBackingRemixRequest {
     /// Spectral balance match strength (`0.0..=1.0`, default `0.65`, ignored when `reference_match_path` is `None`).
     #[serde(default = "default_spectral_match_strength")]
     pub reference_match_strength: f32,
+    /// Optional original dry vocal track for phrase-level GCC-PHAT micro-alignment (±40 ms safety clamp).
+    #[serde(default)]
+    pub timing_reference_vocal_path: Option<String>,
+    /// Maximum per-phrase timing shift in ms (`0.0..=40.0`, default `40.0`).
+    #[serde(default = "default_timing_align_max_ms")]
+    pub timing_max_shift_ms: f32,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -1544,6 +1558,8 @@ pub struct VocalBackingRemixResult {
     pub expression_report: Option<VocalExpressionReport>,
     #[serde(default)]
     pub spectral_match: Option<SpectralMatchReport>,
+    #[serde(default)]
+    pub timing_alignment: Option<PhraseAlignmentReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -1600,6 +1616,32 @@ pub fn remix_vocal_with_backing_file(
     let frames = vocal_stereo.num_frames().max(backing_stereo.num_frames());
     vocal_stereo.resize_frames(frames);
     backing_stereo.resize_frames(frames);
+
+    // Optional phrase-level timing micro-alignment against original dry vocal (±40 ms clamp).
+    let timing_alignment = if let Some(ref_path) = req
+        .timing_reference_vocal_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if req.timing_max_shift_ms.is_finite() && req.timing_max_shift_ms >= 0.35 {
+            let mut ref_vocal = decode_audio_file(Path::new(ref_path))?;
+            if ref_vocal.sample_rate != target_sr {
+                ref_vocal = resample_buffer(&ref_vocal, target_sr)?;
+            }
+            let rep = micro_align_vocal_phrases_in_place(
+                &ref_vocal,
+                &mut vocal_stereo,
+                req.timing_max_shift_ms,
+            );
+            drop(ref_vocal);
+            Some(rep)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let vocal_gain_db = if req.vocal_gain_db.is_finite() {
         req.vocal_gain_db.clamp(-18.0, 18.0)
@@ -1726,6 +1768,7 @@ pub fn remix_vocal_with_backing_file(
         harmony_report,
         expression_report: Some(expression_report),
         spectral_match,
+        timing_alignment,
         qc,
     })
 }
@@ -2194,6 +2237,8 @@ mod tests {
             target_sample_rate: Some(48_000),
             reference_match_path: None,
             reference_match_strength: 0.65,
+            timing_reference_vocal_path: None,
+            timing_max_shift_ms: 40.0,
         })
         .unwrap();
 
@@ -2247,6 +2292,8 @@ mod tests {
             target_sample_rate: Some(48_000),
             reference_match_path: None,
             reference_match_strength: f32::INFINITY,
+            timing_reference_vocal_path: None,
+            timing_max_shift_ms: f32::NAN,
         })
         .unwrap();
 
@@ -2359,6 +2406,8 @@ mod tests {
             target_sample_rate: Some(48_000),
             reference_match_path: None,
             reference_match_strength: 0.65,
+            timing_reference_vocal_path: None,
+            timing_max_shift_ms: 40.0,
         })
         .unwrap();
 
@@ -2482,6 +2531,8 @@ mod tests {
             target_sample_rate: Some(48_000),
             reference_match_path: None,
             reference_match_strength: 0.65,
+            timing_reference_vocal_path: None,
+            timing_max_shift_ms: 40.0,
         })
         .unwrap();
 

@@ -1097,6 +1097,24 @@ export interface MasterExportResult {
   qc: MasteringQcReport;
 }
 
+export interface PhraseTimingShift {
+  phrase_id: number;
+  start_sec: number;
+  end_sec: number;
+  detected_lag_ms: number;
+  applied_shift_ms: number;
+  confidence: number;
+}
+
+export interface PhraseAlignmentReport {
+  max_shift_ms: number;
+  total_phrases: number;
+  aligned_phrases: number;
+  mean_abs_shift_ms: number;
+  max_abs_shift_ms: number;
+  phrases: PhraseTimingShift[];
+}
+
 export interface VocalBackingRemixResult {
   output_path: string;
   format: ExportBitDepth;
@@ -1113,6 +1131,7 @@ export interface VocalBackingRemixResult {
   harmony_report?: StudioHarmonyReport | null;
   expression_report?: VocalExpressionReport | null;
   spectral_match?: SpectralMatchReport | null;
+  timing_alignment?: PhraseAlignmentReport | null;
   qc: MasteringQcReport;
 }
 

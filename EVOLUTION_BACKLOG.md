@@ -71,6 +71,6 @@
 - [x] **[Mode 3 Autonomous One-Click Duet Pipeline] 一句话双角色全自动寻声合唱闭环**：扩展 `veora-core::hunter`、CLI 与 Mode 3 面板，支持单曲原歌 + 双角色名一键自动分离伴奏→双角色分别寻声/转换与自动移调→乐句编排合唱→BS.1770-4 母带重混。 — Round 59
 - [x] **[Mode 1/3 Reference Track Tone & Spectral Balance Matcher] 参考曲目频谱均衡与母带音色匹配**：在 `veora-dsp::mixer` 与 Mode 1/3 混音导出中接入可选参考音频 1/3 倍频程平滑频谱包络匹配（温和 ±4 dB 安全限幅），提升人声与伴奏融合度。 — Round 61
 - [x] **[Red-Team / Prune] Round 60 红队压测与瘦身剪枝轮**：审查近重复切片去重复杂度与边界、全自动双角色编排内存峰值及频谱匹配相位安全，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 60
-- [ ] **[Mode 1/3 Vocal Timing & Phrase Micro-Alignment] 翻唱干声乐句起始点微对齐校准**：在 `veora-dsp::alignment` 与 Mode 1/3 混音链路中接入基于 GCC-PHAT 乐句级局部时延估计（±40 ms 安全限幅 + Hann 无缝拼接），自动校正神经翻唱后偶发的局部抢拍/拖拍漂移。
+- [x] **[Mode 1/3 Vocal Timing & Phrase Micro-Alignment] 翻唱干声乐句起始点微对齐校准**：在 `veora-dsp::alignment` 与 Mode 1/3 混音链路中接入基于 GCC-PHAT 乐句级局部时延估计（±40 ms 安全限幅 + Hann 无缝拼接），自动校正神经翻唱后偶发的局部抢拍/拖拍漂移。 — Round 62
 - [ ] **[Mode 2/3 Multi-Speaker Cluster Selector] 多人混音/对话素材多声纹簇自动发现与一键切换**：扩展 `veora-dsp::purity` 与 `veora-core::dataset`，从多人视频/合唱素材中自动识别 Top-K 主导声纹簇并允许一键指定保留簇，无需手工剪辑即可提纯目标角色。
 - [ ] **[Red-Team / Prune] Round 64 红队压测与瘦身剪枝轮**：审查参考曲目频谱匹配相位/内存、人声乐句微对齐边界及多说话人声纹簇复杂度，复测全链路 RTF/RSS 与死代码零容忍审计。

@@ -3721,6 +3721,8 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 target_sample_rate: None,
                 reference_match_path: None,
                 reference_match_strength: 0.65,
+                timing_reference_vocal_path: None,
+                timing_max_shift_ms: 40.0,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {

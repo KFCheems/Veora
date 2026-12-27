@@ -68,7 +68,7 @@ USAGE:
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
   veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--ref-tone <ref.wav>] [--ref-strength 0.65] [--json]
-  veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--ref-tone <ref.wav>] [--ref-strength 0.65] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
+  veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--ref-tone <ref.wav>] [--ref-strength 0.65] [--align-ref-vocal <orig_vocal.wav>] [--align-max-ms 40] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
   veora live-preview --input <mic.wav> --output <out.wav> [--model <voice.onnx|.pth>] [--index <voice.veora_index>] [--ref <clip.wav>] [--semitone 0] [--formant 0] [--index-rate 0.5] [--block-ms 320] [--vad-db -42] [--strict] [--json]
   veora archive --title <name> --output-dir <dir> [--character <name>] [--master <path>] [--vocal <path>] [--backing <path>] [--harmony <path>] [--backend <name>] [--no-zip] [--json]
   veora duet --vocal-a <path> --vocal-b <path> --output-dir <dir> [--backing <path>] [--mode alternating|strict|chorus_both] [--pan-width 0.35] [--balance-db 0] [--crossfade-ms 45] [--chorus-rank 0.70] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
@@ -2246,6 +2246,10 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let reference_match_strength = parse_arg(args, "--ref-strength")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.65);
+    let timing_reference_vocal_path = parse_arg(args, "--align-ref-vocal");
+    let timing_max_shift_ms = parse_arg(args, "--align-max-ms")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(40.0);
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2268,6 +2272,8 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         target_sample_rate,
         reference_match_path,
         reference_match_strength,
+        timing_reference_vocal_path,
+        timing_max_shift_ms,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2298,8 +2304,18 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let align_desc = res
+            .timing_alignment
+            .as_ref()
+            .map(|a| {
+                format!(
+                    " / align {}/{} phrases (max {:.1} ms)",
+                    a.aligned_phrases, a.total_phrases, a.max_abs_shift_ms
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2310,6 +2326,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             res.reverb_wet * 100.0,
             harmony_desc,
             tone_desc,
+            align_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant

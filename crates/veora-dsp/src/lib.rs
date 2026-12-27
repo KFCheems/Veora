@@ -27,7 +27,11 @@ pub mod scene_mixer;
 pub mod spatial;
 pub mod stem_dsp;
 
-pub use alignment::{align_sub_sample_gcc_phat, apply_fractional_shift, AlignmentResult, DelayLine};
+pub use alignment::{
+    align_sub_sample_gcc_phat, apply_fractional_shift, micro_align_vocal_phrases_in_place,
+    AlignmentResult, DelayLine, PhraseAlignmentReport, PhraseTimingShift,
+    PHRASE_MICRO_ALIGN_DEFAULT_MAX_SHIFT_MS, PHRASE_MICRO_ALIGN_HARD_CAP_MS,
+};
 pub use buffer::{AudioBuffer, HygieneReport};
 pub use codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
 pub use constellation::{
