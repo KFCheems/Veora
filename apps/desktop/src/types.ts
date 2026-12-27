@@ -1209,6 +1209,55 @@ export interface CoverArchiveRequest {
   create_zip?: boolean;
 }
 
+export type DuetVoiceRole = "lead_a" | "lead_b" | "both_duet";
+export type DuetRoutingMode =
+  | "alternating_phrases"
+  | "strict_alternate"
+  | "chorus_both";
+
+export interface DuetSegment {
+  index: number;
+  start_sec: number;
+  end_sec: number;
+  role: DuetVoiceRole;
+  rms_db: number;
+  energy_rank: number;
+  is_chorus: boolean;
+}
+
+export interface DuetPhrasePlan {
+  total_duration_sec: number;
+  mode: DuetRoutingMode;
+  chorus_threshold_rank: number;
+  lead_a_sec: number;
+  lead_b_sec: number;
+  both_duet_sec: number;
+  segments: DuetSegment[];
+}
+
+export interface DuetCoverRequest {
+  vocal_a_path: string;
+  vocal_b_path: string;
+  backing_path?: string | null;
+  output_dir: string;
+  mode?: DuetRoutingMode;
+  chorus_rank_threshold?: number;
+  duet_pan_width?: number;
+  balance_b_db?: number;
+  crossfade_ms?: number;
+  master_preset?: LoudnessPreset | null;
+  master_format?: ExportBitDepth | null;
+}
+
+export interface DuetCoverOutcome {
+  plan: DuetPhrasePlan;
+  duet_vocal_path: string;
+  master_mix_path?: string | null;
+  master_qc?: MasteringQcReport | null;
+  vocal_qc: VocalQualityReport;
+  warnings: string[];
+}
+
 export interface CoverArchiveResult {
   slug: string;
   archive_dir: string;

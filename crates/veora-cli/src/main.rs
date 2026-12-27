@@ -7,12 +7,14 @@ use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, clear_local_onnx_session_pool,
     curate_dataset_files_with_node, default_data_dir, diagnose_neural_node,
     download_community_rvc_model, execute_autonomous_cover,
-    execute_batch_cover_queue_with_progress, export_cover_archive_bundle, hunt_voice_waterfall,
+    execute_batch_cover_queue_with_progress, execute_duet_cover_file, export_cover_archive_bundle,
+    hunt_voice_waterfall,
     local_onnx_session_pool_stats, native_simd_profile, poll_neural_train, probe_local_onnx,
     probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
     run_live_vc_preview_file, submit_neural_train, surgical_patch_vocal_buffer_with_node,
     AutonomousCoverRequest, BatchAutoPatchRequest, BatchCoverQueueItem, BatchCoverQueueRequest,
-    CharacterAssetVault, CommunityDownloadRequest, CoverArchiveRequest, ExportRequest,
+    CharacterAssetVault, CommunityDownloadRequest, CoverArchiveRequest, DuetCoverRequest,
+    DuetRoutingMode, ExportRequest,
     FallbackPolicy, LiveVcPreviewConfig, LocalOnnxConfig, LocalOnnxExecutionProvider,
     ModelTier, NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
     PublicSourcingConfig, RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState,
@@ -69,6 +71,7 @@ USAGE:
   veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
   veora live-preview --input <mic.wav> --output <out.wav> [--model <voice.onnx|.pth>] [--index <voice.veora_index>] [--ref <clip.wav>] [--semitone 0] [--formant 0] [--index-rate 0.5] [--block-ms 320] [--vad-db -42] [--strict] [--json]
   veora archive --title <name> --output-dir <dir> [--character <name>] [--master <path>] [--vocal <path>] [--backing <path>] [--harmony <path>] [--backend <name>] [--no-zip] [--json]
+  veora duet --vocal-a <path> --vocal-b <path> --output-dir <dir> [--backing <path>] [--mode alternating|strict|chorus_both] [--pan-width 0.35] [--balance-db 0] [--crossfade-ms 45] [--chorus-rank 0.70] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
   veora produce --song <audio> [--voice <voice.vvoice|vocal.wav>] [OPTIONS]
   veora --version
 
@@ -137,6 +140,7 @@ async fn main() {
         "remix" => run_remix(&args),
         "live-preview" => run_live_preview(&args),
         "archive" => run_archive(&args),
+        "duet" => run_duet(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
         _ => {
@@ -227,6 +231,84 @@ fn run_inspect(args: &[String]) {
     } else {
         eprintln!("Unsupported inspection format '.{ext}' (expected .vvoice or .safetensors)");
         std::process::exit(1);
+    }
+}
+
+fn run_duet(args: &[String]) {
+    let vocal_a_path = parse_arg(args, "--vocal-a").unwrap_or_else(|| {
+        eprintln!("Missing required --vocal-a <path>");
+        std::process::exit(1);
+    });
+    let vocal_b_path = parse_arg(args, "--vocal-b").unwrap_or_else(|| {
+        eprintln!("Missing required --vocal-b <path>");
+        std::process::exit(1);
+    });
+    let output_dir = parse_arg(args, "--output-dir")
+        .unwrap_or_else(|| "./outputs/duet".to_string());
+    let backing_path = parse_arg(args, "--backing");
+    let mode = parse_arg(args, "--mode")
+        .map(|m| DuetRoutingMode::from_name(&m))
+        .unwrap_or_default();
+    let duet_pan_width = parse_arg(args, "--pan-width")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.35);
+    let balance_b_db = parse_arg(args, "--balance-db")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let crossfade_ms = parse_arg(args, "--crossfade-ms")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(45.0);
+    let chorus_rank_threshold = parse_arg(args, "--chorus-rank")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.70);
+    let master_preset = parse_arg(args, "--preset")
+        .map(|p| LoudnessPreset::from_name(&p).unwrap_or(LoudnessPreset::Spotify));
+    let master_format = parse_arg(args, "--format").map(|f| match f.to_ascii_lowercase().as_str() {
+        "wav24" | "int24" => ExportBitDepth::Wav24,
+        "wav32f" | "f32" | "float32" => ExportBitDepth::Wav32f,
+        _ => ExportBitDepth::Flac24,
+    });
+    let as_json = args.iter().any(|a| a == "--json");
+
+    let req = DuetCoverRequest {
+        vocal_a_path,
+        vocal_b_path,
+        backing_path,
+        output_dir,
+        mode,
+        chorus_rank_threshold,
+        duet_pan_width,
+        balance_b_db,
+        crossfade_ms,
+        master_preset,
+        master_format,
+    };
+    let outcome = execute_duet_cover_file(&req).unwrap_or_else(|e| {
+        eprintln!("Duet cover failed: {e}");
+        std::process::exit(1);
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).expect("serialize duet outcome")
+        );
+        return;
+    }
+    println!(
+        "[Veora Duet] {} phrases ({:.1}s) | A={:.1}s B={:.1}s Both={:.1}s | vocal_qc={}/100",
+        outcome.plan.segments.len(),
+        outcome.plan.total_duration_sec,
+        outcome.plan.lead_a_sec,
+        outcome.plan.lead_b_sec,
+        outcome.plan.both_duet_sec,
+        outcome.vocal_qc.health_score
+    );
+    println!("  Duet vocal: {}", outcome.duet_vocal_path);
+    if let Some(ref master) = outcome.master_mix_path {
+        println!("  Master mix: {master}");
+    }
+    for w in &outcome.warnings {
+        println!("  [WARN] {w}");
     }
 }
 

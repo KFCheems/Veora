@@ -28,9 +28,10 @@ use uuid::Uuid;
 use veora_dsp::{
     apply_vocal_expression_in_place, configure_mix_rack_expression, decode_audio_file,
     export_master_audio_file, export_wav, extract_f0_yin_fft, generate_studio_harmony_stem,
-    inspect_vocal_quality, normalize_master_lufs_true_peak, render_master_offline, resample_buffer,
-    separate_stems_dsp, AudioBuffer, CurationConfig, ExportBitDepth, LoudnessPreset,
-    MasterExportRequest, MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport,
+    inspect_vocal_quality, normalize_master_lufs_true_peak, remix_vocal_with_backing_file,
+    render_master_offline, resample_buffer, segment_vocal_phrases, separate_stems_dsp, AudioBuffer,
+    CurationConfig, ExportBitDepth, LoudnessPreset, MasterExportRequest, MasteringQcReport,
+    MixRackParams, StudioHarmonyMode, StudioHarmonyReport, VocalBackingRemixRequest,
     VocalExpressionParams, VocalExpressionReport, VocalQualityReport, WavBitDepth,
     INTERNAL_SAMPLE_RATE,
 };
@@ -3278,6 +3279,454 @@ where
     })
 }
 
+/// Role assigned to a phrase segment in a two-character duet arrangement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuetVoiceRole {
+    LeadA,
+    LeadB,
+    BothDuet,
+}
+
+/// Strategy for routing vocal phrases between two character voices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuetRoutingMode {
+    /// Quiet/verse phrases alternate Lead A / Lead B; high-energy chorus phrases sing `BothDuet`.
+    #[default]
+    AlternatingPhrases,
+    /// Strict A → B → A → B phrase alternation across the entire song.
+    StrictAlternate,
+    /// Lead A sings verses alone; Lead B joins for high-energy chorus sections (`BothDuet`).
+    ChorusBoth,
+}
+
+impl DuetRoutingMode {
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" | "strict_alternate" | "alternate" => Self::StrictAlternate,
+            "chorus" | "chorus_both" | "harmony_chorus" => Self::ChorusBoth,
+            _ => Self::AlternatingPhrases,
+        }
+    }
+}
+
+/// Single routed phrase inside a duet arrangement timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuetSegment {
+    pub index: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub role: DuetVoiceRole,
+    pub rms_db: f32,
+    pub energy_rank: f32,
+    pub is_chorus: bool,
+}
+
+/// Full phrase-level routing plan computed from a guide vocal stem.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuetPhrasePlan {
+    pub total_duration_sec: f64,
+    pub mode: DuetRoutingMode,
+    pub chorus_threshold_rank: f32,
+    pub lead_a_sec: f64,
+    pub lead_b_sec: f64,
+    pub both_duet_sec: f64,
+    pub segments: Vec<DuetSegment>,
+}
+
+/// Request for composing two converted character vocal stems into a single duet track
+/// (and optionally remixing against a backing track with BS.1770-4 mastering QC).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuetCoverRequest {
+    pub vocal_a_path: String,
+    pub vocal_b_path: String,
+    #[serde(default)]
+    pub backing_path: Option<String>,
+    pub output_dir: String,
+    #[serde(default)]
+    pub mode: DuetRoutingMode,
+    /// Energy rank threshold (`0.0..=1.0`, default `0.70`) above which a phrase is marked chorus.
+    #[serde(default = "default_duet_chorus_rank")]
+    pub chorus_rank_threshold: f32,
+    /// Stereo spread during `BothDuet` chorus sections (`0.0` centered .. `0.8` wide).
+    #[serde(default = "default_duet_pan_width")]
+    pub duet_pan_width: f32,
+    /// Gain balance applied to Lead B relative to Lead A in dB (`-12.0..=12.0`).
+    #[serde(default)]
+    pub balance_b_db: f32,
+    /// Equal-power phrase transition crossfade duration in milliseconds (`5.0..=250.0`).
+    #[serde(default = "default_duet_crossfade_ms")]
+    pub crossfade_ms: f32,
+    #[serde(default)]
+    pub master_preset: Option<LoudnessPreset>,
+    #[serde(default)]
+    pub master_format: Option<ExportBitDepth>,
+}
+
+fn default_duet_chorus_rank() -> f32 {
+    0.70
+}
+
+fn default_duet_pan_width() -> f32 {
+    0.35
+}
+
+fn default_duet_crossfade_ms() -> f32 {
+    45.0
+}
+
+/// Result of a duet phrase routing & optional backing remix job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuetCoverOutcome {
+    pub plan: DuetPhrasePlan,
+    pub duet_vocal_path: String,
+    #[serde(default)]
+    pub master_mix_path: Option<String>,
+    #[serde(default)]
+    pub master_qc: Option<MasteringQcReport>,
+    pub vocal_qc: VocalQualityReport,
+    pub warnings: Vec<String>,
+}
+
+fn sanitized_mono_downmix(buf: &AudioBuffer) -> Vec<f32> {
+    let n = buf.num_frames();
+    let chs = buf.channels.len();
+    if n == 0 || chs == 0 {
+        return Vec::new();
+    }
+    let scale = 1.0 / chs as f32;
+    let mut mono = vec![0.0_f32; n];
+    for ch in &buf.channels {
+        for (dst, &s) in mono.iter_mut().zip(ch.iter()) {
+            if s.is_finite() {
+                *dst += s * scale;
+            }
+        }
+    }
+    mono
+}
+
+/// Segment a vocal buffer into contiguous breath-bounded phrases and assign Lead A / Lead B /
+/// BothDuet roles based on phrase intensity rank and the requested `DuetRoutingMode`.
+pub fn plan_duet_phrases(
+    vocal: &AudioBuffer,
+    mode: DuetRoutingMode,
+    chorus_rank_threshold: f32,
+) -> DuetPhrasePlan {
+    let sr = vocal.sample_rate.max(1);
+    let n = vocal.num_frames();
+    let total_duration_sec = n as f64 / sr as f64;
+    let threshold = if chorus_rank_threshold.is_finite() {
+        chorus_rank_threshold.clamp(0.0, 1.0)
+    } else {
+        0.70
+    };
+
+    if n == 0 {
+        return DuetPhrasePlan {
+            total_duration_sec: 0.0,
+            mode,
+            chorus_threshold_rank: threshold,
+            lead_a_sec: 0.0,
+            lead_b_sec: 0.0,
+            both_duet_sec: 0.0,
+            segments: Vec::new(),
+        };
+    }
+
+    let mono = sanitized_mono_downmix(vocal);
+    let hop = (sr / 50).max(1) as usize;
+    let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
+    let phrases = segment_vocal_phrases(&mono, &track.f0_hz, sr, hop);
+
+    let mut segments = Vec::with_capacity(phrases.len());
+    let mut lead_a_sec = 0.0_f64;
+    let mut lead_b_sec = 0.0_f64;
+    let mut both_duet_sec = 0.0_f64;
+    let mut alt_cursor = 0usize;
+
+    for (idx, p) in phrases.into_iter().enumerate() {
+        let dur = (p.end_sec - p.start_sec).max(0.0);
+        let rms = if p.mean_rms.is_finite() {
+            p.mean_rms.max(1e-6)
+        } else {
+            1e-6
+        };
+        let rms_db = (20.0 * rms.log10()).clamp(-96.0, 12.0);
+        let rank = if p.energy_rank.is_finite() {
+            p.energy_rank.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let is_chorus = rank >= threshold && mode != DuetRoutingMode::StrictAlternate;
+
+        let role = match mode {
+            DuetRoutingMode::StrictAlternate => {
+                if idx % 2 == 0 {
+                    DuetVoiceRole::LeadA
+                } else {
+                    DuetVoiceRole::LeadB
+                }
+            }
+            DuetRoutingMode::ChorusBoth => {
+                if is_chorus {
+                    DuetVoiceRole::BothDuet
+                } else {
+                    DuetVoiceRole::LeadA
+                }
+            }
+            DuetRoutingMode::AlternatingPhrases => {
+                if is_chorus {
+                    DuetVoiceRole::BothDuet
+                } else {
+                    let r = if alt_cursor % 2 == 0 {
+                        DuetVoiceRole::LeadA
+                    } else {
+                        DuetVoiceRole::LeadB
+                    };
+                    alt_cursor += 1;
+                    r
+                }
+            }
+        };
+
+        match role {
+            DuetVoiceRole::LeadA => lead_a_sec += dur,
+            DuetVoiceRole::LeadB => lead_b_sec += dur,
+            DuetVoiceRole::BothDuet => both_duet_sec += dur,
+        }
+
+        segments.push(DuetSegment {
+            index: idx,
+            start_sec: (p.start_sec * 1000.0).round() / 1000.0,
+            end_sec: (p.end_sec * 1000.0).round() / 1000.0,
+            role,
+            rms_db: (rms_db * 10.0).round() / 10.0,
+            energy_rank: (rank * 1000.0).round() / 1000.0,
+            is_chorus,
+        });
+    }
+
+    DuetPhrasePlan {
+        total_duration_sec: (total_duration_sec * 1000.0).round() / 1000.0,
+        mode,
+        chorus_threshold_rank: threshold,
+        lead_a_sec: (lead_a_sec * 1000.0).round() / 1000.0,
+        lead_b_sec: (lead_b_sec * 1000.0).round() / 1000.0,
+        both_duet_sec: (both_duet_sec * 1000.0).round() / 1000.0,
+        segments,
+    }
+}
+
+/// Compose two aligned vocal stems into a stereo duet vocal stem according to `DuetPhrasePlan`,
+/// applying equal-power cosine/sine phrase transitions and stereo pan separation on `BothDuet`.
+pub fn compose_duet_vocal_buffer(
+    lead_a: &AudioBuffer,
+    lead_b: &AudioBuffer,
+    plan: &DuetPhrasePlan,
+    duet_pan_width: f32,
+    balance_b_db: f32,
+    crossfade_ms: f32,
+) -> Result<AudioBuffer, CoreError> {
+    let sr = lead_a.sample_rate.max(1);
+    let n = lead_a.num_frames();
+    if n == 0 {
+        return Err(CoreError::Other("lead_a vocal buffer is empty".to_string()));
+    }
+    let aligned_b = if lead_b.sample_rate != sr {
+        resample_buffer(lead_b, sr)?
+    } else {
+        lead_b.clone()
+    };
+
+    let a_st = lead_a.to_stereo();
+    let b_st = aligned_b.to_stereo();
+    let b_len = b_st.num_frames();
+
+    let pan = if duet_pan_width.is_finite() {
+        duet_pan_width.clamp(0.0, 0.85)
+    } else {
+        0.35
+    };
+    let bal_b = if balance_b_db.is_finite() {
+        10.0_f32.powf(balance_b_db.clamp(-12.0, 12.0) / 20.0)
+    } else {
+        1.0
+    };
+    let fade_frames = ((if crossfade_ms.is_finite() {
+        crossfade_ms.clamp(5.0, 250.0)
+    } else {
+        45.0
+    }) * 0.001
+        * sr as f32)
+        .round() as usize;
+
+    // Constant-power pan weights for BothDuet chorus sections (-3 dB headroom trim).
+    let duet_trim = std::f32::consts::FRAC_1_SQRT_2;
+    let angle_a = (0.5 - 0.5 * pan) * std::f32::consts::FRAC_PI_2;
+    let angle_b = (0.5 + 0.5 * pan) * std::f32::consts::FRAC_PI_2;
+    let a_pan_l = angle_a.cos() * std::f32::consts::SQRT_2 * duet_trim;
+    let a_pan_r = angle_a.sin() * std::f32::consts::SQRT_2 * duet_trim;
+    let b_pan_l = angle_b.cos() * std::f32::consts::SQRT_2 * duet_trim * bal_b;
+    let b_pan_r = angle_b.sin() * std::f32::consts::SQRT_2 * duet_trim * bal_b;
+
+    let role_gains = |role: DuetVoiceRole| -> (f32, f32, f32, f32) {
+        match role {
+            DuetVoiceRole::LeadA => (1.0, 1.0, 0.0, 0.0),
+            DuetVoiceRole::LeadB => (0.0, 0.0, bal_b, bal_b),
+            DuetVoiceRole::BothDuet => (a_pan_l, a_pan_r, b_pan_l, b_pan_r),
+        }
+    };
+
+    let mut out_l = vec![0.0_f32; n];
+    let mut out_r = vec![0.0_f32; n];
+
+    let sample_at = |ch: &[f32], i: usize| -> f32 {
+        let v = ch.get(i).copied().unwrap_or(0.0);
+        if v.is_finite() { v } else { 0.0 }
+    };
+
+    if plan.segments.is_empty() {
+        for i in 0..n {
+            out_l[i] = sample_at(&a_st.channels[0], i);
+            out_r[i] = sample_at(&a_st.channels[1], i);
+        }
+        return Ok(AudioBuffer::from_planar(sr, vec![out_l, out_r])?);
+    }
+
+    for (seg_idx, seg) in plan.segments.iter().enumerate() {
+        let start = ((seg.start_sec.max(0.0) * sr as f64).round() as usize).min(n);
+        let end = ((seg.end_sec.max(0.0) * sr as f64).round() as usize).min(n);
+        if end <= start {
+            continue;
+        }
+        let (al, ar, bl, br) = role_gains(seg.role);
+        let prev_gains = if seg_idx > 0 {
+            role_gains(plan.segments[seg_idx - 1].role)
+        } else {
+            (al, ar, bl, br)
+        };
+        let xf = if seg_idx > 0 {
+            fade_frames.min(end - start)
+        } else {
+            0
+        };
+
+        for i in start..end {
+            let t = if xf > 0 && i - start < xf {
+                (i - start) as f32 / xf as f32
+            } else {
+                1.0
+            };
+            // Equal-power fade curve between previous phrase role and current phrase role.
+            let w_in = (t * std::f32::consts::FRAC_PI_2).sin();
+            let w_prev = (t * std::f32::consts::FRAC_PI_2).cos();
+            let gal = prev_gains.0 * w_prev + al * w_in;
+            let gar = prev_gains.1 * w_prev + ar * w_in;
+            let gbl = prev_gains.2 * w_prev + bl * w_in;
+            let gbr = prev_gains.3 * w_prev + br * w_in;
+
+            let a0 = sample_at(&a_st.channels[0], i);
+            let a1 = sample_at(&a_st.channels[1], i);
+            let b0 = if i < b_len {
+                sample_at(&b_st.channels[0], i)
+            } else {
+                0.0
+            };
+            let b1 = if i < b_len {
+                sample_at(&b_st.channels[1], i)
+            } else {
+                0.0
+            };
+            out_l[i] = (a0 * gal + b0 * gbl).clamp(-1.0, 1.0);
+            out_r[i] = (a1 * gar + b1 * gbr).clamp(-1.0, 1.0);
+        }
+    }
+
+    Ok(AudioBuffer::from_planar(sr, vec![out_l, out_r])?)
+}
+
+/// Execute file-to-file duet phrase routing across two converted character vocal stems,
+/// writing `duet_vocal.wav` and optionally remixing against a backing track with verified
+/// BS.1770-4 mastering QC.
+pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcome, CoreError> {
+    let lead_a = decode_audio_file(Path::new(&req.vocal_a_path))?;
+    let lead_b = decode_audio_file(Path::new(&req.vocal_b_path))?;
+    let mut warnings = Vec::new();
+    let sr = lead_a.sample_rate;
+    let dur_a = lead_a.num_frames() as f64 / sr.max(1) as f64;
+    let dur_b = lead_b.num_frames() as f64 / lead_b.sample_rate.max(1) as f64;
+    if (dur_a - dur_b).abs() > 0.25 {
+        warnings.push(format!(
+            "Vocal A ({dur_a:.2}s) and Vocal B ({dur_b:.2}s) durations differ by {:.2}s; output follows Vocal A length.",
+            (dur_a - dur_b).abs()
+        ));
+    }
+
+    let plan = plan_duet_phrases(&lead_a, req.mode, req.chorus_rank_threshold);
+    let duet_buf = compose_duet_vocal_buffer(
+        &lead_a,
+        &lead_b,
+        &plan,
+        req.duet_pan_width,
+        req.balance_b_db,
+        req.crossfade_ms,
+    )?;
+
+    let out_dir = PathBuf::from(&req.output_dir);
+    fs::create_dir_all(&out_dir)?;
+    let duet_vocal_path = out_dir.join("duet_vocal.wav");
+    export_wav(&duet_buf, &duet_vocal_path, WavBitDepth::Int24, sr)?;
+    let vocal_qc = inspect_vocal_quality(&duet_buf);
+
+    let (master_mix_path, master_qc) = if let Some(ref backing) = req.backing_path {
+        let backing_trimmed = backing.trim();
+        if !backing_trimmed.is_empty() {
+            let preset = req.master_preset.unwrap_or(LoudnessPreset::Spotify);
+            let format = req.master_format.unwrap_or(ExportBitDepth::Flac24);
+            let ext = match format {
+                ExportBitDepth::Flac24 => "flac",
+                ExportBitDepth::Wav24 | ExportBitDepth::Wav32f => "wav",
+            };
+            let master_out = out_dir.join(format!("duet_master.{ext}"));
+            let remix = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+                vocal_path: duet_vocal_path.to_string_lossy().into_owned(),
+                backing_path: backing_trimmed.to_string(),
+                output_path: master_out.to_string_lossy().into_owned(),
+                vocal_gain_db: 0.0,
+                backing_gain_db: 0.0,
+                reverb_wet: 0.12,
+                harmony_mode: StudioHarmonyMode::Off,
+                harmony_gain_db: -9.0,
+                harmony_width: 0.0,
+                breath_control: 0.0,
+                comp_amount: 0.0,
+                presence_db: 0.0,
+                preset,
+                format,
+                target_lufs_override: None,
+                true_peak_ceiling_override: None,
+                target_sample_rate: None,
+            })?;
+            (Some(remix.output_path), Some(remix.qc))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(DuetCoverOutcome {
+        plan,
+        duet_vocal_path: duet_vocal_path.to_string_lossy().into_owned(),
+        master_mix_path,
+        master_qc,
+        vocal_qc,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4762,5 +5211,69 @@ exit /b 0\r\n",
         .is_none());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn duet_phrase_router_alternates_verses_and_blends_chorus_smoothly() {
+        let sr = INTERNAL_SAMPLE_RATE;
+        // 12 s synthetic guide vocal: quiet verse (0-3s), quiet verse (3-6s), loud chorus (6-12s)
+        let n = sr as usize * 12;
+        let mut a_sig = vec![0.0_f32; n];
+        let mut b_sig = vec![0.0_f32; n];
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            let amp = if t < 6.0 { 0.14 } else { 0.45 };
+            a_sig[i] = amp * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+            b_sig[i] = amp * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        let buf_a = AudioBuffer::from_planar(sr, vec![a_sig.clone(), a_sig]).unwrap();
+        let buf_b = AudioBuffer::from_planar(sr, vec![b_sig.clone(), b_sig]).unwrap();
+
+        let plan = plan_duet_phrases(&buf_a, DuetRoutingMode::AlternatingPhrases, 0.65);
+        assert!(plan.segments.len() >= 3);
+        assert!(plan.lead_a_sec > 0.0);
+        assert!(plan.lead_b_sec > 0.0);
+        assert!(plan.both_duet_sec > 0.0);
+
+        let duet = compose_duet_vocal_buffer(&buf_a, &buf_b, &plan, 0.45, 0.0, 45.0).unwrap();
+        assert_eq!(duet.num_frames(), n);
+        assert_eq!(duet.channels.len(), 2);
+        assert!(duet.channels[0].iter().all(|s| s.is_finite()));
+        assert!(duet.channels[1].iter().all(|s| s.is_finite()));
+
+        // During BothDuet chorus, pan width creates measurable L/R difference.
+        if let Some(ch_seg) = plan.segments.iter().find(|s| s.role == DuetVoiceRole::BothDuet) {
+            let mid = ((ch_seg.start_sec + ch_seg.end_sec) * 0.5 * sr as f64) as usize;
+            let win = (mid + 2048).min(n);
+            let diff: f32 = duet.channels[0][mid..win]
+                .iter()
+                .zip(duet.channels[1][mid..win].iter())
+                .map(|(l, r)| (l - r).abs())
+                .sum();
+            assert!(diff > 1.0, "expected stereo pan separation during BothDuet chorus");
+        }
+    }
+
+    #[test]
+    fn duet_phrase_router_handles_strict_alternate_and_nan_poisoned_stems() {
+        let sr = INTERNAL_SAMPLE_RATE;
+        let n = sr as usize * 8;
+        let mut a = vec![0.2_f32; n];
+        let mut b = vec![-0.2_f32; n];
+        a[10] = f32::NAN;
+        a[20] = f32::INFINITY;
+        b[15] = f32::NEG_INFINITY;
+        let buf_a = AudioBuffer::from_planar(sr, vec![a]).unwrap();
+        let buf_b = AudioBuffer::from_planar(sr, vec![b]).unwrap();
+
+        let plan = plan_duet_phrases(&buf_a, DuetRoutingMode::StrictAlternate, 0.70);
+        assert_eq!(plan.both_duet_sec, 0.0);
+        assert!(plan.segments.windows(2).all(|w| w[0].role != w[1].role));
+
+        let out = compose_duet_vocal_buffer(&buf_a, &buf_b, &plan, f32::NAN, f32::INFINITY, f32::NAN)
+            .unwrap();
+        assert_eq!(out.num_frames(), n);
+        assert!(out.channels[0].iter().all(|s| s.is_finite()));
+        assert!(out.channels[1].iter().all(|s| s.is_finite()));
     }
 }

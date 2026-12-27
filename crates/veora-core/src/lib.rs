@@ -43,15 +43,17 @@ pub use db::StateDb;
 pub use director::SceneDirector;
 pub use fixtures::{generate_studio_demo_fixtures, DemoFixtures};
 pub use hunter::{
-    analyze_vocal_range_buffer, analyze_vocal_range_file, download_community_rvc_model,
-    download_public_sourcing_audio, execute_autonomous_cover,
+    analyze_vocal_range_buffer, analyze_vocal_range_file, compose_duet_vocal_buffer,
+    download_community_rvc_model, download_public_sourcing_audio, execute_autonomous_cover,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
-    hunt_voice_waterfall, parse_cover_intent, recommend_transpose_semitones, validate_hf_repo_id,
-    AutonomousCoverOutcome, AutonomousCoverRequest, AutonomousProgressEvent, AutonomousStageStatus,
-    AutonomousStepReport, BatchCoverQueueItem, BatchCoverQueueItemResult, BatchCoverQueueOutcome,
-    BatchCoverQueueRequest, CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome,
-    CommunityDownloadRequest, CommunityModelCandidate, CoverIntent, HuntTier, LocalModelCandidate,
-    ModelTier, PublicSourcingConfig, PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec,
+    execute_duet_cover_file, hunt_voice_waterfall, parse_cover_intent, plan_duet_phrases,
+    recommend_transpose_semitones, validate_hf_repo_id, AutonomousCoverOutcome,
+    AutonomousCoverRequest, AutonomousProgressEvent, AutonomousStageStatus, AutonomousStepReport,
+    BatchCoverQueueItem, BatchCoverQueueItemResult, BatchCoverQueueOutcome, BatchCoverQueueRequest,
+    CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
+    CommunityModelCandidate, CoverIntent, DuetCoverOutcome, DuetCoverRequest, DuetPhrasePlan,
+    DuetRoutingMode, DuetSegment, DuetVoiceRole, HuntTier, LocalModelCandidate, ModelTier,
+    PublicSourcingConfig, PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec,
     UpdateAssetInput, VaultAssetHealthItem, VaultHealthReport, VocalRangeProfile, VoiceHuntPlan,
     VoiceHuntRequest,
 };

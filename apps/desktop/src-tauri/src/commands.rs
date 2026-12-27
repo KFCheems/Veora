@@ -14,6 +14,7 @@ use veora_core::{
     clear_local_onnx_session_pool, curate_dataset_files_with_node, diagnose_neural_node,
     download_community_rvc_model, encode_wav_window_pcm16_b64,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
+    execute_duet_cover_file,
     export_cover_archive_bundle, hunt_voice_waterfall, local_onnx_session_pool_stats,
     poll_neural_train, probe_local_onnx, probe_neural_node,
     prune_curated_dataset_slices, register_trained_voice_to_vault, render_music_video,
@@ -21,7 +22,8 @@ use veora_core::{
     AutonomousCoverRequest, AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult,
     BatchCoverQueueItem, BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
-    CoverArchiveRequest, CoverArchiveResult, DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
+    CoverArchiveRequest, CoverArchiveResult, DatasetCurationOutcome, DirectionOutcome,
+    DuetCoverOutcome, DuetCoverRequest, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LiveVcChunkResult, LiveVcPreviewConfig, LiveVcSession, LivingScene,
     LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
     ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig, NeuralNodeStatus, NeuralTrainJobStatus,
@@ -1487,6 +1489,17 @@ pub async fn export_cover_archive_cmd(
 ) -> Result<CoverArchiveResult, String> {
     tokio::task::spawn_blocking(move || {
         export_cover_archive_bundle(&request).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn execute_duet_cover_cmd(
+    request: DuetCoverRequest,
+) -> Result<DuetCoverOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        execute_duet_cover_file(&request).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

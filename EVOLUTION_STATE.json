@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 54,
+  "round_count": 55,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-27T07:55:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-27T09:15:00Z",
   "baseline": {
-    "workspace_tests_passed": 146,
+    "workspace_tests_passed": 148,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 843,
+    "desktop_vite_build_ms": 730,
     "archive_zip32_102mb_ms": 60,
     "archive_zip32_102mb_max_rss_kb": 7184,
     "curate_114s_audio_ms": 70,
@@ -80,6 +80,7 @@
     "R51: Mode 1/3 Smart Cover Report & Streaming Stem ZIP Exporter (added zero-dep veora-core::bundle::{CoverArchiveRequest, ArchivedStemEntry, CoverArchiveResult, sanitize_archive_slug, export_cover_archive_bundle} exporting stems/{master,vocal,backing,harmony} via 64 KiB streaming copy + SHA-256 + 2 GiB total cap, cover_report.json, human-readable COVER_REPORT.md with BS.1770-4 Mastering QC & Vocal QC tables, and optional atomic pure-Rust ZIP32 Store + crc32fast archive with RAII TempFileCleanup & path-traversal sanitization; added CLI `veora archive --title --output-dir --master --vocal --backing --harmony --no-zip --json`, Tauri `export_cover_archive_cmd` IPC & Desktop Mode 1/3 one-click archive button + confirmation strip; 139/139 Rust + 78/78 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 792ms)",
     "R52: Red-Team & Prune (fixed off-by-one LRU eviction bug in OnnxSessionPool::set_max_bytes at max_entries capacity & poisoned mutex recovery in local_onnx.rs; added pre-allocation OOM/DoS guard in live_vc::decode_pcm16_mono_b64; eliminated redundant full-stem CRC32 re-read pass in bundle.rs cutting ZIP archival disk reads 50%, enforced live streaming budget cap + exact ZIP32 u16/u32 & written-byte TOCTOU verification + NaN-safe Markdown QC formatting; added 3 red-team tests; verified 0 TODO/FIXME, 142/142 Rust + 81/81 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 752ms, 102 MB ZIP32 archive in 60ms / 7.0 MB RSS, 214s inspect-qc 500ms, 214s master WAV24 1.01s)",
     "R53: Mode 1/3 Vocal Expression, Smart Breath Control & Soft-Knee Comp (added zero-alloc pure-Rust VocalExpressionParams, VocalExpressionReport, configure_mix_rack_expression & apply_vocal_expression_in_place in veora-dsp::mixer with 2.2 kHz crossover smart unvoiced breath attenuation up to -14 dB, 7.5 kHz high-shelf air/breathiness preserver up to +4.5 dB with soft-clip protection, scalable soft-knee vocal compressor & 3.2 kHz presence trim; wired into VocalBackingRemixRequest/Result, Mode 3 AutonomousCoverRequest/Outcome, CLI `veora remix`/`veora hunt --breath --comp --presence-db`, and Desktop Mode 1 & Mode 3 expression sliders; 144/144 Rust + 81/81 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 768ms)",
-    "R54: Mode 2/3 Dataset Pitch & Phoneme Coverage Analyzer (added zero-dep pure-Rust PitchBandBucket, DatasetCoverageReport, CoverageAccumulator & analyze_dataset_pitch_and_phoneme_coverage in veora-core::dataset with 5-register MIDI F0 histogram [<C3..>=C5], p5/p50/p95 pitch span, high-register scarcity detection, single-pass 3-band formant/vowel Shannon-entropy balance score & actionable supplement suggestions; wired incrementally into curate_dataset_files_with_node & refreshed on prune_curated_dataset_slices; surfaced in CLI `veora curate` & Desktop Mode 2 Readiness Gate card with 5-register bar chart and high-pitch scarcity badge; 146/146 Rust + 83/83 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 843ms)"
+    "R54: Mode 2/3 Dataset Pitch & Phoneme Coverage Analyzer (added zero-dep pure-Rust PitchBandBucket, DatasetCoverageReport, CoverageAccumulator & analyze_dataset_pitch_and_phoneme_coverage in veora-core::dataset with 5-register MIDI F0 histogram [<C3..>=C5], p5/p50/p95 pitch span, high-register scarcity detection, single-pass 3-band formant/vowel Shannon-entropy balance score & actionable supplement suggestions; wired incrementally into curate_dataset_files_with_node & refreshed on prune_curated_dataset_slices; surfaced in CLI `veora curate` & Desktop Mode 2 Readiness Gate card with 5-register bar chart and high-pitch scarcity badge; 146/146 Rust + 83/83 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 843ms)",
+    "R55: Mode 3 Duet / Multi-Character Phrase Router (added pure-Rust DuetVoiceRole, DuetRoutingMode [AlternatingPhrases/StrictAlternate/ChorusBoth], DuetSegment, DuetPhrasePlan, DuetCoverRequest/Outcome, plan_duet_phrases, compose_duet_vocal_buffer & execute_duet_cover_file in veora-core::hunter reusing veora_dsp::segment_vocal_phrases with equal-power cosine/sine phrase transitions, constant-power stereo pan spread on BothDuet chorus sections, -3 dB headroom trim, NaN/Inf sanitization & optional BS.1770-4 backing remix; added CLI `veora duet`, Tauri `execute_duet_cover_cmd` IPC & Desktop Mode 3 Duet Phrase Router card with A/B/Both timeline bar; 148/148 Rust + 85/85 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 730ms)"
   ]
 }
