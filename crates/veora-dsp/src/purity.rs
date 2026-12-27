@@ -440,12 +440,14 @@ fn is_near_duplicate(
     } else {
         default_dedup_similarity_threshold()
     };
-    let max_dur = a_dur.max(b_dur);
-    if !max_dur.is_finite() || max_dur <= 1.0e-6 {
+    if !a_dur.is_finite() || !b_dur.is_finite() || a_dur <= 1.0e-6 || b_dur <= 1.0e-6 {
         return false;
     }
-    let dur_ratio = a_dur.min(b_dur) / max_dur;
+    let dur_ratio = a_dur.min(b_dur) / a_dur.max(b_dur);
     if dur_ratio < 0.88 {
+        return false;
+    }
+    if !a_tf.mean_zcr.is_finite() || !b_tf.mean_zcr.is_finite() {
         return false;
     }
     if a_tf.mean_zcr > 1.0e-4 && b_tf.mean_zcr > 1.0e-4 {
@@ -1038,5 +1040,34 @@ mod tests {
         assert_eq!(report.rejection_breakdown.near_duplicate, 1);
         assert!(report.mean_snr_db.is_finite());
         assert!(report.mean_speaker_similarity.is_finite());
+    }
+
+    #[test]
+    fn red_team_is_near_duplicate_rejects_nan_durations_and_silent_slices() {
+        let emb = vec![1.0_f32; CEPSTRAL_BINS + 3];
+        let v = 1.0 / (DEDUP_BINS as f32).sqrt();
+        let unit_env = [v; DEDUP_BINS];
+        let valid_tf = TemporalFingerprint {
+            rms_env: unit_env,
+            zcr_env: unit_env,
+            mean_zcr: 0.02,
+        };
+        let silent_tf = TemporalFingerprint {
+            rms_env: [0.0; DEDUP_BINS],
+            zcr_env: [0.0; DEDUP_BINS],
+            mean_zcr: 0.0,
+        };
+        let nan_zcr_tf = TemporalFingerprint {
+            rms_env: unit_env,
+            zcr_env: unit_env,
+            mean_zcr: f32::NAN,
+        };
+
+        // IEEE-754 f32::NAN.min(2.0) / f32::NAN.max(2.0) trap must fail closed.
+        assert!(!is_near_duplicate(f32::NAN, &emb, &valid_tf, 2.0, &emb, &valid_tf, 0.96));
+        assert!(!is_near_duplicate(2.0, &emb, &valid_tf, f32::INFINITY, &emb, &valid_tf, 0.96));
+        assert!(!is_near_duplicate(-2.0, &emb, &valid_tf, 2.0, &emb, &valid_tf, 0.96));
+        assert!(!is_near_duplicate(2.0, &emb, &nan_zcr_tf, 2.0, &emb, &valid_tf, 0.96));
+        assert!(!is_near_duplicate(2.0, &emb, &silent_tf, 2.0, &emb, &silent_tf, 0.96));
     }
 }

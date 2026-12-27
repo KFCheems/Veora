@@ -1,24 +1,24 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 59,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-27T17:08:00Z",
+  "round_count": 60,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-27T18:58:00Z",
   "baseline": {
-    "workspace_tests_passed": 153,
+    "workspace_tests_passed": 154,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 777,
-    "duet_214s_stereo_ms": 910,
-    "duet_214s_stereo_max_rss_kb": 288492,
+    "desktop_vite_build_ms": 736,
+    "duet_214s_stereo_ms": 820,
+    "duet_214s_stereo_max_rss_kb": 288900,
     "archive_zip32_102mb_ms": 60,
     "archive_zip32_102mb_max_rss_kb": 7184,
     "curate_114s_audio_ms": 70,
     "curate_114s_max_rss_kb": 61648,
     "curate_114s_dereverb_ms": 190,
-    "inspect_qc_214s_stereo_ms": 430,
-    "inspect_qc_214s_stereo_max_rss_kb": 110904,
+    "inspect_qc_214s_stereo_ms": 390,
+    "inspect_qc_214s_stereo_max_rss_kb": 128208,
     "surgical_patch_214s_stereo_8defects_ms": 1070,
     "master_wav24_214s_stereo_ms": 840,
     "master_wav24_214s_stereo_max_rss_kb": 75944,
@@ -87,6 +87,7 @@
     "R56: Red-Team & Prune (eliminated 3 full-track stereo clones in hunter::compose_duet_vocal_buffer saving ~240 MB peak RSS on 4-min stereo duets + skipped sin/cos on steady-state samples + early-dropped lead_a/lead_b/duet_buf before backing remix in execute_duet_cover_file; replaced unbounded CoverageAccumulator::voiced_midis Vec<f32> in dataset.rs with O(1) 337-bin quarter-tone stack histogram [~2.7 KB] & added quantile accuracy test; verified apply_vocal_expression_in_place 0-alloc & NaN/Inf-safe; verified 0 TODO/FIXME, 149/149 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 733ms, 214s release benchmarks: inspect-qc 500ms/124.8MB, master WAV24 980ms/85.5MB, duet 910ms/281.7MB, curate 1.30s/204.0MB)",
     "R57: Mode 2/3 Smart Near-Duplicate Slice Deduplicator (added SliceRejectReason::NearDuplicate, RejectionBreakdown::near_duplicate, CurationConfig::{deduplicate_slices, dedup_similarity_threshold} with serde defaults & stack-allocated 32-bin gain-invariant RMS+ZCR TemporalFingerprint with ±1 bin shift-tolerant cosine matching in veora-dsp::purity; greedily keeps highest-purity/SNR take while pruning repeated choruses & duplicate uploads without merging distinct pitches; sanitized NaN thresholds in veora-core::dataset::evaluate_dataset_readiness; wired CLI `veora curate --no-dedup --dedup-threshold` & Desktop Mode 2 toggle + breakdown counter; 151/151 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 786ms)",
     "R58: [P0] v2-next 收口验收与合入 main 发布 v0.3.0 Release (aligned workspace/Tauri/package.json/neural-node versions to 0.3.0 + Cargo.lock, updated README.md & release.yml body, authored CHANGELOG.md, verified 151/151 Rust + 86/86 local-onnx + 4/4 Python tests, 0 clippy warnings, --frozen-lockfile Vite 775ms, --locked release CLI v0.3.0; fast-forward merged v2-next into main, tagged & pushed v0.3.0 triggering cross-platform GitHub Release workflow, and pushed Feishu milestone report)",
-    "R59: Mode 3 Autonomous One-Click Duet Pipeline (added AutonomousDuetRequest, AutonomousDuetOutcome, execute_autonomous_duet & execute_autonomous_duet_with_progress in veora-core::hunter chaining single-song separation -> dual-character L1/L2/L3 Voice Hunter Waterfall & auto/explicit transpose -> phrase-routed duet composition -> BS.1770-4 FLAC24/WAV24 master remix with unified progress streaming and StrictStudio fail-closed integrity; upgraded CLI `veora duet --song --char-a --char-b`, added Tauri `execute_autonomous_duet_cmd` IPC & Desktop Mode 3 Duet Studio one-click single-song toggle; 153/153 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 777ms)"
+    "R59: Mode 3 Autonomous One-Click Duet Pipeline (added AutonomousDuetRequest, AutonomousDuetOutcome, execute_autonomous_duet & execute_autonomous_duet_with_progress in veora-core::hunter chaining single-song separation -> dual-character L1/L2/L3 Voice Hunter Waterfall & auto/explicit transpose -> phrase-routed duet composition -> BS.1770-4 FLAC24/WAV24 master remix with unified progress streaming and StrictStudio fail-closed integrity; upgraded CLI `veora duet --song --char-a --char-b`, added Tauri `execute_autonomous_duet_cmd` IPC & Desktop Mode 3 Duet Studio one-click single-song toggle; 153/153 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 777ms)",
+    "R60: Red-Team & Prune (fixed IEEE-754 f32::NAN.min/max=1.0 ratio trap in purity::is_near_duplicate requiring finite positive durations & finite mean_zcr + added red_team_is_near_duplicate_rejects_nan_durations_and_silent_slices test; hardened hunter::execute_autonomous_duet_with_progress against control-char/NUL injection in character names; verified 0 TODO/FIXME/unimplemented across Rust+Python, 154/154 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 736ms, and real-audio release benchmarks: 214s inspect-qc 390ms / 128.2 MB RSS, 214s duet 820ms / 288.9 MB RSS, 1637.6s 14-file raw curate with smart dedup 2.18s pruning 5 real duplicate chorus slices)"
   ]
 }

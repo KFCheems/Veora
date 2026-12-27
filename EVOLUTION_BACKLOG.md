@@ -70,4 +70,4 @@
 - [x] **[Mode 2/3 Smart Near-Duplicate Slice Deduplicator] 炼丹数据集智能去重与重复副歌裁剪**：在 `veora-dsp::purity`、`veora-core::dataset`、CLI 与桌面端 Mode 2 接入基于 67-D 声纹嵌入 + 增益无关 32-bin 时序能量/过零率包络的近重复切片去重器，按信噪比与声纹纯度择优保留，自动剔除重复副歌与重复上传片段，防止 RVC v2 48k 训练过拟合。 — Round 57
 - [x] **[Mode 3 Autonomous One-Click Duet Pipeline] 一句话双角色全自动寻声合唱闭环**：扩展 `veora-core::hunter`、CLI 与 Mode 3 面板，支持单曲原歌 + 双角色名一键自动分离伴奏→双角色分别寻声/转换与自动移调→乐句编排合唱→BS.1770-4 母带重混。 — Round 59
 - [ ] **[Mode 1/3 Reference Track Tone & Spectral Balance Matcher] 参考曲目频谱均衡与母带音色匹配**：在 `veora-dsp::mixer` 与 Mode 1/3 混音导出中接入可选参考音频 1/3 倍频程平滑频谱包络匹配（温和 ±4 dB 安全限幅），提升人声与伴奏融合度。
-- [ ] **[Red-Team / Prune] Round 60 红队压测与瘦身剪枝轮**：审查近重复切片去重复杂度与边界、全自动双角色编排内存峰值及频谱匹配相位安全，复测全链路 RTF/RSS 与死代码零容忍审计。
+- [x] **[Red-Team / Prune] Round 60 红队压测与瘦身剪枝轮**：审查近重复切片去重复杂度与边界、全自动双角色编排内存峰值及频谱匹配相位安全，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 60

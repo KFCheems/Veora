@@ -3806,8 +3806,18 @@ pub fn execute_autonomous_duet_with_progress<F>(
 where
     F: FnMut(&AutonomousProgressEvent),
 {
-    let char_a = req.character_a.trim();
-    let char_b = req.character_b.trim();
+    let char_a_clean: String = req
+        .character_a
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let char_b_clean: String = req
+        .character_b
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let char_a = char_a_clean.trim();
+    let char_b = char_b_clean.trim();
     if char_a.is_empty() || char_b.is_empty() {
         return Err(CoreError::Other(
             "Both character_a and character_b must be non-empty".to_string(),
@@ -5618,11 +5628,11 @@ exit /b 0\r\n",
         let song_wav = tmp.join("song.wav");
         write_test_sine_wav(&song_wav, 261.63, 1.0);
 
-        // 1) Empty character name rejected immediately
+        // 1) Empty / control-char-only character name rejected immediately
         let empty_err = execute_autonomous_duet(
             &AutonomousDuetRequest {
                 song_audio_path: song_wav.to_string_lossy().into_owned(),
-                character_a: "  ".into(),
+                character_a: " \r\n\0 ".into(),
                 character_b: "Miku".into(),
                 song_title: None,
                 output_dir: tmp.join("out_empty").to_string_lossy().into_owned(),
