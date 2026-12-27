@@ -30,6 +30,7 @@ import type {
   LoudnessPreset,
   MasterExportResult,
   StudioHarmonyMode,
+  StudioSessionSnapshot,
   VocalBackingRemixResult,
   ModelTier,
   NeuralDiagnosticsReport,
@@ -305,6 +306,176 @@ export function ThreeModeStudioDrawer({
   const [masterFormat, setMasterFormat] = useState<ExportBitDepth>("flac24");
   const [masterExportBusy, setMasterExportBusy] = useState(false);
   const [masterExportResult, setMasterExportResult] = useState<MasterExportResult | null>(null);
+
+  // Local session snapshot persistence & auto-recovery across restarts
+  const [sessionHydrated, setSessionHydrated] = useState(false);
+  const [sessionSavedAtMs, setSessionSavedAtMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const snap = await invoke<StudioSessionSnapshot | null>("load_studio_session_snapshot");
+        if (cancelled) return;
+        if (snap) {
+          if (snap.active_tab === "qc_patch" || snap.active_tab === "curate" || snap.active_tab === "hunter") {
+            setTab(snap.active_tab);
+          }
+          setVocalPath(snap.vocal_path || "");
+          setMode1BackingPath(snap.mode1_backing_path || "");
+          setCapsulePath(snap.capsule_path || "");
+          setPatchedOutPath(snap.patched_out_path || "");
+          setRemixVocalGainDb(snap.remix_vocal_gain_db ?? 0);
+          setRemixBackingGainDb(snap.remix_backing_gain_db ?? 0);
+          setRemixReverbWet(snap.remix_reverb_wet ?? 0.12);
+          setRemixHarmonyMode(snap.remix_harmony_mode ?? "off");
+          setRemixHarmonyGainDb(snap.remix_harmony_gain_db ?? -9);
+          if (snap.master_preset) setMasterPreset(snap.master_preset);
+          if (snap.master_format) setMasterFormat(snap.master_format);
+          setCurateInputs(Array.isArray(snap.curate_inputs) ? snap.curate_inputs : []);
+          if (snap.curate_voice_name) setCurateVoiceName(snap.curate_voice_name);
+          setCurateOutDir(snap.curate_out_dir || "");
+          setForgeVvoice(snap.forge_vvoice ?? true);
+          setCurateCfg((prev) => ({ ...prev, dereverb_lead: snap.curate_dereverb_lead ?? false }));
+          if (snap.train_epochs) setTrainEpochs(snap.train_epochs);
+          if (snap.hunt_prompt) setHuntPrompt(snap.hunt_prompt);
+          setHuntRefPath(snap.hunt_ref_path || "");
+          setAutoSongPath(snap.auto_song_path || "");
+          setAutoOutDir(snap.auto_out_dir || "");
+          setAutoRawSources(Array.isArray(snap.auto_raw_sources) ? snap.auto_raw_sources : []);
+          setAllowOnline(snap.allow_online ?? false);
+          setAllowPublicSourcing(snap.allow_public_sourcing ?? false);
+          setAllowAutoTrain(snap.allow_auto_train ?? true);
+          setAutoPreDereverb(snap.auto_pre_dereverb ?? false);
+          setAutoHarmonyMode(snap.auto_harmony_mode ?? "off");
+          setAutoHarmonyGainDb(snap.auto_harmony_gain_db ?? -9);
+          if (snap.batch_queue_character) setBatchQueueCharacter(snap.batch_queue_character);
+          setBatchQueueItems(Array.isArray(snap.batch_queue_items) ? snap.batch_queue_items : []);
+          setBatchQueueOutDir(snap.batch_queue_out_dir || "");
+          if (snap.batch_queue_preset) setBatchQueuePreset(snap.batch_queue_preset);
+          setSessionSavedAtMs(snap.saved_at_unix_ms || null);
+        }
+      } catch {
+        // Non-fatal: start with clean default workbench state
+      } finally {
+        if (!cancelled) setSessionHydrated(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sessionHydrated) return;
+    const timer = window.setTimeout(() => {
+      const snapshot: StudioSessionSnapshot = {
+        schema_version: 1,
+        saved_at_unix_ms: Date.now(),
+        active_tab: tab,
+        vocal_path: vocalPath,
+        mode1_backing_path: mode1BackingPath,
+        capsule_path: capsulePath,
+        patched_out_path: patchedOutPath,
+        remix_vocal_gain_db: remixVocalGainDb,
+        remix_backing_gain_db: remixBackingGainDb,
+        remix_reverb_wet: remixReverbWet,
+        remix_harmony_mode: remixHarmonyMode,
+        remix_harmony_gain_db: remixHarmonyGainDb,
+        master_preset: masterPreset,
+        master_format: masterFormat,
+        curate_inputs: curateInputs,
+        curate_voice_name: curateVoiceName,
+        curate_out_dir: curateOutDir,
+        forge_vvoice: forgeVvoice,
+        curate_dereverb_lead: curateCfg.dereverb_lead,
+        train_epochs: trainEpochs,
+        hunt_prompt: huntPrompt,
+        hunt_ref_path: huntRefPath,
+        auto_song_path: autoSongPath,
+        auto_out_dir: autoOutDir,
+        auto_raw_sources: autoRawSources,
+        allow_online: allowOnline,
+        allow_public_sourcing: allowPublicSourcing,
+        allow_auto_train: allowAutoTrain,
+        auto_pre_dereverb: autoPreDereverb,
+        auto_harmony_mode: autoHarmonyMode,
+        auto_harmony_gain_db: autoHarmonyGainDb,
+        batch_queue_character: batchQueueCharacter,
+        batch_queue_items: batchQueueItems,
+        batch_queue_out_dir: batchQueueOutDir,
+        batch_queue_preset: batchQueuePreset,
+      };
+      invoke<StudioSessionSnapshot>("save_studio_session_snapshot", { snapshot })
+        .then((saved) => setSessionSavedAtMs(saved.saved_at_unix_ms))
+        .catch(() => {});
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [
+    sessionHydrated,
+    tab,
+    vocalPath,
+    mode1BackingPath,
+    capsulePath,
+    patchedOutPath,
+    remixVocalGainDb,
+    remixBackingGainDb,
+    remixReverbWet,
+    remixHarmonyMode,
+    remixHarmonyGainDb,
+    masterPreset,
+    masterFormat,
+    curateInputs,
+    curateVoiceName,
+    curateOutDir,
+    forgeVvoice,
+    curateCfg.dereverb_lead,
+    trainEpochs,
+    huntPrompt,
+    huntRefPath,
+    autoSongPath,
+    autoOutDir,
+    autoRawSources,
+    allowOnline,
+    allowPublicSourcing,
+    allowAutoTrain,
+    autoPreDereverb,
+    autoHarmonyMode,
+    autoHarmonyGainDb,
+    batchQueueCharacter,
+    batchQueueItems,
+    batchQueueOutDir,
+    batchQueuePreset,
+  ]);
+
+  const resetStudioSession = async () => {
+    try {
+      await invoke("clear_studio_session_snapshot");
+      setVocalPath("");
+      setMode1BackingPath("");
+      setCapsulePath("");
+      setPatchedOutPath("");
+      setRemixVocalGainDb(0);
+      setRemixBackingGainDb(0);
+      setRemixReverbWet(0.12);
+      setRemixHarmonyMode("off");
+      setRemixHarmonyGainDb(-9);
+      setCurateInputs([]);
+      setCurateVoiceName("NewVoice");
+      setCurateOutDir("");
+      setAutoSongPath("");
+      setAutoOutDir("");
+      setAutoRawSources([]);
+      setAutoHarmonyMode("off");
+      setAutoHarmonyGainDb(-9);
+      setBatchQueueItems([]);
+      setBatchQueueOutDir("");
+      setSessionSavedAtMs(null);
+      onToast("已清空本地三态会话快照");
+    } catch (e) {
+      onToast(`清空会话快照失败: ${e}`, true);
+    }
+  };
 
   const runMasterExport = async (sourcePath: string, defaultBase: string) => {
     if (!sourcePath.trim()) {
@@ -2212,10 +2383,22 @@ export function ThreeModeStudioDrawer({
           <Layers size={15} color="#7dffb0" />
           <strong style={{ fontSize: 13 }}>Veora 三态闭环工作站</strong>
           <span className="tm-badge neon">M1 · M2 · M3</span>
+          {sessionSavedAtMs && (
+            <span className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+              快照 {new Date(sessionSavedAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+            </span>
+          )}
         </div>
-        <button onClick={onClose} aria-label="关闭三态工作站">
-          <X size={13} /> 关闭
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {sessionSavedAtMs && (
+            <button onClick={resetStudioSession} style={{ fontSize: 10.5, padding: "2px 7px" }} title="清空自动持久化的本地工作台快照">
+              重置会话
+            </button>
+          )}
+          <button onClick={onClose} aria-label="关闭三态工作站">
+            <X size={13} /> 关闭
+          </button>
+        </div>
       </div>
 
       <div className="tm-tabs">

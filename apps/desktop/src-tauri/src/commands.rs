@@ -17,8 +17,8 @@ use veora_core::{
     poll_neural_train, probe_local_onnx, probe_neural_node, prune_curated_dataset_slices,
     register_trained_voice_to_vault, render_music_video, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome, AutonomousCoverRequest,
-    AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult, BatchCoverQueueOutcome,
-    BatchCoverQueueRequest, CacheStats,
+    AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult, BatchCoverQueueItem,
+    BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LivingScene, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
@@ -32,8 +32,8 @@ use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
     remix_vocal_with_backing_file, AcousticVenueParams, ChoreographyMode, CurationConfig,
     ExpressionParams, HarmonyRole, MasterExportRequest, MasterExportResult, SceneMonitorMode,
-    StagePosition, VocalBackingRemixRequest, VocalBackingRemixResult, VocalQualityReport,
-    WavBitDepth,
+    StagePosition, StudioHarmonyMode, VocalBackingRemixRequest, VocalBackingRemixResult,
+    VocalQualityReport, WavBitDepth,
 };
 use veora_nn::DistillationReport;
 
@@ -1421,6 +1421,261 @@ pub async fn remix_vocal_with_backing(
     .map_err(|e| e.to_string())?
 }
 
+const STUDIO_SESSION_SNAPSHOT_FILE: &str = "studio_session_snapshot.json";
+const MAX_PERSISTED_SOURCE_PATHS: usize = 512;
+const MAX_PERSISTED_BATCH_ITEMS: usize = 64;
+
+fn default_session_schema_version() -> u32 {
+    1
+}
+
+fn default_session_tab() -> String {
+    "qc_patch".to_string()
+}
+
+fn default_session_reverb_wet() -> f32 {
+    0.12
+}
+
+fn default_session_harmony_gain_db() -> f32 {
+    -9.0
+}
+
+fn default_session_master_preset() -> String {
+    "spotify".to_string()
+}
+
+fn default_session_master_format() -> String {
+    "flac24".to_string()
+}
+
+fn default_session_voice_name() -> String {
+    "NewVoice".to_string()
+}
+
+fn default_session_train_epochs() -> u32 {
+    200
+}
+
+fn default_session_true() -> bool {
+    true
+}
+
+fn default_session_hunt_prompt() -> String {
+    "让弦卷心唱《Idol》".to_string()
+}
+
+fn default_session_batch_character() -> String {
+    "弦卷心".to_string()
+}
+
+/// Persisted Three-Mode Studio Workbench session snapshot stored atomically under `{data_dir}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioSessionSnapshot {
+    #[serde(default = "default_session_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub saved_at_unix_ms: u64,
+    #[serde(default = "default_session_tab")]
+    pub active_tab: String,
+
+    // Mode 1: QC, Patch & Backing Remix
+    #[serde(default)]
+    pub vocal_path: String,
+    #[serde(default)]
+    pub mode1_backing_path: String,
+    #[serde(default)]
+    pub capsule_path: String,
+    #[serde(default)]
+    pub patched_out_path: String,
+    #[serde(default)]
+    pub remix_vocal_gain_db: f32,
+    #[serde(default)]
+    pub remix_backing_gain_db: f32,
+    #[serde(default = "default_session_reverb_wet")]
+    pub remix_reverb_wet: f32,
+    #[serde(default)]
+    pub remix_harmony_mode: StudioHarmonyMode,
+    #[serde(default = "default_session_harmony_gain_db")]
+    pub remix_harmony_gain_db: f32,
+    #[serde(default = "default_session_master_preset")]
+    pub master_preset: String,
+    #[serde(default = "default_session_master_format")]
+    pub master_format: String,
+
+    // Mode 2: Batch Curation & Remote Training
+    #[serde(default)]
+    pub curate_inputs: Vec<String>,
+    #[serde(default = "default_session_voice_name")]
+    pub curate_voice_name: String,
+    #[serde(default)]
+    pub curate_out_dir: String,
+    #[serde(default = "default_session_true")]
+    pub forge_vvoice: bool,
+    #[serde(default)]
+    pub curate_dereverb_lead: bool,
+    #[serde(default = "default_session_train_epochs")]
+    pub train_epochs: u32,
+
+    // Mode 3: Autonomous Voice Hunter & Batch Queue
+    #[serde(default = "default_session_hunt_prompt")]
+    pub hunt_prompt: String,
+    #[serde(default)]
+    pub hunt_ref_path: String,
+    #[serde(default)]
+    pub auto_song_path: String,
+    #[serde(default)]
+    pub auto_out_dir: String,
+    #[serde(default)]
+    pub auto_raw_sources: Vec<String>,
+    #[serde(default)]
+    pub allow_online: bool,
+    #[serde(default)]
+    pub allow_public_sourcing: bool,
+    #[serde(default = "default_session_true")]
+    pub allow_auto_train: bool,
+    #[serde(default)]
+    pub auto_pre_dereverb: bool,
+    #[serde(default)]
+    pub auto_harmony_mode: StudioHarmonyMode,
+    #[serde(default = "default_session_harmony_gain_db")]
+    pub auto_harmony_gain_db: f32,
+    #[serde(default = "default_session_batch_character")]
+    pub batch_queue_character: String,
+    #[serde(default)]
+    pub batch_queue_items: Vec<BatchCoverQueueItem>,
+    #[serde(default)]
+    pub batch_queue_out_dir: String,
+    #[serde(default = "default_session_master_preset")]
+    pub batch_queue_preset: String,
+}
+
+fn sanitize_studio_session_snapshot(mut snap: StudioSessionSnapshot) -> StudioSessionSnapshot {
+    snap.schema_version = 1;
+    if !matches!(snap.active_tab.as_str(), "qc_patch" | "curate" | "hunter") {
+        snap.active_tab = default_session_tab();
+    }
+    snap.remix_vocal_gain_db = if snap.remix_vocal_gain_db.is_finite() {
+        snap.remix_vocal_gain_db.clamp(-18.0, 18.0)
+    } else {
+        0.0
+    };
+    snap.remix_backing_gain_db = if snap.remix_backing_gain_db.is_finite() {
+        snap.remix_backing_gain_db.clamp(-24.0, 12.0)
+    } else {
+        0.0
+    };
+    snap.remix_reverb_wet = if snap.remix_reverb_wet.is_finite() {
+        snap.remix_reverb_wet.clamp(0.0, 0.45)
+    } else {
+        default_session_reverb_wet()
+    };
+    snap.remix_harmony_gain_db = if snap.remix_harmony_gain_db.is_finite() {
+        snap.remix_harmony_gain_db.clamp(-30.0, 6.0)
+    } else {
+        default_session_harmony_gain_db()
+    };
+    snap.auto_harmony_gain_db = if snap.auto_harmony_gain_db.is_finite() {
+        snap.auto_harmony_gain_db.clamp(-30.0, 6.0)
+    } else {
+        default_session_harmony_gain_db()
+    };
+    snap.train_epochs = snap.train_epochs.clamp(10, 2000);
+    snap.curate_inputs.truncate(MAX_PERSISTED_SOURCE_PATHS);
+    snap.auto_raw_sources.truncate(MAX_PERSISTED_SOURCE_PATHS);
+    snap.batch_queue_items.truncate(MAX_PERSISTED_BATCH_ITEMS);
+    snap.saved_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    snap
+}
+
+fn load_studio_session_snapshot_from_dir(
+    data_dir: &std::path::Path,
+) -> Result<Option<StudioSessionSnapshot>, String> {
+    let path = data_dir.join(STUDIO_SESSION_SNAPSHOT_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("stat session snapshot: {e}"))?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err("Studio session snapshot exceeds 4 MiB safety limit".to_string());
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("read session snapshot: {e}"))?;
+    let mut parsed: StudioSessionSnapshot =
+        serde_json::from_str(&raw).map_err(|e| format!("parse session snapshot: {e}"))?;
+    let preserved_ts = parsed.saved_at_unix_ms;
+    parsed = sanitize_studio_session_snapshot(parsed);
+    parsed.saved_at_unix_ms = preserved_ts;
+    Ok(Some(parsed))
+}
+
+fn save_studio_session_snapshot_to_dir(
+    data_dir: &std::path::Path,
+    snapshot: StudioSessionSnapshot,
+) -> Result<StudioSessionSnapshot, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("create data_dir: {e}"))?;
+    let sanitized = sanitize_studio_session_snapshot(snapshot);
+    let json = serde_json::to_string_pretty(&sanitized)
+        .map_err(|e| format!("serialize session snapshot: {e}"))?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = data_dir.join(STUDIO_SESSION_SNAPSHOT_FILE);
+    let tmp = data_dir.join(format!(
+        "{STUDIO_SESSION_SNAPSHOT_FILE}.tmp.{}.{}.{}",
+        std::process::id(),
+        sanitized.saved_at_unix_ms,
+        seq
+    ));
+    if let Err(e) = std::fs::write(&tmp, json.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write temp session snapshot: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("promote session snapshot: {e}"));
+    }
+    Ok(sanitized)
+}
+
+fn clear_studio_session_snapshot_in_dir(data_dir: &std::path::Path) -> Result<(), String> {
+    let dest = data_dir.join(STUDIO_SESSION_SNAPSHOT_FILE);
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|e| format!("remove session snapshot: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn load_studio_session_snapshot(
+    state: State<'_, AppState>,
+) -> Result<Option<StudioSessionSnapshot>, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || load_studio_session_snapshot_from_dir(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_studio_session_snapshot(
+    state: State<'_, AppState>,
+    snapshot: StudioSessionSnapshot,
+) -> Result<StudioSessionSnapshot, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || save_studio_session_snapshot_to_dir(&data_dir, snapshot))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_studio_session_snapshot(state: State<'_, AppState>) -> Result<(), String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || clear_studio_session_snapshot_in_dir(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn submit_neural_train_job(
     app: AppHandle,
@@ -1841,5 +2096,92 @@ mod tests {
         let req: BatchCoverQueueRequest = serde_json::from_str(raw).unwrap();
         assert!(req.skip_completed);
         assert_eq!(req.items.len(), 1);
+    }
+
+    #[test]
+    fn studio_session_snapshot_atomic_roundtrip_and_clear() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veora_session_snap_test_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(load_studio_session_snapshot_from_dir(&dir).unwrap().is_none());
+
+        let raw = r#"{
+            "active_tab": "hunter",
+            "vocal_path": "/tmp/lead.wav",
+            "mode1_backing_path": "/tmp/backing.wav",
+            "remix_vocal_gain_db": 1.5,
+            "remix_harmony_mode": "third_and_octave",
+            "remix_harmony_gain_db": -8.0,
+            "curate_inputs": ["/tmp/s1.wav", "/tmp/s2.wav"],
+            "train_epochs": 250,
+            "hunt_prompt": "让弦卷心唱《打上花火》",
+            "batch_queue_items": [
+                { "prompt": "让弦卷心唱《Idol》", "song_audio_path": "/tmp/idol.wav" }
+            ],
+            "batch_queue_out_dir": "/tmp/batch_out"
+        }"#;
+        let snap: StudioSessionSnapshot = serde_json::from_str(raw).unwrap();
+        let saved = save_studio_session_snapshot_to_dir(&dir, snap).unwrap();
+        assert!(saved.saved_at_unix_ms > 0);
+        assert_eq!(saved.active_tab, "hunter");
+        assert_eq!(saved.remix_harmony_mode, StudioHarmonyMode::ThirdAndOctave);
+
+        // Verify zero leftover .tmp files in data_dir.
+        let leftover_tmps = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+
+        let loaded = load_studio_session_snapshot_from_dir(&dir)
+            .unwrap()
+            .expect("snapshot should exist");
+        assert_eq!(loaded.vocal_path, "/tmp/lead.wav");
+        assert_eq!(loaded.batch_queue_items.len(), 1);
+        assert_eq!(loaded.train_epochs, 250);
+        assert_eq!(loaded.saved_at_unix_ms, saved.saved_at_unix_ms);
+
+        clear_studio_session_snapshot_in_dir(&dir).unwrap();
+        assert!(load_studio_session_snapshot_from_dir(&dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_session_snapshot_sanitizes_nan_inf_and_caps_oversized_lists() {
+        let mut snap: StudioSessionSnapshot = serde_json::from_str("{}").unwrap();
+        snap.active_tab = "malicious_tab".to_string();
+        snap.remix_vocal_gain_db = f32::NAN;
+        snap.remix_backing_gain_db = f32::INFINITY;
+        snap.remix_reverb_wet = -99.0;
+        snap.remix_harmony_gain_db = f32::NEG_INFINITY;
+        snap.train_epochs = 99_999;
+        snap.curate_inputs = (0..600).map(|i| format!("/tmp/src_{i}.wav")).collect();
+        snap.batch_queue_items = (0..90)
+            .map(|i| BatchCoverQueueItem {
+                prompt: format!("song {i}"),
+                song_audio_path: format!("/tmp/song_{i}.wav"),
+                character_override: None,
+                song_override: None,
+            })
+            .collect();
+
+        let clean = sanitize_studio_session_snapshot(snap);
+        assert_eq!(clean.active_tab, "qc_patch");
+        assert_eq!(clean.remix_vocal_gain_db, 0.0);
+        assert_eq!(clean.remix_backing_gain_db, 0.0);
+        assert_eq!(clean.remix_reverb_wet, 0.0);
+        assert_eq!(clean.remix_harmony_gain_db, -9.0);
+        assert_eq!(clean.train_epochs, 2000);
+        assert_eq!(clean.curate_inputs.len(), MAX_PERSISTED_SOURCE_PATHS);
+        assert_eq!(clean.batch_queue_items.len(), MAX_PERSISTED_BATCH_ITEMS);
     }
 }

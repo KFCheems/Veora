@@ -1115,3 +1115,41 @@ export interface AutonomousCoverOutcome {
   steps: AutonomousStepReport[];
   warnings: string[];
 }
+
+export interface StudioSessionSnapshot {
+  schema_version: number;
+  saved_at_unix_ms: number;
+  active_tab: "qc_patch" | "curate" | "hunter";
+  vocal_path: string;
+  mode1_backing_path: string;
+  capsule_path: string;
+  patched_out_path: string;
+  remix_vocal_gain_db: number;
+  remix_backing_gain_db: number;
+  remix_reverb_wet: number;
+  remix_harmony_mode: StudioHarmonyMode;
+  remix_harmony_gain_db: number;
+  master_preset: LoudnessPreset;
+  master_format: ExportBitDepth;
+  curate_inputs: string[];
+  curate_voice_name: string;
+  curate_out_dir: string;
+  forge_vvoice: boolean;
+  curate_dereverb_lead: boolean;
+  train_epochs: number;
+  hunt_prompt: string;
+  hunt_ref_path: string;
+  auto_song_path: string;
+  auto_out_dir: string;
+  auto_raw_sources: string[];
+  allow_online: boolean;
+  allow_public_sourcing: boolean;
+  allow_auto_train: boolean;
+  auto_pre_dereverb: boolean;
+  auto_harmony_mode: StudioHarmonyMode;
+  auto_harmony_gain_db: number;
+  batch_queue_character: string;
+  batch_queue_items: BatchCoverQueueItem[];
+  batch_queue_out_dir: string;
+  batch_queue_preset: LoudnessPreset | "none";
+}
