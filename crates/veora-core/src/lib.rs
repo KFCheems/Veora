@@ -13,6 +13,7 @@ pub mod db;
 pub mod director;
 pub mod fixtures;
 pub mod hunter;
+pub mod live_vc;
 pub mod local_onnx;
 pub mod models;
 pub mod neural_bridge;
@@ -47,6 +48,11 @@ pub use hunter::{
     ModelTier, PublicSourcingConfig, PublicSourcingOutcome, RegisterAssetInput, SourcingQuerySpec,
     UpdateAssetInput, VaultAssetHealthItem, VaultHealthReport, VocalRangeProfile, VoiceHuntPlan,
     VoiceHuntRequest,
+};
+pub use live_vc::{
+    decode_pcm16_mono_b64, encode_pcm16_mono_b64, run_live_vc_preview_file, LiveVcChunkResult,
+    LiveVcPreviewConfig, LiveVcRingBuffer, LiveVcSession, LiveVcStreamSummary, LiveVcVadGate,
+    MAX_LIVE_VC_CHUNK_SAMPLES,
 };
 pub use local_onnx::{
     clear_local_onnx_session_pool, compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx,

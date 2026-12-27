@@ -1110,6 +1110,37 @@ export interface ConfigureLocalOnnxPayload {
   execution_provider: LocalOnnxExecutionProvider;
 }
 
+export interface LiveVcPreviewConfig {
+  sample_rate: number;
+  block_ms: number;
+  context_ms: number;
+  crossfade_ms: number;
+  vad_threshold_db: number;
+  vad_hangover_ms: number;
+  semitone_shift: number;
+  formant_shift: number;
+  index_rate: number;
+  rvc_model_path: string | null;
+  rvc_index_path: string | null;
+  reference_clip_path: string | null;
+  fallback_policy: FallbackPolicy;
+}
+
+export interface LiveVcChunkResult {
+  sample_rate: number;
+  num_samples: number;
+  audio_pcm16_b64: string;
+  vad_active: boolean;
+  skipped_silence: boolean;
+  input_rms_db: number;
+  output_rms_db: number;
+  latency_ms: number;
+  rtf: number;
+  backend_used: string;
+  is_studio_neural: boolean;
+  warnings: string[];
+}
+
 export interface AutonomousCoverOutcome {
   plan: VoiceHuntPlan;
   executed_tier: HuntTier;

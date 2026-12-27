@@ -41,6 +41,7 @@ pub fn run() {
                 active_scene_id: Mutex::new(None),
                 batch_queue_cancel: Arc::new(AtomicBool::new(false)),
                 batch_queue_running: Arc::new(AtomicBool::new(false)),
+                live_vc_session: Arc::new(std::sync::Mutex::new(None)),
             });
 
             let handle = app.handle().clone();
@@ -135,6 +136,8 @@ pub fn run() {
             commands::get_local_onnx_status,
             commands::configure_local_onnx,
             commands::clear_local_onnx_session_pool_cmd,
+            commands::process_live_vc_chunk_cmd,
+            commands::reset_live_vc_session_cmd,
             commands::export_master_with_preset,
             commands::remix_vocal_with_backing,
             commands::load_studio_session_snapshot,

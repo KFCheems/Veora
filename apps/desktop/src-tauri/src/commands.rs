@@ -22,7 +22,8 @@ use veora_core::{
     BatchCoverQueueItem, BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
     DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
-    HardwareStatus, LivingScene, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
+    HardwareStatus, LiveVcChunkResult, LiveVcPreviewConfig, LiveVcSession, LivingScene,
+    LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
     ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig, NeuralNodeStatus, NeuralTrainJobStatus,
     NeuralTrainRequest, OnnxSessionPoolStats, PipelineOrchestrator, RegisterAssetInput,
     SceneDirector, StemAuditionWindow, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
@@ -45,6 +46,7 @@ pub struct AppState {
     pub active_scene_id: Mutex<Option<String>>,
     pub batch_queue_cancel: Arc<AtomicBool>,
     pub batch_queue_running: Arc<AtomicBool>,
+    pub live_vc_session: Arc<std::sync::Mutex<Option<LiveVcSession>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1421,6 +1423,64 @@ pub async fn clear_local_onnx_session_pool_cmd() -> Result<OnnxSessionPoolStats,
     .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveVcChunkPayload {
+    pub audio_pcm16_b64: String,
+    #[serde(default)]
+    pub config: LiveVcPreviewConfig,
+}
+
+#[tauri::command]
+pub async fn process_live_vc_chunk_cmd(
+    state: State<'_, AppState>,
+    payload: LiveVcChunkPayload,
+) -> Result<LiveVcChunkResult, String> {
+    let data_dir = state.orch.data_dir.clone();
+    let session_arc = Arc::clone(&state.live_vc_session);
+    tokio::task::spawn_blocking(move || {
+        let onnx_cfg = LocalOnnxConfig::load(&data_dir).ok();
+        let node_cfg = NeuralNodeConfig::load(&data_dir).ok();
+        let clean_cfg = payload.config.sanitized();
+        let mut guard = session_arc
+            .lock()
+            .map_err(|_| "live_vc_session lock poisoned".to_string())?;
+        let session = match guard.as_mut() {
+            Some(existing) => {
+                if *existing.config() != clean_cfg {
+                    existing.reconfigure(clean_cfg);
+                }
+                existing
+            }
+            None => guard.insert(LiveVcSession::new(clean_cfg)),
+        };
+        session
+            .process_pcm16_b64_chunk(
+                &payload.audio_pcm16_b64,
+                onnx_cfg.as_ref(),
+                node_cfg.as_ref(),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn reset_live_vc_session_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    let session_arc = Arc::clone(&state.live_vc_session);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = session_arc
+            .lock()
+            .map_err(|_| "live_vc_session lock poisoned".to_string())?;
+        if let Some(session) = guard.as_mut() {
+            session.reset();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn export_master_with_preset(
     request: MasterExportRequest,
@@ -2271,5 +2331,30 @@ mod tests {
         assert_eq!(clean.train_epochs, 2000);
         assert_eq!(clean.curate_inputs.len(), MAX_PERSISTED_SOURCE_PATHS);
         assert_eq!(clean.batch_queue_items.len(), MAX_PERSISTED_BATCH_ITEMS);
+    }
+
+    #[test]
+    fn live_vc_chunk_payload_roundtrip_and_vad_gate() {
+        let raw_samples = vec![0.0_f32; 4_800];
+        let b64 = veora_core::encode_pcm16_mono_b64(&raw_samples);
+        let json = serde_json::json!({
+            "audio_pcm16_b64": b64,
+            "config": {
+                "sample_rate": 48000,
+                "block_ms": 320,
+                "vad_threshold_db": -40.0,
+                "semitone_shift": 3.0
+            }
+        })
+        .to_string();
+        let payload: LiveVcChunkPayload = serde_json::from_str(&json).unwrap();
+        let mut session = LiveVcSession::new(payload.config.sanitized());
+        let res = session
+            .process_pcm16_b64_chunk(&payload.audio_pcm16_b64, None, None)
+            .unwrap();
+        assert!(!res.vad_active);
+        assert!(res.skipped_silence);
+        assert_eq!(res.num_samples, 4_800);
+        assert_eq!(res.backend_used, "vad-gate:silence-bypass");
     }
 }

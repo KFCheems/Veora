@@ -9,11 +9,11 @@ use veora_core::{
     download_community_rvc_model, execute_autonomous_cover,
     execute_batch_cover_queue_with_progress, hunt_voice_waterfall, local_onnx_session_pool_stats,
     native_simd_profile, poll_neural_train, probe_local_onnx, probe_neural_node,
-    prune_curated_dataset_slices, register_trained_voice_to_vault, submit_neural_train,
+    prune_curated_dataset_slices, register_trained_voice_to_vault, run_live_vc_preview_file, submit_neural_train,
     surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest, BatchAutoPatchRequest,
     BatchCoverQueueItem, BatchCoverQueueRequest, CharacterAssetVault, CommunityDownloadRequest,
-    ExportRequest, FallbackPolicy, LocalOnnxConfig, LocalOnnxExecutionProvider, ModelTier,
-    NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
+    ExportRequest, FallbackPolicy, LiveVcPreviewConfig, LocalOnnxConfig, LocalOnnxExecutionProvider,
+    ModelTier, NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
     PublicSourcingConfig, RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState,
     UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
 };
@@ -66,6 +66,7 @@ USAGE:
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
   veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--json]
   veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
+  veora live-preview --input <mic.wav> --output <out.wav> [--model <voice.onnx|.pth>] [--index <voice.veora_index>] [--ref <clip.wav>] [--semitone 0] [--formant 0] [--index-rate 0.5] [--block-ms 320] [--vad-db -42] [--strict] [--json]
   veora produce --song <audio> [--voice <voice.vvoice|vocal.wav>] [OPTIONS]
   veora --version
 
@@ -132,6 +133,7 @@ async fn main() {
         "patch" => run_patch(&args),
         "master" => run_master(&args),
         "remix" => run_remix(&args),
+        "live-preview" => run_live_preview(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
         _ => {
@@ -1728,6 +1730,93 @@ fn run_onnx(args: &[String]) {
     }
 }
 
+fn execute_live_preview_command(args: &[String], data_dir: &Path) -> Result<String, String> {
+    let input = parse_arg(args, "--input")
+        .ok_or_else(|| "Missing required --input <audio>".to_string())?;
+    let output = parse_arg(args, "--output")
+        .ok_or_else(|| "Missing required --output <out.wav>".to_string())?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let mut cfg = LiveVcPreviewConfig::default();
+    if let Some(m) = parse_arg(args, "--model") {
+        cfg.rvc_model_path = Some(m);
+    }
+    if let Some(idx) = parse_arg(args, "--index") {
+        cfg.rvc_index_path = Some(idx);
+    }
+    if let Some(r) = parse_arg(args, "--ref") {
+        cfg.reference_clip_path = Some(r);
+    }
+    if let Some(st) = parse_arg(args, "--semitone") {
+        cfg.semitone_shift = st
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --semitone '{st}'"))?;
+    }
+    if let Some(fm) = parse_arg(args, "--formant") {
+        cfg.formant_shift = fm
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --formant '{fm}'"))?;
+    }
+    if let Some(ir) = parse_arg(args, "--index-rate") {
+        cfg.index_rate = ir
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --index-rate '{ir}'"))?;
+    }
+    if let Some(bm) = parse_arg(args, "--block-ms") {
+        cfg.block_ms = bm
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --block-ms '{bm}'"))?;
+    }
+    if let Some(vd) = parse_arg(args, "--vad-db") {
+        cfg.vad_threshold_db = vd
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --vad-db '{vd}'"))?;
+    }
+    if args.iter().any(|a| a == "--strict") {
+        cfg.fallback_policy = FallbackPolicy::StrictStudio;
+    }
+    let onnx_cfg = LocalOnnxConfig::load(data_dir).ok();
+    let node_cfg = NeuralNodeConfig::load(data_dir).ok();
+    let summary = run_live_vc_preview_file(
+        Path::new(&input),
+        Path::new(&output),
+        &cfg,
+        onnx_cfg.as_ref(),
+        node_cfg.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if as_json {
+        return serde_json::to_string_pretty(&summary).map_err(|e| e.to_string());
+    }
+    let mut out = format!(
+        "[Veora Live VC Preview] backend={} studio_neural={} blocks={}(voiced={}, gated_silence={}) avg_latency={:.1}ms avg_rtf={:.3}x -> {}",
+        summary.backend_used,
+        summary.is_studio_neural,
+        summary.blocks_total,
+        summary.blocks_voiced,
+        summary.blocks_gated_silence,
+        summary.avg_latency_ms,
+        summary.avg_rtf,
+        summary.output_path
+    );
+    for w in &summary.warnings {
+        out.push_str(&format!("\n  [WARN] {w}"));
+    }
+    Ok(out)
+}
+
+fn run_live_preview(args: &[String]) {
+    let data_dir = parse_arg(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    match execute_live_preview_command(args, &data_dir) {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("Live VC preview failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn execute_master_command(args: &[String]) -> Result<String, String> {
     let input_path = parse_arg(args, "--input")
         .ok_or_else(|| "missing --input <audio_path>".to_string())?;
@@ -2256,6 +2345,48 @@ mod tests {
         assert_eq!(parsed.preset, LoudnessPreset::Spotify);
         assert!(parsed.qc.compliant);
         assert!(out_flac.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_live_preview_json_roundtrip() {
+        let tmp = unique_tmp_dir("veora_cli_live_vc");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("mic.wav");
+        let dst = tmp.join("live_out.wav");
+        let sr = 48_000u32;
+        let mut samples = vec![0.0_f32; sr as usize];
+        for (i, s) in samples.iter_mut().take(sr as usize / 2).enumerate() {
+            *s = 0.25 * (2.0 * PI * 261.63 * (i as f32 / sr as f32)).sin();
+        }
+        export_wav(&AudioBuffer::from_planar(sr, vec![samples]).unwrap(), &src, WavBitDepth::Int24, sr).unwrap();
+
+        let json_out = execute_live_preview_command(
+            &sv(&[
+                "live-preview",
+                "--input",
+                &src.to_string_lossy(),
+                "--output",
+                &dst.to_string_lossy(),
+                "--semitone",
+                "2",
+                "--block-ms",
+                "250",
+                "--vad-db",
+                "-40",
+                "--json",
+            ]),
+            &tmp,
+        )
+        .unwrap();
+        let summary: veora_core::LiveVcStreamSummary = serde_json::from_str(&json_out).unwrap();
+        assert!(summary.blocks_total >= 4);
+        assert!(summary.blocks_voiced >= 2);
+        assert!(summary.blocks_gated_silence >= 1);
+        assert!(!summary.is_studio_neural);
+        assert!(summary.warnings.iter().any(|w| w.contains("PREVIEW DEGRADATION")));
+        assert!(dst.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

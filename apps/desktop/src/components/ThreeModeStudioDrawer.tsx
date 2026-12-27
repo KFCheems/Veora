@@ -9,6 +9,8 @@ import {
   Download,
   FolderOpen,
   Layers,
+  Mic,
+  MicOff,
   Plus,
   Search,
   Sparkles,
@@ -50,6 +52,7 @@ import type {
   VocalQualityReport,
   AutonomousCoverOutcome,
   ConfigureLocalOnnxPayload,
+  LiveVcChunkResult,
   LocalOnnxExecutionProvider,
   LocalOnnxStatus,
   VoiceHuntPlan,
@@ -301,6 +304,36 @@ export function ThreeModeStudioDrawer({
     session_pool_max_mb: 2048,
     prefer_fp16: true,
     execution_provider: "auto",
+  });
+
+  // Mode 1: Realtime Live VC Preview (pure-Rust ring buffer + VAD gate + warm ONNX RVC v2)
+  const [liveVcExpanded, setLiveVcExpanded] = useState(false);
+  const [liveVcActive, setLiveVcActive] = useState(false);
+  const [liveVcVadDb, setLiveVcVadDb] = useState(-42);
+  const [liveVcSemitone, setLiveVcSemitone] = useState(0);
+  const [liveVcBlockMs, setLiveVcBlockMs] = useState(320);
+  const [liveVcVoiceId, setLiveVcVoiceId] = useState<string>("");
+  const [liveVcTelemetry, setLiveVcTelemetry] = useState<LiveVcChunkResult | null>(null);
+  const liveVcRef = useRef<{
+    stream: MediaStream | null;
+    ctx: AudioContext | null;
+    proc: ScriptProcessorNode | null;
+    src: MediaStreamAudioSourceNode | null;
+    acc: Float32Array;
+    accLen: number;
+    inFlight: boolean;
+    nextPlayTime: number;
+    active: boolean;
+  }>({
+    stream: null,
+    ctx: null,
+    proc: null,
+    src: null,
+    acc: new Float32Array(0),
+    accLen: 0,
+    inFlight: false,
+    nextPlayTime: 0,
+    active: false,
   });
 
   // Mode 1/3 Master Export & Streaming Loudness Presets
@@ -730,6 +763,181 @@ export function ThreeModeStudioDrawer({
       onToast(`清空 ONNX 缓存池失败: ${e}`, true);
     } finally {
       setOnnxBusy(false);
+    }
+  };
+
+  const stopLiveVcPreview = useCallback(() => {
+    const st = liveVcRef.current;
+    st.active = false;
+    st.inFlight = false;
+    st.accLen = 0;
+    if (st.proc) {
+      st.proc.onaudioprocess = null;
+      try {
+        st.proc.disconnect();
+      } catch {
+        /* ignore */
+      }
+      st.proc = null;
+    }
+    if (st.src) {
+      try {
+        st.src.disconnect();
+      } catch {
+        /* ignore */
+      }
+      st.src = null;
+    }
+    if (st.stream) {
+      st.stream.getTracks().forEach((t) => t.stop());
+      st.stream = null;
+    }
+    if (st.ctx) {
+      st.ctx.close().catch(() => undefined);
+      st.ctx = null;
+    }
+    setLiveVcActive(false);
+    invoke("reset_live_vc_session_cmd").catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopLiveVcPreview();
+    };
+  }, [stopLiveVcPreview]);
+
+  const startLiveVcPreview = async () => {
+    if (liveVcRef.current.active) {
+      stopLiveVcPreview();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      onToast("当前环境不支持麦克风实时采集 (getUserMedia)", true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+      const ctx = new AudioContext({ sampleRate: 48000 });
+      const sr = ctx.sampleRate;
+      const targetSamples = Math.max(4096, Math.round((sr * liveVcBlockMs) / 1000));
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+
+      const st = liveVcRef.current;
+      st.stream = stream;
+      st.ctx = ctx;
+      st.src = src;
+      st.proc = proc;
+      st.acc = new Float32Array(targetSamples * 2);
+      st.accLen = 0;
+      st.inFlight = false;
+      st.nextPlayTime = ctx.currentTime + 0.05;
+      st.active = true;
+
+      const selectedAsset = vaultAssets.find((a) => a.asset_id === liveVcVoiceId) ?? null;
+      const rvcModelPath = selectedAsset?.model_path ?? onnxForm.rvc_model_path ?? null;
+      const rvcIndexPath = selectedAsset?.index_path ?? onnxForm.rvc_index_path ?? null;
+
+      proc.onaudioprocess = (ev) => {
+        if (!st.active) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        if (st.accLen + input.length > st.acc.length) {
+          st.accLen = 0;
+        }
+        st.acc.set(input, st.accLen);
+        st.accLen += input.length;
+
+        if (st.accLen < targetSamples || st.inFlight) return;
+
+        const block = st.acc.slice(0, targetSamples);
+        const rem = st.accLen - targetSamples;
+        if (rem > 0) {
+          st.acc.copyWithin(0, targetSamples, st.accLen);
+        }
+        st.accLen = rem;
+        st.inFlight = true;
+
+        // Encode mono Float32 -> little-endian PCM16 Base64
+        const pcmBytes = new Uint8Array(block.length * 2);
+        const view = new DataView(pcmBytes.buffer);
+        for (let i = 0; i < block.length; i++) {
+          const s = Math.max(-1, Math.min(1, block[i]));
+          view.setInt16(i * 2, Math.round(s * 32767), true);
+        }
+        let bin = "";
+        for (let i = 0; i < pcmBytes.length; i += 0x8000) {
+          bin += String.fromCharCode(...pcmBytes.subarray(i, i + 0x8000));
+        }
+        const b64 = btoa(bin);
+
+        invoke<LiveVcChunkResult>("process_live_vc_chunk_cmd", {
+          payload: {
+            audio_pcm16_b64: b64,
+            config: {
+              sample_rate: sr,
+              block_ms: liveVcBlockMs,
+              context_ms: Math.max(liveVcBlockMs * 3, 960),
+              crossfade_ms: 24,
+              vad_threshold_db: liveVcVadDb,
+              vad_hangover_ms: 180,
+              semitone_shift: liveVcSemitone,
+              formant_shift: 0,
+              index_rate: onnxForm.rvc_index_rate ?? 0.5,
+              rvc_model_path: rvcModelPath,
+              rvc_index_path: rvcIndexPath,
+              reference_clip_path: null,
+              fallback_policy: nodeCfg.fallback_policy,
+            },
+          },
+        })
+          .then((res) => {
+            if (!st.active || !st.ctx) return;
+            setLiveVcTelemetry(res);
+            if (!res.skipped_silence && res.audio_pcm16_b64) {
+              const rawStr = atob(res.audio_pcm16_b64);
+              const nSamples = Math.floor(rawStr.length / 2);
+              if (nSamples > 0) {
+                const ab = st.ctx.createBuffer(1, nSamples, res.sample_rate);
+                const ch = ab.getChannelData(0);
+                for (let i = 0; i < nSamples; i++) {
+                  const lo = rawStr.charCodeAt(i * 2);
+                  const hi = rawStr.charCodeAt(i * 2 + 1);
+                  const val = (hi << 8) | lo;
+                  ch[i] = (val >= 0x8000 ? val - 0x10000 : val) / 32768;
+                }
+                const player = st.ctx.createBufferSource();
+                player.buffer = ab;
+                player.connect(st.ctx.destination);
+                const now = st.ctx.currentTime;
+                const startAt = Math.max(now + 0.01, st.nextPlayTime);
+                player.start(startAt);
+                st.nextPlayTime = startAt + ab.duration;
+              }
+            }
+          })
+          .catch((err) => {
+            onToast(`实时试音失败: ${err}`, true);
+            stopLiveVcPreview();
+          })
+          .finally(() => {
+            st.inFlight = false;
+          });
+      };
+
+      src.connect(proc);
+      proc.connect(ctx.destination);
+      setLiveVcActive(true);
+      onToast("已启动麦克风实时选音色试音（VAD 门控防静音伪影）");
+    } catch (e) {
+      stopLiveVcPreview();
+      onToast(`无法开启麦克风实时试音: ${e}`, true);
     }
   };
 
@@ -2888,6 +3096,123 @@ export function ThreeModeStudioDrawer({
       <div className="tm-body">
         {tab === "qc_patch" && (
           <>
+            <div className="tm-card" style={{ padding: "8px 10px" }}>
+              <div className="lab-section-title" style={{ marginBottom: liveVcExpanded ? 6 : 0 }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {liveVcActive ? <Mic size={12} color="#7dffb0" /> : <MicOff size={12} />}
+                  麦克风实时选音色试音 (Live VC Preview · 环形缓冲 + VAD 门控)
+                </span>
+                <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                  {liveVcActive && liveVcTelemetry && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10,
+                        color: liveVcTelemetry.vad_active ? "#7dffb0" : "var(--ink-secondary)",
+                      }}
+                    >
+                      {liveVcTelemetry.vad_active ? "VOICED" : "VAD SILENCE"} ·{" "}
+                      {liveVcTelemetry.latency_ms}ms · {liveVcTelemetry.rtf.toFixed(2)}x
+                    </span>
+                  )}
+                  <button
+                    onClick={() => setLiveVcExpanded((v) => !v)}
+                    style={{ fontSize: 10.5, padding: "2px 8px" }}
+                  >
+                    {liveVcExpanded ? "收起试音" : "展开试音"}
+                  </button>
+                </div>
+              </div>
+
+              {liveVcExpanded && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="tm-row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <select
+                      value={liveVcVoiceId}
+                      onChange={(e) => setLiveVcVoiceId(e.target.value)}
+                      disabled={liveVcActive}
+                      style={{ flex: 1, minWidth: 140, padding: "3px 6px", fontSize: 10.5 }}
+                    >
+                      <option value="">默认本地 ONNX RVC v2 模型</option>
+                      {vaultAssets.map((a) => (
+                        <option key={a.asset_id} value={a.asset_id}>
+                          {a.character_name} ({a.model_tier})
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={liveVcBlockMs}
+                      onChange={(e) => setLiveVcBlockMs(parseInt(e.target.value, 10))}
+                      disabled={liveVcActive}
+                      style={{ padding: "3px 6px", fontSize: 10.5 }}
+                    >
+                      <option value={250}>块长 250ms</option>
+                      <option value={320}>块长 320ms</option>
+                      <option value={500}>块长 500ms</option>
+                    </select>
+                    <button
+                      className={liveVcActive ? "" : "cta-cyan"}
+                      onClick={startLiveVcPreview}
+                      style={{
+                        fontSize: 10.5,
+                        padding: "3px 10px",
+                        borderColor: liveVcActive ? "#ef5b5b" : undefined,
+                        color: liveVcActive ? "#ff9c9c" : undefined,
+                      }}
+                    >
+                      {liveVcActive ? "停止试音" : "开始麦克风试音"}
+                    </button>
+                  </div>
+
+                  <div className="tm-row" style={{ gap: 10, flexWrap: "wrap", fontSize: 10.5 }}>
+                    <label className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span>VAD 门限 {liveVcVadDb} dB</span>
+                      <input
+                        type="range"
+                        min={-60}
+                        max={-20}
+                        step={1}
+                        value={liveVcVadDb}
+                        disabled={liveVcActive}
+                        onChange={(e) => setLiveVcVadDb(parseInt(e.target.value, 10))}
+                        style={{ width: 74 }}
+                      />
+                    </label>
+                    <label className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span>移调 {liveVcSemitone >= 0 ? `+${liveVcSemitone}` : liveVcSemitone} st</span>
+                      <input
+                        type="range"
+                        min={-12}
+                        max={12}
+                        step={1}
+                        value={liveVcSemitone}
+                        disabled={liveVcActive}
+                        onChange={(e) => setLiveVcSemitone(parseInt(e.target.value, 10))}
+                        style={{ width: 74 }}
+                      />
+                    </label>
+                    {liveVcTelemetry && (
+                      <span
+                        className="mono"
+                        style={{
+                          marginLeft: "auto",
+                          color: liveVcTelemetry.is_studio_neural ? "#7dffb0" : "#fbbf24",
+                        }}
+                      >
+                        [{liveVcTelemetry.backend_used}]
+                      </span>
+                    )}
+                  </div>
+
+                  {liveVcTelemetry?.warnings && liveVcTelemetry.warnings.length > 0 && (
+                    <div style={{ color: "#fbbf24", fontSize: 10.5 }}>
+                      {liveVcTelemetry.warnings[0]}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="tm-card">
               <div className="lab-section-title">
                 <span>Mode 1 · 干声破音巡检与标红定位</span>
