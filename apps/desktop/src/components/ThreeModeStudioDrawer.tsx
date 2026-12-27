@@ -139,6 +139,8 @@ export function ThreeModeStudioDrawer({
   const [remixBreathControl, setRemixBreathControl] = useState(0);
   const [remixCompAmount, setRemixCompAmount] = useState(0.35);
   const [remixPresenceDb, setRemixPresenceDb] = useState(0);
+  const [remixRefTonePath, setRemixRefTonePath] = useState("");
+  const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixBusy, setRemixBusy] = useState(false);
   const [remixResult, setRemixResult] = useState<VocalBackingRemixResult | null>(null);
   const [capsulePath, setCapsulePath] = useState("");
@@ -1586,6 +1588,8 @@ export function ThreeModeStudioDrawer({
           target_lufs_override: null,
           true_peak_ceiling_override: null,
           target_sample_rate: null,
+          reference_match_path: remixRefTonePath.trim() ? remixRefTonePath.trim() : null,
+          reference_match_strength: remixRefToneStrength,
         },
       });
       setRemixResult(res);
@@ -3959,6 +3963,30 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 54 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
+                          参考音色
+                          <input
+                            className="veora-input"
+                            style={{ width: 130, fontSize: 10, padding: "2px 6px" }}
+                            value={remixRefTonePath}
+                            onChange={(e) => setRemixRefTonePath(e.target.value)}
+                            placeholder="参考曲路径（可选）"
+                          />
+                        </label>
+                        {remixRefTonePath.trim() && (
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="参考音色匹配强度 (0–100%)">
+                            匹配 <span className="mono">{Math.round(remixRefToneStrength * 100)}%</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={remixRefToneStrength}
+                              onChange={(e) => setRemixRefToneStrength(Number(e.target.value))}
+                              style={{ width: 52 }}
+                            />
+                          </label>
+                        )}
                         <button className="cta-cyan" onClick={runMode1BackingRemix} disabled={remixBusy}>
                           <Download size={11} /> {remixBusy ? "重混母带中..." : `一键重混导出 (${masterFormat.toUpperCase()})`}
                         </button>
@@ -3968,6 +3996,7 @@ export function ThreeModeStudioDrawer({
                           已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP
                           {remixResult.harmony_report ? ` · 和声 ${remixResult.harmony_report.detected_scale} (${remixResult.harmony_report.harmony_gain_db >= 0 ? "+" : ""}${remixResult.harmony_report.harmony_gain_db.toFixed(1)} dB)` : ""}
                           {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
+                          {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
                           {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                         </div>
                       )}

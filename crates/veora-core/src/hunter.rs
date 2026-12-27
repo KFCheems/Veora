@@ -3188,6 +3188,8 @@ where
                             target_lufs_override: None,
                             true_peak_ceiling_override: None,
                             target_sample_rate: None,
+                            reference_match_path: None,
+                            reference_match_strength: 0.65,
                         }) {
                             Ok(exp) => exported_master_path = Some(exp.output_path),
                             Err(e) => export_err = Some(format!("master export failed: {e}")),
@@ -3717,6 +3719,8 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 target_lufs_override: None,
                 true_peak_ceiling_override: None,
                 target_sample_rate: None,
+                reference_match_path: None,
+                reference_match_strength: 0.65,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {

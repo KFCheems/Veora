@@ -1,5 +1,7 @@
+use std::f64::consts::PI;
 use std::path::Path;
 
+use rustfft::{num_complex::Complex, FftPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
@@ -471,6 +473,396 @@ impl LoudnessPreset {
     }
 }
 
+/// Maximum safe tonal boost/cut applied per band by the reference spectral balance matcher (±4 dB).
+pub const SPECTRAL_MATCH_MAX_GAIN_DB: f32 = 4.0;
+
+/// Standard ISO studio mastering center frequencies (Hz) for 1/3-octave smoothed spectral matching.
+pub const SPECTRAL_MATCH_BANDS_HZ: [f32; 9] = [
+    63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 12000.0,
+];
+
+fn default_spectral_match_strength() -> f32 {
+    0.65
+}
+
+/// Per-band applied EQ delta reported by [`match_spectral_balance_in_place`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SpectralBandDelta {
+    pub center_hz: f32,
+    pub applied_gain_db: f32,
+}
+
+/// Verified telemetry returned by [`match_spectral_balance_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralMatchReport {
+    pub strength: f32,
+    pub max_boost_db: f32,
+    pub max_cut_db: f32,
+    pub rms_delta_db: f32,
+    pub bands: Vec<SpectralBandDelta>,
+}
+
+/// Compute energy-weighted 1/3-octave smoothed band profile in dB across active frames.
+fn compute_smoothed_band_profile_db(buffer: &AudioBuffer) -> Option<[f64; 9]> {
+    let frames = buffer.num_frames();
+    let channels = buffer.num_channels();
+    let sr = buffer.sample_rate;
+    if frames == 0 || channels == 0 || sr < 8_000 {
+        return None;
+    }
+
+    const FFT_SIZE: usize = 4096;
+    let max_windows = 128usize;
+    let base_hop = FFT_SIZE / 2;
+    let total_windows = if frames <= FFT_SIZE {
+        1
+    } else {
+        (frames - FFT_SIZE) / base_hop + 1
+    };
+    let stride = (total_windows / max_windows).max(1);
+    let step = base_hop * stride;
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(FFT_SIZE);
+
+    let hann: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| {
+            let phase = 2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32;
+            0.5 * (1.0 - phase.cos())
+        })
+        .collect();
+
+    // Precompute triangular log-frequency weights around each mastering band (±0.42 octave).
+    let half_bins = FFT_SIZE / 2;
+    let bin_hz = sr as f64 / FFT_SIZE as f64;
+    let nyquist_guard = sr as f64 * 0.46;
+    let mut band_weights: [Vec<(usize, f64)>; 9] = std::array::from_fn(|_| Vec::new());
+    let mut band_weight_sums = [0.0_f64; 9];
+
+    for (b, &fc) in SPECTRAL_MATCH_BANDS_HZ.iter().enumerate() {
+        let fc_f64 = fc as f64;
+        if fc_f64 >= nyquist_guard {
+            continue;
+        }
+        let lo_hz = (fc_f64 * 2.0_f64.powf(-0.42)).max(bin_hz);
+        let hi_hz = (fc_f64 * 2.0_f64.powf(0.42)).min(nyquist_guard);
+        let lo_bin = ((lo_hz / bin_hz).floor() as usize).clamp(1, half_bins - 1);
+        let hi_bin = ((hi_hz / bin_hz).ceil() as usize).clamp(lo_bin, half_bins - 1);
+        for k in lo_bin..=hi_bin {
+            let f = k as f64 * bin_hz;
+            let oct_dist = (f / fc_f64).log2().abs();
+            let w = (1.0 - oct_dist / 0.42).max(0.0);
+            if w > 0.0 {
+                band_weights[b].push((k, w));
+                band_weight_sums[b] += w;
+            }
+        }
+    }
+
+    let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
+    let mut band_power_acc = [0.0_f64; 9];
+    let mut active_windows = 0usize;
+    let min_active_rms_sq = 1.78e-3_f64 * 1.78e-3_f64; // ~ -55 dBFS gate
+
+    let mut pos = 0usize;
+    while pos < frames {
+        let mut energy = 0.0_f64;
+        for i in 0..FFT_SIZE {
+            let idx = pos + i;
+            let mono = if idx < frames {
+                let mut sum = 0.0_f32;
+                for ch in &buffer.channels {
+                    let s = ch[idx];
+                    if s.is_finite() {
+                        sum += s;
+                    }
+                }
+                sum / channels as f32
+            } else {
+                0.0
+            };
+            energy += (mono as f64) * (mono as f64);
+            fft_buf[i] = Complex::new(mono * hann[i], 0.0);
+        }
+
+        let valid_len = (frames - pos).clamp(1, FFT_SIZE) as f64;
+        if energy / valid_len >= min_active_rms_sq {
+            fft.process(&mut fft_buf);
+            for b in 0..9 {
+                if band_weight_sums[b] <= 0.0 {
+                    continue;
+                }
+                let mut p = 0.0_f64;
+                for &(k, w) in &band_weights[b] {
+                    let c = fft_buf[k];
+                    let mag_sq = (c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64);
+                    p += mag_sq * w;
+                }
+                band_power_acc[b] += p / band_weight_sums[b];
+            }
+            active_windows += 1;
+        }
+
+        if frames <= FFT_SIZE {
+            break;
+        }
+        pos = pos.saturating_add(step);
+        if pos + FFT_SIZE > frames && pos < frames {
+            break;
+        }
+    }
+
+    if active_windows == 0 {
+        return None;
+    }
+
+    let inv_w = 1.0 / active_windows as f64;
+    let mut profile_db = [0.0_f64; 9];
+    for b in 0..9 {
+        let avg_p = (band_power_acc[b] * inv_w).max(1.0e-18);
+        profile_db[b] = 10.0 * avg_p.log10();
+    }
+    Some(profile_db)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MasteringBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl MasteringBiquad {
+    fn from_band(sample_rate: f64, band_idx: usize, freq_hz: f64, gain_db: f64) -> Self {
+        let freq = freq_hz.clamp(20.0, sample_rate * 0.45);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let a = 10.0_f64.powf(gain_db / 40.0);
+
+        if band_idx == 0 {
+            // Smooth LowShelf for 63 Hz sub/bass anchor
+            let q = 0.707_f64;
+            let alpha = sin_w / (2.0 * q);
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let a0 = (a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha;
+            Self {
+                b0: a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha) / a0,
+                b1: 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w) / a0,
+                b2: a * ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha) / a0,
+                a1: -2.0 * ((a - 1.0) + (a + 1.0) * cos_w) / a0,
+                a2: ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha) / a0,
+            }
+        } else if band_idx == 8 {
+            // Smooth HighShelf for 12 kHz air band
+            let q = 0.707_f64;
+            let alpha = sin_w / (2.0 * q);
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let a0 = (a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha;
+            Self {
+                b0: a * ((a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha) / a0,
+                b1: -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w) / a0,
+                b2: a * ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha) / a0,
+                a1: 2.0 * ((a - 1.0) - (a + 1.0) * cos_w) / a0,
+                a2: ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha) / a0,
+            }
+        } else {
+            // Gentle mastering Peak bell (Q = 1.05) for smooth octave-spaced transitions
+            let q = 1.05_f64;
+            let alpha = sin_w / (2.0 * q);
+            let a0 = 1.0 + alpha / a;
+            Self {
+                b0: (1.0 + alpha * a) / a0,
+                b1: -2.0 * cos_w / a0,
+                b2: (1.0 - alpha * a) / a0,
+                a1: -2.0 * cos_w / a0,
+                a2: (1.0 - alpha / a) / a0,
+            }
+        }
+    }
+}
+
+/// Match `target`'s long-term 1/3-octave smoothed spectral balance toward `reference` in-place
+/// using a 9-band minimum-phase mastering EQ strictly clamped to `±4.0 dB` per band.
+///
+/// Mean-centers relative spectral deltas so only tonal tilt/timbre is matched while overall
+/// loudness remains governed by downstream ITU-R BS.1770-4 LUFS normalization.
+pub fn match_spectral_balance_in_place(
+    target: &mut AudioBuffer,
+    reference: &AudioBuffer,
+    strength: f32,
+) -> SpectralMatchReport {
+    let clean_strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    sanitize_non_finite_in_place(target);
+
+    let zero_report = || SpectralMatchReport {
+        strength: clean_strength,
+        max_boost_db: 0.0,
+        max_cut_db: 0.0,
+        rms_delta_db: 0.0,
+        bands: SPECTRAL_MATCH_BANDS_HZ
+            .iter()
+            .map(|&center_hz| SpectralBandDelta {
+                center_hz,
+                applied_gain_db: 0.0,
+            })
+            .collect(),
+    };
+
+    if clean_strength <= 0.01
+        || target.num_frames() == 0
+        || target.num_channels() == 0
+        || reference.num_frames() == 0
+        || reference.num_channels() == 0
+    {
+        return zero_report();
+    }
+
+    let (Some(target_db), Some(ref_db)) = (
+        compute_smoothed_band_profile_db(target),
+        compute_smoothed_band_profile_db(reference),
+    ) else {
+        return zero_report();
+    };
+
+    let nyquist_guard = target.sample_rate.min(reference.sample_rate) as f64 * 0.45;
+    let mut raw_delta = [0.0_f64; 9];
+    let mut active = [false; 9];
+    let mut sum_delta = 0.0_f64;
+    let mut active_count = 0usize;
+
+    for i in 0..9 {
+        if (SPECTRAL_MATCH_BANDS_HZ[i] as f64) < nyquist_guard {
+            let d = (ref_db[i] - target_db[i]).clamp(-24.0, 24.0);
+            raw_delta[i] = d;
+            active[i] = true;
+            sum_delta += d;
+            active_count += 1;
+        }
+    }
+    if active_count == 0 {
+        return zero_report();
+    }
+
+    let mean_delta = sum_delta / active_count as f64;
+    let mut centered = [0.0_f64; 9];
+    let mut sq_sum = 0.0_f64;
+    for i in 0..9 {
+        if active[i] {
+            centered[i] = raw_delta[i] - mean_delta;
+            sq_sum += centered[i] * centered[i];
+        }
+    }
+    let rms_delta_db = (sq_sum / active_count as f64).sqrt() as f32;
+
+    // 3-tap [0.2, 0.6, 0.2] 1/3-octave neighbor smoothing to avoid sharp resonant notches.
+    let mut applied_db = [0.0_f32; 9];
+    let mut max_boost_db = 0.0_f32;
+    let mut max_cut_db = 0.0_f32;
+    for i in 0..9 {
+        if !active[i] {
+            continue;
+        }
+        let mut num = 0.6 * centered[i];
+        let mut den = 0.6;
+        if i > 0 && active[i - 1] {
+            num += 0.2 * centered[i - 1];
+            den += 0.2;
+        }
+        if i + 1 < 9 && active[i + 1] {
+            num += 0.2 * centered[i + 1];
+            den += 0.2;
+        }
+        let g = ((num / den) as f32 * clean_strength)
+            .clamp(-SPECTRAL_MATCH_MAX_GAIN_DB, SPECTRAL_MATCH_MAX_GAIN_DB);
+        applied_db[i] = g;
+        if g > max_boost_db {
+            max_boost_db = g;
+        }
+        if g < max_cut_db {
+            max_cut_db = g;
+        }
+    }
+
+    let sr_f64 = target.sample_rate.max(8_000) as f64;
+    let active_filters: Vec<MasteringBiquad> = (0..9)
+        .filter(|&i| active[i] && applied_db[i].abs() >= 0.05)
+        .map(|i| {
+            MasteringBiquad::from_band(
+                sr_f64,
+                i,
+                SPECTRAL_MATCH_BANDS_HZ[i] as f64,
+                applied_db[i] as f64,
+            )
+        })
+        .collect();
+
+    if !active_filters.is_empty() {
+        for ch in &mut target.channels {
+            let mut states = vec![(0.0_f64, 0.0_f64); active_filters.len()];
+            for sample in ch.iter_mut() {
+                let mut x = if sample.is_finite() { *sample as f64 } else { 0.0 };
+                for (f, st) in active_filters.iter().zip(states.iter_mut()) {
+                    let y = f.b0 * x + st.0;
+                    st.0 = f.b1 * x - f.a1 * y + st.1;
+                    st.1 = f.b2 * x - f.a2 * y;
+                    x = y;
+                }
+                *sample = if x.is_finite() { x as f32 } else { 0.0 };
+            }
+        }
+    }
+
+    SpectralMatchReport {
+        strength: clean_strength,
+        max_boost_db,
+        max_cut_db,
+        rms_delta_db,
+        bands: SPECTRAL_MATCH_BANDS_HZ
+            .iter()
+            .enumerate()
+            .map(|(i, &center_hz)| SpectralBandDelta {
+                center_hz,
+                applied_gain_db: applied_db[i],
+            })
+            .collect(),
+    }
+}
+
+fn apply_optional_reference_spectral_match(
+    target: &mut AudioBuffer,
+    reference_path: Option<&str>,
+    strength: f32,
+) -> Result<Option<SpectralMatchReport>, DspError> {
+    let Some(raw_path) = reference_path else {
+        return Ok(None);
+    };
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let clean_strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if clean_strength <= 0.01 {
+        return Ok(None);
+    }
+    let reference = decode_audio_file(Path::new(trimmed))?;
+    Ok(Some(match_spectral_balance_in_place(
+        target,
+        &reference,
+        clean_strength,
+    )))
+}
+
 /// Request to master and export an audio file (Mode 3 master mix or Mode 1 patched vocal)
 /// using a streaming loudness preset and lossless 24-bit WAV / 32-bit float WAV / 24-bit FLAC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +878,12 @@ pub struct MasterExportRequest {
     pub true_peak_ceiling_override: Option<f32>,
     #[serde(default)]
     pub target_sample_rate: Option<u32>,
+    /// Optional reference audio track for 1/3-octave smoothed mastering spectral balance matching (±4 dB clamp).
+    #[serde(default)]
+    pub reference_match_path: Option<String>,
+    /// Spectral balance match strength (`0.0..=1.0`, default `0.65`, ignored when `reference_match_path` is `None`).
+    #[serde(default = "default_spectral_match_strength")]
+    pub reference_match_strength: f32,
 }
 
 /// Verified outcome of [`export_master_audio_file`].
@@ -498,6 +896,8 @@ pub struct MasterExportResult {
     pub channels: usize,
     pub duration_sec: f32,
     pub file_size_bytes: u64,
+    #[serde(default)]
+    pub spectral_match: Option<SpectralMatchReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -530,6 +930,12 @@ pub fn export_master_audio_file(req: &MasterExportRequest) -> Result<MasterExpor
     let target_lufs = req.target_lufs_override.unwrap_or(preset_lufs);
     let ceiling_dbtp = req.true_peak_ceiling_override.unwrap_or(preset_ceiling);
 
+    let spectral_match = apply_optional_reference_spectral_match(
+        &mut buffer,
+        req.reference_match_path.as_deref(),
+        req.reference_match_strength,
+    )?;
+
     let qc = normalize_master_lufs_true_peak(&mut buffer, target_lufs, ceiling_dbtp)?;
 
     match req.format {
@@ -549,6 +955,7 @@ pub fn export_master_audio_file(req: &MasterExportRequest) -> Result<MasterExpor
         channels: buffer.num_channels(),
         duration_sec,
         file_size_bytes,
+        spectral_match,
         qc,
     })
 }
@@ -1106,6 +1513,12 @@ pub struct VocalBackingRemixRequest {
     pub true_peak_ceiling_override: Option<f32>,
     #[serde(default)]
     pub target_sample_rate: Option<u32>,
+    /// Optional reference audio track for 1/3-octave smoothed mastering spectral balance matching (±4 dB clamp).
+    #[serde(default)]
+    pub reference_match_path: Option<String>,
+    /// Spectral balance match strength (`0.0..=1.0`, default `0.65`, ignored when `reference_match_path` is `None`).
+    #[serde(default = "default_spectral_match_strength")]
+    pub reference_match_strength: f32,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -1129,6 +1542,8 @@ pub struct VocalBackingRemixResult {
     pub harmony_report: Option<StudioHarmonyReport>,
     #[serde(default)]
     pub expression_report: Option<VocalExpressionReport>,
+    #[serde(default)]
+    pub spectral_match: Option<SpectralMatchReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -1277,6 +1692,12 @@ pub fn remix_vocal_with_backing_file(
     drop(vocal_stereo);
     drop(backing_stereo);
 
+    let spectral_match = apply_optional_reference_spectral_match(
+        &mut mixed,
+        req.reference_match_path.as_deref(),
+        req.reference_match_strength,
+    )?;
+
     let qc = normalize_master_lufs_true_peak(&mut mixed, target_lufs, ceiling_dbtp)?;
 
     let out_path = Path::new(req.output_path.trim());
@@ -1304,6 +1725,7 @@ pub fn remix_vocal_with_backing_file(
         harmony_gain_db,
         harmony_report,
         expression_report: Some(expression_report),
+        spectral_match,
         qc,
     })
 }
@@ -1661,6 +2083,8 @@ mod tests {
             target_lufs_override: None,
             true_peak_ceiling_override: None,
             target_sample_rate: Some(48_000),
+            reference_match_path: None,
+            reference_match_strength: 0.65,
         })
         .unwrap();
         assert!(flac_res.qc.compliant, "Apple Music FLAC QC failed: {:?}", flac_res.qc);
@@ -1679,6 +2103,8 @@ mod tests {
             target_lufs_override: None,
             true_peak_ceiling_override: None,
             target_sample_rate: Some(44_100),
+            reference_match_path: None,
+            reference_match_strength: 0.65,
         })
         .unwrap();
         assert!(wav_res.qc.compliant, "Club WAV24 QC failed: {:?}", wav_res.qc);
@@ -1715,6 +2141,8 @@ mod tests {
             target_lufs_override: Some(f32::NAN),
             true_peak_ceiling_override: Some(f32::INFINITY),
             target_sample_rate: None,
+            reference_match_path: None,
+            reference_match_strength: f32::NAN,
         })
         .unwrap();
         assert!(res.qc.after_lufs.is_finite());
@@ -1764,6 +2192,8 @@ mod tests {
             target_lufs_override: None,
             true_peak_ceiling_override: None,
             target_sample_rate: Some(48_000),
+            reference_match_path: None,
+            reference_match_strength: 0.65,
         })
         .unwrap();
 
@@ -1815,6 +2245,8 @@ mod tests {
             target_lufs_override: Some(f32::NAN),
             true_peak_ceiling_override: None,
             target_sample_rate: Some(48_000),
+            reference_match_path: None,
+            reference_match_strength: f32::INFINITY,
         })
         .unwrap();
 
@@ -1925,6 +2357,8 @@ mod tests {
             target_lufs_override: None,
             true_peak_ceiling_override: None,
             target_sample_rate: Some(48_000),
+            reference_match_path: None,
+            reference_match_strength: 0.65,
         })
         .unwrap();
 
@@ -2046,6 +2480,8 @@ mod tests {
             target_lufs_override: None,
             true_peak_ceiling_override: None,
             target_sample_rate: Some(48_000),
+            reference_match_path: None,
+            reference_match_strength: 0.65,
         })
         .unwrap();
 
@@ -2058,5 +2494,114 @@ mod tests {
         assert!(out_wav.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn spectral_balance_matcher_lifts_high_bands_for_bright_ref_within_4db_clamp() {
+        let sr = 48_000u32;
+        let frames = sr as usize;
+        // Dark target: strong 125 Hz low band, weak 4 kHz & 8 kHz highs
+        let mut dark_samples = Vec::with_capacity(frames);
+        // Bright reference: moderate 125 Hz, strong 4 kHz & 8 kHz highs
+        let mut bright_samples = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let lo = (2.0 * std::f32::consts::PI * 125.0 * t).sin();
+            let mid = (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+            let hi1 = (2.0 * std::f32::consts::PI * 4000.0 * t).sin();
+            let hi2 = (2.0 * std::f32::consts::PI * 8000.0 * t).sin();
+            dark_samples.push(0.32 * lo + 0.14 * mid + 0.02 * hi1 + 0.01 * hi2);
+            bright_samples.push(0.08 * lo + 0.14 * mid + 0.25 * hi1 + 0.22 * hi2);
+        }
+
+        let mut target = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![dark_samples.clone(), dark_samples],
+        };
+        let reference = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![bright_samples.clone(), bright_samples],
+        };
+
+        let before_prof = compute_smoothed_band_profile_db(&target).unwrap();
+        let report = match_spectral_balance_in_place(&mut target, &reference, 0.85);
+        let after_prof = compute_smoothed_band_profile_db(&target).unwrap();
+
+        assert_eq!(report.bands.len(), 9);
+        for b in &report.bands {
+            assert!(
+                b.applied_gain_db.is_finite()
+                    && b.applied_gain_db.abs() <= SPECTRAL_MATCH_MAX_GAIN_DB + 1e-4,
+                "band {} Hz exceeded ±4 dB clamp: {}",
+                b.center_hz,
+                b.applied_gain_db
+            );
+        }
+        assert!(report.max_boost_db > 1.5, "expected high-band boost: {:?}", report);
+        assert!(report.max_cut_db < -1.5, "expected low-band cut: {:?}", report);
+        // 4 kHz (idx 6) and 8 kHz (idx 7) should rise relative to 125 Hz (idx 1)
+        let before_tilt = before_prof[6] - before_prof[1];
+        let after_tilt = after_prof[6] - after_prof[1];
+        assert!(
+            after_tilt > before_tilt + 2.5,
+            "expected spectral tilt shift > 2.5 dB: before={before_tilt:.2}, after={after_tilt:.2}"
+        );
+        assert!(target.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+
+        // Verify end-to-end file mastering with reference tone match remains BS.1770-4 compliant
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_spectral_match_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let target_path = tmp_dir.join("target.wav");
+        let ref_path = tmp_dir.join("ref.wav");
+        let out_path = tmp_dir.join("matched.wav");
+        export_wav(&target, &target_path, WavBitDepth::Int24, sr).unwrap();
+        export_wav(&reference, &ref_path, WavBitDepth::Int24, sr).unwrap();
+
+        let master_res = export_master_audio_file(&MasterExportRequest {
+            input_path: target_path.to_string_lossy().to_string(),
+            output_path: out_path.to_string_lossy().to_string(),
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(sr),
+            reference_match_path: Some(ref_path.to_string_lossy().to_string()),
+            reference_match_strength: 0.75,
+        })
+        .unwrap();
+        assert!(master_res.spectral_match.is_some());
+        assert!(master_res.qc.compliant);
+        assert!(master_res.qc.after_true_peak_dbtp <= -0.95);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn red_team_spectral_balance_matcher_handles_nan_silent_and_zero_strength_safely() {
+        let mut target = make_stereo_sine(48_000, 0.5, 440.0, 0.25);
+        target.channels[0][12] = f32::NAN;
+        target.channels[1][34] = f32::INFINITY;
+        let silent_ref = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.0; 24_000], vec![0.0; 24_000]],
+        };
+
+        let rep_silent = match_spectral_balance_in_place(&mut target, &silent_ref, 0.8);
+        assert_eq!(rep_silent.max_boost_db, 0.0);
+        assert_eq!(rep_silent.max_cut_db, 0.0);
+        assert!(target.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+
+        let bright_ref = make_stereo_sine(48_000, 0.5, 4000.0, 0.25);
+        let rep_zero = match_spectral_balance_in_place(&mut target, &bright_ref, 0.0);
+        assert_eq!(rep_zero.strength, 0.0);
+        assert_eq!(rep_zero.max_boost_db, 0.0);
+
+        let rep_nan = match_spectral_balance_in_place(&mut target, &bright_ref, f32::NAN);
+        assert_eq!(rep_nan.strength, 0.0);
+        assert_eq!(rep_nan.max_boost_db, 0.0);
+        assert!(target.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
     }
 }

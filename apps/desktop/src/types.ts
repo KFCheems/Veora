@@ -1060,6 +1060,19 @@ export interface MasteringQcReport {
 
 export type LoudnessPreset = "spotify" | "apple_music" | "bilibili" | "club" | "custom";
 
+export interface SpectralBandDelta {
+  center_hz: number;
+  applied_gain_db: number;
+}
+
+export interface SpectralMatchReport {
+  strength: number;
+  max_boost_db: number;
+  max_cut_db: number;
+  rms_delta_db: number;
+  bands: SpectralBandDelta[];
+}
+
 export interface MasterExportRequest {
   input_path: string;
   output_path: string;
@@ -1068,6 +1081,8 @@ export interface MasterExportRequest {
   target_lufs_override?: number | null;
   true_peak_ceiling_override?: number | null;
   target_sample_rate?: number | null;
+  reference_match_path?: string | null;
+  reference_match_strength?: number;
 }
 
 export interface MasterExportResult {
@@ -1078,6 +1093,7 @@ export interface MasterExportResult {
   channels: number;
   duration_sec: number;
   file_size_bytes: number;
+  spectral_match?: SpectralMatchReport | null;
   qc: MasteringQcReport;
 }
 
@@ -1096,6 +1112,7 @@ export interface VocalBackingRemixResult {
   harmony_gain_db?: number;
   harmony_report?: StudioHarmonyReport | null;
   expression_report?: VocalExpressionReport | null;
+  spectral_match?: SpectralMatchReport | null;
   qc: MasteringQcReport;
 }
 

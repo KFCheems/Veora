@@ -67,8 +67,8 @@ USAGE:
   veora inspect <file.vvoice | file.safetensors>
   veora inspect-qc --vocal <audio> [--json]
   veora patch --vocal <audio> --start <sec> --end <sec> --output <out.wav> [OPTIONS]
-  veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--json]
-  veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
+  veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--ref-tone <ref.wav>] [--ref-strength 0.65] [--json]
+  veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--ref-tone <ref.wav>] [--ref-strength 0.65] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
   veora live-preview --input <mic.wav> --output <out.wav> [--model <voice.onnx|.pth>] [--index <voice.veora_index>] [--ref <clip.wav>] [--semitone 0] [--formant 0] [--index-rate 0.5] [--block-ms 320] [--vad-db -42] [--strict] [--json]
   veora archive --title <name> --output-dir <dir> [--character <name>] [--master <path>] [--vocal <path>] [--backing <path>] [--harmony <path>] [--backend <name>] [--no-zip] [--json]
   veora duet --vocal-a <path> --vocal-b <path> --output-dir <dir> [--backing <path>] [--mode alternating|strict|chorus_both] [--pan-width 0.35] [--balance-db 0] [--crossfade-ms 45] [--chorus-rank 0.70] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
@@ -2102,6 +2102,13 @@ fn execute_master_command(args: &[String]) -> Result<String, String> {
         ),
         None => None,
     };
+    let reference_match_path = parse_arg(args, "--ref-tone");
+    let reference_match_strength = match parse_arg(args, "--ref-strength") {
+        Some(s) => s
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --ref-strength '{s}'"))?,
+        None => 0.65,
+    };
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = export_master_audio_file(&MasterExportRequest {
@@ -2112,14 +2119,29 @@ fn execute_master_command(args: &[String]) -> Result<String, String> {
         target_lufs_override,
         true_peak_ceiling_override,
         target_sample_rate,
+        reference_match_path,
+        reference_match_strength,
     })
     .map_err(|e| format!("master export failed: {e}"))?;
 
     if json_mode {
         serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
     } else {
+        let tone_line = res
+            .spectral_match
+            .as_ref()
+            .map(|s| {
+                format!(
+                    "\nTone Match:  strength {:.0}% | boost {:+.2} dB / cut {:+.2} dB (RMS delta {:.2} dB)",
+                    s.strength * 100.0,
+                    s.max_boost_db,
+                    s.max_cut_db,
+                    s.rms_delta_db
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "=== VEORA MASTER EXPORT ===\nOutput:      {} ({:.1} KB, {:?}, {} Hz, {} ch, {:.2} s)\nPreset:      {}\nLoudness:    {:.2} -> {:.2} LUFS (target {:.1} LUFS, gain {:+.2} dB)\nTrue Peak:   {:.2} -> {:.2} dBTP (ceiling {:.2} dBTP)\nCompliance:  {}",
+            "=== VEORA MASTER EXPORT ===\nOutput:      {} ({:.1} KB, {:?}, {} Hz, {} ch, {:.2} s)\nPreset:      {}\nLoudness:    {:.2} -> {:.2} LUFS (target {:.1} LUFS, gain {:+.2} dB)\nTrue Peak:   {:.2} -> {:.2} dBTP (ceiling {:.2} dBTP){}\nCompliance:  {}",
             res.output_path,
             res.file_size_bytes as f64 / 1024.0,
             res.format,
@@ -2134,6 +2156,7 @@ fn execute_master_command(args: &[String]) -> Result<String, String> {
             res.qc.before_true_peak_dbtp,
             res.qc.after_true_peak_dbtp,
             res.qc.true_peak_ceiling_dbtp,
+            tone_line,
             if res.qc.compliant { "PASS" } else { "WARN" }
         ))
     }
@@ -2219,6 +2242,10 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         parse_arg(args, "--true-peak").and_then(|v| v.parse::<f32>().ok());
     let target_sample_rate =
         parse_arg(args, "--sample-rate").and_then(|v| v.parse::<u32>().ok());
+    let reference_match_path = parse_arg(args, "--ref-tone");
+    let reference_match_strength = parse_arg(args, "--ref-strength")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.65);
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2239,6 +2266,8 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         target_lufs_override,
         true_peak_ceiling_override,
         target_sample_rate,
+        reference_match_path,
+        reference_match_strength,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2257,8 +2286,20 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let tone_desc = res
+            .spectral_match
+            .as_ref()
+            .map(|s| {
+                format!(
+                    " / ref-tone {:.0}% ({:+.1}/{:+.1} dB)",
+                    s.strength * 100.0,
+                    s.max_boost_db,
+                    s.max_cut_db
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2268,6 +2309,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             res.backing_gain_db,
             res.reverb_wet * 100.0,
             harmony_desc,
+            tone_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant
