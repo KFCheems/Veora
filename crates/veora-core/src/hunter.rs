@@ -27,10 +27,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, extract_f0_yin_fft,
-    inspect_vocal_quality, normalize_master_lufs_true_peak, render_master_offline, resample_buffer,
-    separate_stems_dsp, AudioBuffer, CurationConfig, ExportBitDepth, LoudnessPreset,
-    MasterExportRequest, MasteringQcReport, MixRackParams, VocalQualityReport, WavBitDepth,
-    INTERNAL_SAMPLE_RATE,
+    generate_studio_harmony_stem, inspect_vocal_quality, normalize_master_lufs_true_peak,
+    render_master_offline, resample_buffer, separate_stems_dsp, AudioBuffer, CurationConfig,
+    ExportBitDepth, LoudnessPreset, MasterExportRequest, MasteringQcReport, MixRackParams,
+    StudioHarmonyMode, StudioHarmonyReport, VocalQualityReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -1864,6 +1864,10 @@ pub fn download_public_sourcing_audio(
     })
 }
 
+fn default_autonomous_harmony_gain_db() -> f32 {
+    -9.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousCoverRequest {
     pub prompt: String,
@@ -1904,6 +1908,12 @@ pub struct AutonomousCoverRequest {
     /// Automatically run `veora-dsp::qc` on the converted vocal stem so cracks are flagged immediately.
     #[serde(default = "default_true")]
     pub run_post_qc: bool,
+    /// Optional automatic studio harmony stem generator mode (default `Off`).
+    #[serde(default)]
+    pub harmony_mode: StudioHarmonyMode,
+    /// Independent harmony stem level in dB when `harmony_mode != Off` (default `-9.0`).
+    #[serde(default = "default_autonomous_harmony_gain_db")]
+    pub harmony_gain_db: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1915,6 +1925,10 @@ pub struct AutonomousCoverOutcome {
     pub vocal_stem_path: Option<String>,
     pub backing_stem_path: Option<String>,
     pub converted_vocal_path: Option<String>,
+    #[serde(default)]
+    pub harmony_stem_path: Option<String>,
+    #[serde(default)]
+    pub harmony_report: Option<StudioHarmonyReport>,
     pub master_mix_path: Option<String>,
     #[serde(default)]
     pub master_qc: Option<MasteringQcReport>,
@@ -2502,6 +2516,8 @@ where
             vocal_stem_path: None,
             backing_stem_path: None,
             converted_vocal_path: None,
+            harmony_stem_path: None,
+            harmony_report: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2617,6 +2633,8 @@ where
             vocal_stem_path: Some(vocal_stem_path),
             backing_stem_path: Some(backing_stem_path),
             converted_vocal_path: None,
+            harmony_stem_path: None,
+            harmony_report: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2749,7 +2767,31 @@ where
     let dry_aligned = pad_or_trim_stereo(dry_vocal_buf, frames)?;
     let back_aligned = pad_or_trim_stereo(backing_buf, frames)?;
     let conv_aligned = pad_or_trim_stereo(converted_buf, frames)?;
-    let silence_harmony = AudioBuffer::zeros(INTERNAL_SAMPLE_RATE, 2, frames)?;
+    let harmony_gain_db = if req.harmony_gain_db.is_finite() {
+        req.harmony_gain_db.clamp(-30.0, 6.0)
+    } else {
+        default_autonomous_harmony_gain_db()
+    };
+    let (harmony_buf, harmony_stem_path, harmony_report) = if req.harmony_mode.is_enabled() {
+        let (hbuf, hrep) =
+            generate_studio_harmony_stem(&conv_aligned, req.harmony_mode, harmony_gain_db, 0.65)?;
+        let hpath = out_dir.join("harmony_stem.wav");
+        export_wav(&hbuf, &hpath, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+        (
+            hbuf,
+            Some(hpath.to_string_lossy().into_owned()),
+            Some(hrep),
+        )
+    } else {
+        (
+            AudioBuffer {
+                sample_rate: INTERNAL_SAMPLE_RATE,
+                channels: vec![Vec::new(), Vec::new()],
+            },
+            None,
+            None,
+        )
+    };
 
     emit(
         "master_mixdown",
@@ -2758,15 +2800,19 @@ where
         "Rendering 24-bit/48kHz studio master mixdown".to_string(),
         0,
     );
-    let mix_params = MixRackParams::default();
+    let mix_params = MixRackParams {
+        harmony_gain_db,
+        ..Default::default()
+    };
     let (mut master_buf, _trim_db) = render_master_offline(
         &orig_aligned,
         &conv_aligned,
         &dry_aligned,
         &back_aligned,
-        &silence_harmony,
+        &harmony_buf,
         &mix_params,
     )?;
+    drop(harmony_buf);
     let master_qc = normalize_master_lufs_true_peak(
         &mut master_buf,
         mix_params.master_target_lufs,
@@ -2774,11 +2820,16 @@ where
     )?;
     let master_path = out_dir.join("master_cover.wav");
     export_wav(&master_buf, &master_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
+    let harmony_note = harmony_report
+        .as_ref()
+        .map(|h| format!(", harmony={} ({}, {:+.1} dB)", h.mode.label(), h.detected_scale, h.harmony_gain_db))
+        .unwrap_or_default();
     let mix_detail = format!(
-        "exported 24-bit/48kHz master ({:.1} LUFS / {:.2} dBTP, BS.1770-4 {}) -> {}",
+        "exported 24-bit/48kHz master ({:.1} LUFS / {:.2} dBTP, BS.1770-4 {}{}) -> {}",
         master_qc.after_lufs,
         master_qc.after_true_peak_dbtp,
         if master_qc.compliant { "OK" } else { "WARN" },
+        harmony_note,
         master_path.display()
     );
     let mix_ms = t_mix.elapsed().as_millis() as u64;
@@ -2798,6 +2849,8 @@ where
         vocal_stem_path: Some(vocal_stem_path),
         backing_stem_path: Some(backing_stem_path),
         converted_vocal_path: Some(converted_vocal_path),
+        harmony_stem_path,
+        harmony_report,
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         master_qc: Some(master_qc),
         qc_report,
@@ -3064,6 +3117,8 @@ where
             train_poll_interval_ms: None,
             train_max_wait_secs: None,
             run_post_qc: true,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             pre_dereverb: req.pre_dereverb,
         };
 
@@ -3507,6 +3562,8 @@ mod tests {
                 train_max_wait_secs: None,
                 pre_dereverb: false,
                 run_post_qc: true,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             },
             &tmp,
         )
@@ -3545,6 +3602,8 @@ mod tests {
                 train_max_wait_secs: None,
                 pre_dereverb: false,
                 run_post_qc: true,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             },
             &tmp,
         )
@@ -3605,6 +3664,8 @@ mod tests {
                 train_max_wait_secs: Some(10),
                 pre_dereverb: false,
                 run_post_qc: true,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             },
             &tmp,
         )
@@ -3669,6 +3730,8 @@ mod tests {
                 train_max_wait_secs: None,
                 pre_dereverb: false,
                 run_post_qc: false,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             },
             &tmp,
         )
@@ -3798,6 +3861,8 @@ mod tests {
                 train_max_wait_secs: Some(10),
                 pre_dereverb: false,
                 run_post_qc: false,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             },
             &tmp,
         )
@@ -4028,6 +4093,8 @@ exit /b 0\r\n",
                 train_max_wait_secs: Some(10),
                 pre_dereverb: false,
                 run_post_qc: true,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             },
             &data_dir,
         )
@@ -4224,6 +4291,8 @@ exit /b 0\r\n",
             train_epochs: None,
             pre_dereverb: false,
             run_post_qc: true,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,
         };

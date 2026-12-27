@@ -18,7 +18,8 @@ use veora_core::{
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
     remix_vocal_with_backing_file, AcousticVenueParams, CurationConfig, ExportBitDepth,
-    LoudnessPreset, MasterExportRequest, VenuePreset, VocalBackingRemixRequest, WavBitDepth,
+    LoudnessPreset, MasterExportRequest, StudioHarmonyMode, VenuePreset, VocalBackingRemixRequest,
+    WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -809,6 +810,18 @@ fn run_hunt(args: &[String]) {
         let pre_dereverb = args.iter().any(|a| a == "--pre-dereverb" || a == "--dereverb");
         let train_epochs = parse_arg(args, "--epochs").and_then(|v| v.parse::<u32>().ok());
         let run_post_qc = !args.iter().any(|a| a == "--no-qc");
+        let harmony_mode = match parse_arg(args, "--harmony") {
+            Some(raw) => StudioHarmonyMode::from_name(&raw).unwrap_or_else(|| {
+                eprintln!(
+                    "Error: unknown --harmony '{raw}'. Expected off | third_above | third_below | octave | third_and_octave."
+                );
+                std::process::exit(1);
+            }),
+            None => StudioHarmonyMode::Off,
+        };
+        let harmony_gain_db = parse_arg(args, "--harmony-gain-db")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(-9.0);
         let auto_req = AutonomousCoverRequest {
             prompt: req.prompt,
             song_audio_path,
@@ -826,6 +839,8 @@ fn run_hunt(args: &[String]) {
             train_max_wait_secs: None,
             pre_dereverb,
             run_post_qc,
+            harmony_mode,
+            harmony_gain_db,
         };
         let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
             eprintln!("Autonomous cover execution failed: {e}");
@@ -1820,6 +1835,20 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let reverb_wet = parse_arg(args, "--reverb-wet")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.12);
+    let harmony_mode = match parse_arg(args, "--harmony") {
+        Some(raw) => StudioHarmonyMode::from_name(&raw).ok_or_else(|| {
+            format!(
+                "Error: unknown --harmony '{raw}'. Expected off | third_above | third_below | octave | third_and_octave."
+            )
+        })?,
+        None => StudioHarmonyMode::Off,
+    };
+    let harmony_gain_db = parse_arg(args, "--harmony-gain-db")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(-9.0);
+    let harmony_width = parse_arg(args, "--harmony-width")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.65);
     let target_lufs_override =
         parse_arg(args, "--target-lufs").and_then(|v| v.parse::<f32>().ok());
     let true_peak_ceiling_override =
@@ -1835,6 +1864,9 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         vocal_gain_db,
         backing_gain_db,
         reverb_wet,
+        harmony_mode,
+        harmony_gain_db,
+        harmony_width,
         format,
         preset,
         target_lufs_override,
@@ -1846,8 +1878,20 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     if json_mode {
         serde_json::to_string_pretty(&res).map_err(|e| format!("JSON serialize failed: {e}"))
     } else {
+        let harmony_desc = res
+            .harmony_report
+            .as_ref()
+            .map(|h| {
+                format!(
+                    " / harmony {} ({}, {:+.1} dB)",
+                    h.mode.label(),
+                    h.detected_scale,
+                    h.harmony_gain_db
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}% | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -1856,6 +1900,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             res.vocal_gain_db,
             res.backing_gain_db,
             res.reverb_wet * 100.0,
+            harmony_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant

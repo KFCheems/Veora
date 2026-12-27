@@ -47,6 +47,6 @@
 - [x] **[Mode 3 Batch Queue Live Cancel & Resume] 桌面端批量翻唱队列安全中止与失败项断点续跑**：在 Tauri `AppState` 接入共享取消标志与 `cancel_batch_cover_queue` IPC，并支持跳过已完成曲目仅重试失败项，完善长队列工业级可控性。 — Round 43
 - [x] **[Red-Team / Prune] Round 44 红队压测与瘦身剪枝轮**：审查 Mode 1 伴奏重混对齐精度、数据集评分边界与批量队列取消/续跑并发安全，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 44
 - [x] **[Local ONNX Feature Index Blending] 本地 ONNX RVC v2 特征索引检索混合（`index_rate`）**：在 `veora-core::local_onnx` 新增纯 Rust 特征向量索引加载与最近邻加权混合（`.veora_index` / 兼容特征矩阵），在不引入 Python/FAISS 重依赖的前提下显著提升本地离线 RVC v2 的音色还原度。 — Round 45
-- [ ] **[Mode 1/3 Studio Harmony Stem] 一键三度/八度和声轨生成与重混独立电平控制**：在 `veora-dsp::mixer` 与 Mode 1 重混/Mode 3 成品导出中接入可选自动和声轨生成与电平微调，提升翻唱成品录音棚层次感。
+- [x] **[Mode 1/3 Studio Harmony Stem] 一键三度/八度和声轨生成与重混独立电平控制**：在 `veora-dsp::mixer` 与 Mode 1 重混/Mode 3 成品导出中接入可选自动和声轨生成与电平微调，提升翻唱成品录音棚层次感。 — Round 46
 - [ ] **[Desktop Session Persistence] 三态工作站本地会话快照持久化与断点恢复**：自动持久化 Mode 1/2/3 工作台配置、批量队列与最近工程路径，重启桌面端后一键续接未完成工作流。
 - [ ] **[Red-Team / Prune] Round 48 红队压测与瘦身剪枝轮**：审查本地索引检索内存与检索复杂度、和声轨相位一致性及会话持久化原子性，复测全链路 RTF/RSS 与死代码零容忍审计。

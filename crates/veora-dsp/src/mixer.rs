@@ -10,7 +10,10 @@ use crate::dynamics::{
 use crate::eq::{default_vocal_eq_bands, EqBandParams, ParametricEq4Band};
 use crate::fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter, SPECTRUM_BANDS};
 use crate::limiter::{measure_true_peak_dbtp, TruePeakLimiter};
+use crate::live_pitch::LivePitchShifter;
 use crate::loudness::{measure_loudness, RealtimeLoudnessTracker};
+use crate::phrase::detect_musical_scale;
+use crate::pitch::extract_f0_yin_fft;
 use crate::resampler::resample_buffer;
 use crate::reverb::{HadamardFdnReverb, ReverbParams};
 use crate::{db_to_linear, AudioBuffer, DspError};
@@ -558,6 +561,285 @@ fn default_remix_format() -> ExportBitDepth {
     ExportBitDepth::Flac24
 }
 
+fn default_remix_harmony_gain_db() -> f32 {
+    -9.0
+}
+
+fn default_remix_harmony_width() -> f32 {
+    0.65
+}
+
+/// Optional studio harmony backing-vocal generator mode for Mode 1 remix & Mode 3 master mixdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioHarmonyMode {
+    #[default]
+    Off,
+    /// Krumhansl-Schmuckler scale-locked diatonic 3rd above the lead melody.
+    DiatonicThirdAbove,
+    /// Scale-locked diatonic 3rd below the lead melody.
+    DiatonicThirdBelow,
+    /// Stereo octave double (-12 st warm anchor + subtle +12 st air layer).
+    OctaveDouble,
+    /// Studio chorus stack: scale-locked diatonic 3rd above + warm octave below (-12 st).
+    ThirdAndOctave,
+}
+
+impl StudioHarmonyMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::DiatonicThirdAbove => "Diatonic 3rd Above",
+            Self::DiatonicThirdBelow => "Diatonic 3rd Below",
+            Self::OctaveDouble => "Octave Double",
+            Self::ThirdAndOctave => "3rd + Octave Chorus",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "" => Some(Self::Off),
+            "third_above" | "diatonic_third_above" | "3rd_above" | "third" => {
+                Some(Self::DiatonicThirdAbove)
+            }
+            "third_below" | "diatonic_third_below" | "3rd_below" => {
+                Some(Self::DiatonicThirdBelow)
+            }
+            "octave" | "octave_double" | "8va" => Some(Self::OctaveDouble),
+            "third_and_octave" | "chorus" | "stack" | "3rd_and_octave" => {
+                Some(Self::ThirdAndOctave)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Telemetry returned when generating an automatic studio harmony stem.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioHarmonyReport {
+    pub mode: StudioHarmonyMode,
+    pub detected_scale: String,
+    pub scale_confidence: f32,
+    pub harmony_gain_db: f32,
+    pub stereo_width: f32,
+}
+
+/// Generate a scale-locked stereo studio harmony stem (diatonic 3rd / octave double / chorus stack)
+/// from a lead vocal buffer using Krumhansl-Schmuckler key detection, smooth dual-grain pitch
+/// shifting, vocal-pocket band-shaping (HP ~140 Hz / LP ~5.5 kHz), and Haas stereo spread.
+///
+/// When `mode == StudioHarmonyMode::Off`, returns a zero-allocation empty stereo buffer.
+pub fn generate_studio_harmony_stem(
+    lead_vocal: &AudioBuffer,
+    mode: StudioHarmonyMode,
+    harmony_gain_db: f32,
+    stereo_width: f32,
+) -> Result<(AudioBuffer, StudioHarmonyReport), DspError> {
+    let sr = lead_vocal.sample_rate;
+    let frames = lead_vocal.num_frames();
+    if sr == 0 {
+        return Err(DspError::InvalidSampleRate(sr));
+    }
+    let clean_gain_db = if harmony_gain_db.is_finite() {
+        harmony_gain_db.clamp(-30.0, 6.0)
+    } else {
+        default_remix_harmony_gain_db()
+    };
+    let width = if stereo_width.is_finite() {
+        stereo_width.clamp(0.0, 1.0)
+    } else {
+        default_remix_harmony_width()
+    };
+
+    if !mode.is_enabled() || frames == 0 || lead_vocal.num_channels() == 0 {
+        return Ok((
+            AudioBuffer {
+                sample_rate: sr,
+                channels: vec![Vec::new(), Vec::new()],
+            },
+            StudioHarmonyReport {
+                mode: StudioHarmonyMode::Off,
+                detected_scale: "Off".to_string(),
+                scale_confidence: 0.0,
+                harmony_gain_db: clean_gain_db,
+                stereo_width: width,
+            },
+        ));
+    }
+
+    // Build mono analysis signal with non-finite sanitization.
+    let mut mono = vec![0.0_f32; frames];
+    if lead_vocal.num_channels() >= 2 {
+        let l = &lead_vocal.channels[0];
+        let r = &lead_vocal.channels[1];
+        for i in 0..frames {
+            let s = 0.5 * (l[i] + r[i]);
+            mono[i] = if s.is_finite() { s } else { 0.0 };
+        }
+    } else {
+        for (dst, &s) in mono.iter_mut().zip(lead_vocal.channels[0].iter()) {
+            *dst = if s.is_finite() { s } else { 0.0 };
+        }
+    }
+
+    let needs_scale = matches!(
+        mode,
+        StudioHarmonyMode::DiatonicThirdAbove
+            | StudioHarmonyMode::DiatonicThirdBelow
+            | StudioHarmonyMode::ThirdAndOctave
+    );
+    let hop = ((sr as f32 * 0.020).round() as usize).clamp(160, 1024);
+    let (pitch_track, detected_scale) = if needs_scale {
+        let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
+        let scale = detect_musical_scale(&track.f0_hz);
+        (Some(track), scale)
+    } else {
+        (None, crate::phrase::DetectedScale::default())
+    };
+
+    // Precompute per-frame diatonic shift ratio for 3rd voice (with hold-last-ratio on brief unvoiced gaps).
+    let diatonic_steps = match mode {
+        StudioHarmonyMode::DiatonicThirdAbove | StudioHarmonyMode::ThirdAndOctave => 2,
+        StudioHarmonyMode::DiatonicThirdBelow => -2,
+        _ => 0,
+    };
+    let default_third_ratio = if diatonic_steps >= 0 {
+        2.0_f32.powf(3.5 / 12.0)
+    } else {
+        2.0_f32.powf(-3.5 / 12.0)
+    };
+    let frame_ratios: Vec<f32> = if let Some(ref track) = pitch_track {
+        let mut out = Vec::with_capacity(track.f0_hz.len());
+        let mut last_ratio = default_third_ratio;
+        for (&f0, &conf) in track.f0_hz.iter().zip(track.confidence.iter()) {
+            if f0.is_finite() && f0 > 55.0 && f0 < 1500.0 && conf >= 0.35 {
+                let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
+                let semi = detected_scale.diatonic_shift_semitones(midi, diatonic_steps);
+                last_ratio = 2.0_f32.powf(semi / 12.0);
+            }
+            out.push(last_ratio);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    let mut shifter_a = LivePitchShifter::new(sr);
+    let mut shifter_b = LivePitchShifter::new(sr);
+
+    // Subtle vocal-pocket band-shaping (1-pole HP ~140 Hz + 1-pole LP ~5.5 kHz) so harmony sits behind lead.
+    let hp_alpha = (-2.0 * std::f32::consts::PI * 140.0 / sr as f32).exp();
+    let lp_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 5_500.0 / sr as f32).exp();
+    let mut hp_prev_x_l = 0.0_f32;
+    let mut hp_prev_y_l = 0.0_f32;
+    let mut lp_y_l = 0.0_f32;
+    let mut hp_prev_x_r = 0.0_f32;
+    let mut hp_prev_y_r = 0.0_f32;
+    let mut lp_y_r = 0.0_f32;
+
+    // Stereo Haas micro-spread (~11 ms scaled by stereo_width) for lush backing separation.
+    let haas_samples = ((sr as f32 * 0.011 * width).round() as usize).min(2048);
+    let mut haas_ring = vec![0.0_f32; haas_samples.max(1)];
+    let mut haas_idx = 0usize;
+
+    let mut out_l = vec![0.0_f32; frames];
+    let mut out_r = vec![0.0_f32; frames];
+
+    for i in 0..frames {
+        let x = mono[i];
+        let (raw_l, raw_r) = match mode {
+            StudioHarmonyMode::Off => (0.0, 0.0),
+            StudioHarmonyMode::DiatonicThirdAbove | StudioHarmonyMode::DiatonicThirdBelow => {
+                let ratio = frame_ratios
+                    .get(i / hop)
+                    .copied()
+                    .unwrap_or(default_third_ratio);
+                // Slight +-4 cent stereo choir detune across L/R scaled by width.
+                let detune = 1.0 + 0.0023 * width;
+                let sl = shifter_a.process_sample(x, ratio * detune);
+                let sr_s = shifter_b.process_sample(x, ratio / detune);
+                (sl, sr_s)
+            }
+            StudioHarmonyMode::OctaveDouble => {
+                // Warm octave below (0.5x) + airy octave above (2.0x) blended wide.
+                let low = shifter_a.process_sample(x, 0.5);
+                let high = shifter_b.process_sample(x, 2.0) * 0.35;
+                let pan = 0.25 * width;
+                (
+                    low * (0.72 + pan) + high * (0.72 - pan),
+                    low * (0.72 - pan) + high * (0.72 + pan),
+                )
+            }
+            StudioHarmonyMode::ThirdAndOctave => {
+                let ratio = frame_ratios
+                    .get(i / hop)
+                    .copied()
+                    .unwrap_or(default_third_ratio);
+                let third = shifter_a.process_sample(x, ratio);
+                let oct_low = shifter_b.process_sample(x, 0.5);
+                let pan = 0.28 * width;
+                (
+                    third * (0.62 + pan) + oct_low * (0.48 - pan * 0.5),
+                    third * (0.62 - pan) + oct_low * (0.48 + pan * 0.5),
+                )
+            }
+        };
+
+        // Apply Haas delay on right channel when width > 0.
+        let delayed_r = if haas_samples > 0 {
+            let d = haas_ring[haas_idx];
+            haas_ring[haas_idx] = raw_r;
+            haas_idx = (haas_idx + 1) % haas_samples;
+            d
+        } else {
+            raw_r
+        };
+
+        // 1-pole HP (140 Hz) + LP (5.5 kHz) vocal pocket filter.
+        let hp_l = hp_alpha * (hp_prev_y_l + raw_l - hp_prev_x_l);
+        hp_prev_x_l = raw_l;
+        hp_prev_y_l = hp_l;
+        lp_y_l += (hp_l - lp_y_l) * lp_alpha;
+
+        let hp_r = hp_alpha * (hp_prev_y_r + delayed_r - hp_prev_x_r);
+        hp_prev_x_r = delayed_r;
+        hp_prev_y_r = hp_r;
+        lp_y_r += (hp_r - lp_y_r) * lp_alpha;
+
+        out_l[i] = if lp_y_l.is_finite() { lp_y_l } else { 0.0 };
+        out_r[i] = if lp_y_r.is_finite() { lp_y_r } else { 0.0 };
+    }
+
+    let scale_label = if needs_scale {
+        detected_scale.label.clone()
+    } else {
+        "Fixed Octave".to_string()
+    };
+    let scale_conf = if needs_scale {
+        detected_scale.confidence
+    } else {
+        1.0
+    };
+
+    Ok((
+        AudioBuffer {
+            sample_rate: sr,
+            channels: vec![out_l, out_r],
+        },
+        StudioHarmonyReport {
+            mode,
+            detected_scale: scale_label,
+            scale_confidence: scale_conf,
+            harmony_gain_db: clean_gain_db,
+            stereo_width: width,
+        },
+    ))
+}
+
 /// Request to remix a surgically patched vocal stem with its original backing track and export a
 /// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,6 +856,15 @@ pub struct VocalBackingRemixRequest {
     /// Vocal FDN space reverb wet mix (clamped `0.0..=0.45`, default `0.12`).
     #[serde(default = "default_remix_reverb_wet")]
     pub reverb_wet: f32,
+    /// Optional automatic studio harmony stem generator mode (default `Off`).
+    #[serde(default)]
+    pub harmony_mode: StudioHarmonyMode,
+    /// Independent harmony stem level in dB (clamped `-30.0..=6.0`, default `-9.0`).
+    #[serde(default = "default_remix_harmony_gain_db")]
+    pub harmony_gain_db: f32,
+    /// Harmony stereo spread width (`0.0..=1.0`, default `0.65`).
+    #[serde(default = "default_remix_harmony_width")]
+    pub harmony_width: f32,
     #[serde(default = "default_remix_format")]
     pub format: ExportBitDepth,
     #[serde(default)]
@@ -599,6 +890,12 @@ pub struct VocalBackingRemixResult {
     pub vocal_gain_db: f32,
     pub backing_gain_db: f32,
     pub reverb_wet: f32,
+    #[serde(default)]
+    pub harmony_mode: StudioHarmonyMode,
+    #[serde(default = "default_remix_harmony_gain_db")]
+    pub harmony_gain_db: f32,
+    #[serde(default)]
+    pub harmony_report: Option<StudioHarmonyReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -684,9 +981,21 @@ pub fn remix_vocal_with_backing_file(
         .unwrap_or(preset_ceiling)
         .clamp(-6.0, -0.1);
 
+    let harmony_gain_db = if req.harmony_gain_db.is_finite() {
+        req.harmony_gain_db.clamp(-30.0, 6.0)
+    } else {
+        default_remix_harmony_gain_db()
+    };
+    let harmony_width = if req.harmony_width.is_finite() {
+        req.harmony_width.clamp(0.0, 1.0)
+    } else {
+        default_remix_harmony_width()
+    };
+
     let mut params = MixRackParams {
         vocal_gain_db,
         backing_gain_db,
+        harmony_gain_db,
         dry_wet: 1.0,
         auto_lufs_match: false,
         master_target_lufs: target_lufs,
@@ -696,19 +1005,33 @@ pub fn remix_vocal_with_backing_file(
     params.reverb.enabled = reverb_wet > 1e-4;
     params.reverb.mix = reverb_wet;
 
-    // Zero-allocation empty harmony stem: render_master_offline reads missing frames as 0.0.
-    let silence = AudioBuffer {
-        sample_rate: target_sr,
-        channels: vec![Vec::new(), Vec::new()],
+    // Generate optional studio harmony stem (or zero-allocation empty buffer when Off).
+    let (harmony_buf, harmony_report) = if req.harmony_mode.is_enabled() {
+        let (buf, report) = generate_studio_harmony_stem(
+            &vocal_stereo,
+            req.harmony_mode,
+            harmony_gain_db,
+            harmony_width,
+        )?;
+        (buf, Some(report))
+    } else {
+        (
+            AudioBuffer {
+                sample_rate: target_sr,
+                channels: vec![Vec::new(), Vec::new()],
+            },
+            None,
+        )
     };
     let (mut mixed, _) = render_master_offline(
         &backing_stereo,
         &vocal_stereo,
         &vocal_stereo,
         &backing_stereo,
-        &silence,
+        &harmony_buf,
         &params,
     )?;
+    drop(harmony_buf);
     drop(vocal_stereo);
     drop(backing_stereo);
 
@@ -735,6 +1058,9 @@ pub fn remix_vocal_with_backing_file(
         vocal_gain_db,
         backing_gain_db,
         reverb_wet,
+        harmony_mode: req.harmony_mode,
+        harmony_gain_db,
+        harmony_report,
         qc,
     })
 }
@@ -1184,6 +1510,9 @@ mod tests {
             vocal_gain_db: 1.5,
             backing_gain_db: -2.0,
             reverb_wet: 0.15,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
+            harmony_width: 0.65,
             format: ExportBitDepth::Flac24,
             preset: LoudnessPreset::Spotify,
             target_lufs_override: None,
@@ -1229,6 +1558,9 @@ mod tests {
             vocal_gain_db: f32::NAN,
             backing_gain_db: f32::INFINITY,
             reverb_wet: f32::NEG_INFINITY,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: f32::NAN,
+            harmony_width: f32::INFINITY,
             format: ExportBitDepth::Wav24,
             preset: LoudnessPreset::Bilibili,
             target_lufs_override: Some(f32::NAN),
@@ -1240,11 +1572,117 @@ mod tests {
         assert_eq!(res.vocal_gain_db, 0.0);
         assert_eq!(res.backing_gain_db, 0.0);
         assert!(res.reverb_wet.is_finite());
+        assert!(res.harmony_gain_db.is_finite());
+        assert!(res.harmony_report.is_none());
         assert!(res.qc.compliant);
         assert!(res.qc.after_true_peak_dbtp <= -0.95);
         let decoded = decode_audio_file(&out_wav).unwrap();
         assert_eq!(decoded.sample_rate, 48_000);
         assert!(decoded.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn generate_studio_harmony_stem_handles_off_diatonic_third_and_octave_modes() {
+        // Synthesize a C Major triad melody (C4 -> E4 -> G4 -> C5) at 48 kHz.
+        let sr = 48_000u32;
+        let note_freqs = [261.63_f32, 329.63, 392.00, 523.25];
+        let seg_len = (sr as usize) / 4;
+        let mut mono = Vec::with_capacity(seg_len * note_freqs.len());
+        for &hz in &note_freqs {
+            for i in 0..seg_len {
+                let t = i as f32 / sr as f32;
+                mono.push(0.32 * (2.0 * std::f32::consts::PI * hz * t).sin());
+            }
+        }
+        let vocal = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![mono.clone(), mono],
+        };
+
+        // Off mode must return a zero-allocation empty stereo buffer.
+        let (off_buf, off_rep) =
+            generate_studio_harmony_stem(&vocal, StudioHarmonyMode::Off, -9.0, 0.65).unwrap();
+        assert_eq!(off_buf.num_frames(), 0);
+        assert_eq!(off_rep.mode, StudioHarmonyMode::Off);
+
+        // Diatonic 3rd above should produce finite non-silent stereo harmony with Haas decorrelation.
+        let (third_buf, third_rep) = generate_studio_harmony_stem(
+            &vocal,
+            StudioHarmonyMode::DiatonicThirdAbove,
+            -8.0,
+            0.8,
+        )
+        .unwrap();
+        assert_eq!(third_buf.num_frames(), vocal.num_frames());
+        assert_eq!(third_buf.num_channels(), 2);
+        assert_eq!(third_rep.mode, StudioHarmonyMode::DiatonicThirdAbove);
+        assert!(third_rep.scale_confidence > 0.0);
+        assert!(third_buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+        let rms_l = (third_buf.channels[0].iter().map(|s| s * s).sum::<f32>()
+            / third_buf.num_frames() as f32)
+            .sqrt();
+        assert!(rms_l > 0.02, "expected non-silent harmony stem, got rms={rms_l}");
+        let lr_diff: f32 = third_buf.channels[0]
+            .iter()
+            .zip(third_buf.channels[1].iter())
+            .map(|(l, r)| (l - r).abs())
+            .sum::<f32>()
+            / third_buf.num_frames() as f32;
+        assert!(lr_diff > 1e-4, "expected stereo spread between L and R, diff={lr_diff}");
+
+        // OctaveDouble & ThirdAndOctave must also succeed cleanly.
+        let (oct_buf, oct_rep) =
+            generate_studio_harmony_stem(&vocal, StudioHarmonyMode::OctaveDouble, -10.0, 0.5)
+                .unwrap();
+        assert_eq!(oct_buf.num_frames(), vocal.num_frames());
+        assert_eq!(oct_rep.detected_scale, "Fixed Octave");
+    }
+
+    #[test]
+    fn remix_vocal_with_backing_file_with_studio_harmony_exports_compliant_master() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_remix_harmony_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let vocal_path = tmp_dir.join("lead_vocal.wav");
+        let backing_path = tmp_dir.join("backing.wav");
+        let out_wav = tmp_dir.join("harmony_master.wav");
+
+        let vocal = make_stereo_sine(48_000, 1.0, 392.0, 0.28);
+        let backing = make_stereo_sine(48_000, 1.0, 196.0, 0.16);
+        export_wav(&vocal, &vocal_path, WavBitDepth::Int24, 48_000).unwrap();
+        export_wav(&backing, &backing_path, WavBitDepth::Int24, 48_000).unwrap();
+
+        let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+            vocal_path: vocal_path.to_string_lossy().to_string(),
+            backing_path: backing_path.to_string_lossy().to_string(),
+            output_path: out_wav.to_string_lossy().to_string(),
+            vocal_gain_db: 0.0,
+            backing_gain_db: -1.5,
+            reverb_wet: 0.12,
+            harmony_mode: StudioHarmonyMode::ThirdAndOctave,
+            harmony_gain_db: -8.0,
+            harmony_width: 0.7,
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(48_000),
+        })
+        .unwrap();
+
+        assert_eq!(res.harmony_mode, StudioHarmonyMode::ThirdAndOctave);
+        assert!((res.harmony_gain_db - (-8.0)).abs() < 1e-4);
+        let hrep = res.harmony_report.expect("harmony report should be present");
+        assert_eq!(hrep.mode, StudioHarmonyMode::ThirdAndOctave);
+        assert!(res.qc.compliant, "harmony master QC failed: {:?}", res.qc);
+        assert!(res.qc.after_true_peak_dbtp <= -0.95);
+        assert!(out_wav.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

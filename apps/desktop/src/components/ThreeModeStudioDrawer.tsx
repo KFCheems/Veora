@@ -29,6 +29,7 @@ import type {
   HuntTier,
   LoudnessPreset,
   MasterExportResult,
+  StudioHarmonyMode,
   VocalBackingRemixResult,
   ModelTier,
   NeuralDiagnosticsReport,
@@ -122,6 +123,8 @@ export function ThreeModeStudioDrawer({
   const [remixVocalGainDb, setRemixVocalGainDb] = useState(0);
   const [remixBackingGainDb, setRemixBackingGainDb] = useState(0);
   const [remixReverbWet, setRemixReverbWet] = useState(0.12);
+  const [remixHarmonyMode, setRemixHarmonyMode] = useState<StudioHarmonyMode>("off");
+  const [remixHarmonyGainDb, setRemixHarmonyGainDb] = useState(-9);
   const [remixBusy, setRemixBusy] = useState(false);
   const [remixResult, setRemixResult] = useState<VocalBackingRemixResult | null>(null);
   const [capsulePath, setCapsulePath] = useState("");
@@ -225,6 +228,8 @@ export function ThreeModeStudioDrawer({
   const [autoRawSources, setAutoRawSources] = useState<string[]>([]);
   const [allowPublicSourcing, setAllowPublicSourcing] = useState(false);
   const [autoPreDereverb, setAutoPreDereverb] = useState(false);
+  const [autoHarmonyMode, setAutoHarmonyMode] = useState<StudioHarmonyMode>("off");
+  const [autoHarmonyGainDb, setAutoHarmonyGainDb] = useState(-9);
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
@@ -1082,6 +1087,9 @@ export function ThreeModeStudioDrawer({
           vocal_gain_db: remixVocalGainDb,
           backing_gain_db: remixBackingGainDb,
           reverb_wet: remixReverbWet,
+          harmony_mode: remixHarmonyMode,
+          harmony_gain_db: remixHarmonyGainDb,
+          harmony_width: 0.65,
           format: masterFormat,
           preset: masterPreset,
           target_lufs_override: null,
@@ -1902,6 +1910,8 @@ export function ThreeModeStudioDrawer({
           pre_dereverb: autoPreDereverb,
           train_epochs: 200,
           run_post_qc: true,
+          harmony_mode: autoHarmonyMode,
+          harmony_gain_db: autoHarmonyGainDb,
         },
       });
       setAutoOutcome(outcome);
@@ -3194,13 +3204,43 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 58 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          自动和声
+                          <select
+                            value={remixHarmonyMode}
+                            onChange={(e) => setRemixHarmonyMode(e.target.value as StudioHarmonyMode)}
+                            style={{ fontSize: 10.5, padding: "2px 4px" }}
+                          >
+                            <option value="off">关闭</option>
+                            <option value="diatonic_third_above">自然三度上</option>
+                            <option value="diatonic_third_below">自然三度下</option>
+                            <option value="octave_double">八度双声部</option>
+                            <option value="third_and_octave">三度+八度合唱</option>
+                          </select>
+                        </label>
+                        {remixHarmonyMode !== "off" && (
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            和声 <span className="mono">{remixHarmonyGainDb >= 0 ? `+${remixHarmonyGainDb.toFixed(1)}` : remixHarmonyGainDb.toFixed(1)} dB</span>
+                            <input
+                              type="range"
+                              min={-24}
+                              max={3}
+                              step={0.5}
+                              value={remixHarmonyGainDb}
+                              onChange={(e) => setRemixHarmonyGainDb(Number(e.target.value))}
+                              style={{ width: 60 }}
+                            />
+                          </label>
+                        )}
                         <button className="cta-cyan" onClick={runMode1BackingRemix} disabled={remixBusy}>
                           <Download size={11} /> {remixBusy ? "重混母带中..." : `一键重混导出 (${masterFormat.toUpperCase()})`}
                         </button>
                       </div>
                       {remixResult && (
                         <div className="mono" style={{ fontSize: 10, color: remixResult.qc.compliant ? "#7dffb0" : "#fbbf24" }}>
-                          已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP · {fmtBytes(remixResult.file_size_bytes)} · {remixResult.output_path}
+                          已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP
+                          {remixResult.harmony_report ? ` · 和声 ${remixResult.harmony_report.detected_scale} (${remixResult.harmony_report.harmony_gain_db >= 0 ? "+" : ""}${remixResult.harmony_report.harmony_gain_db.toFixed(1)} dB)` : ""}
+                          {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                         </div>
                       )}
                     </>
@@ -3814,6 +3854,34 @@ export function ThreeModeStudioDrawer({
                     />
                     L3 前置去混响 (UVR/DSP)
                   </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    自动和声
+                    <select
+                      value={autoHarmonyMode}
+                      onChange={(e) => setAutoHarmonyMode(e.target.value as StudioHarmonyMode)}
+                      style={{ fontSize: 10.5, padding: "2px 4px" }}
+                    >
+                      <option value="off">关闭</option>
+                      <option value="diatonic_third_above">自然三度上</option>
+                      <option value="diatonic_third_below">自然三度下</option>
+                      <option value="octave_double">八度双声部</option>
+                      <option value="third_and_octave">三度+八度合唱</option>
+                    </select>
+                  </label>
+                  {autoHarmonyMode !== "off" && (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      和声 <span className="mono">{autoHarmonyGainDb >= 0 ? `+${autoHarmonyGainDb.toFixed(1)}` : autoHarmonyGainDb.toFixed(1)} dB</span>
+                      <input
+                        type="range"
+                        min={-24}
+                        max={3}
+                        step={0.5}
+                        value={autoHarmonyGainDb}
+                        onChange={(e) => setAutoHarmonyGainDb(Number(e.target.value))}
+                        style={{ width: 58 }}
+                      />
+                    </label>
+                  )}
                   <button className="cta-cyan" onClick={runAutonomousCover} disabled={autoBusy}>
                     <Sparkles size={12} /> {autoBusy ? "全自动编排执行中..." : "一键全自动寻声并翻唱"}
                   </button>

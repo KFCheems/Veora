@@ -944,6 +944,21 @@ export interface AutonomousStepReport {
   elapsed_ms: number;
 }
 
+export type StudioHarmonyMode =
+  | "off"
+  | "diatonic_third_above"
+  | "diatonic_third_below"
+  | "octave_double"
+  | "third_and_octave";
+
+export interface StudioHarmonyReport {
+  mode: StudioHarmonyMode;
+  detected_scale: string;
+  scale_confidence: number;
+  harmony_gain_db: number;
+  stereo_width: number;
+}
+
 export interface AutonomousCoverRequest {
   prompt: string;
   song_audio_path: string;
@@ -958,6 +973,8 @@ export interface AutonomousCoverRequest {
   pre_dereverb?: boolean;
   train_epochs: number | null;
   run_post_qc: boolean;
+  harmony_mode?: StudioHarmonyMode;
+  harmony_gain_db?: number;
 }
 
 export interface CommunityDownloadOutcome {
@@ -1028,6 +1045,9 @@ export interface VocalBackingRemixResult {
   vocal_gain_db: number;
   backing_gain_db: number;
   reverb_wet: number;
+  harmony_mode?: StudioHarmonyMode;
+  harmony_gain_db?: number;
+  harmony_report?: StudioHarmonyReport | null;
   qc: MasteringQcReport;
 }
 
@@ -1083,6 +1103,8 @@ export interface AutonomousCoverOutcome {
   vocal_stem_path: string | null;
   backing_stem_path: string | null;
   converted_vocal_path: string | null;
+  harmony_stem_path?: string | null;
+  harmony_report?: StudioHarmonyReport | null;
   master_mix_path: string | null;
   master_qc?: MasteringQcReport | null;
   qc_report: VocalQualityReport | null;

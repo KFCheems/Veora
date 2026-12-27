@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 45,
+  "round_count": 46,
   "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-26T22:38:00Z",
+  "last_updated_utc": "2026-12-27T00:08:00Z",
   "baseline": {
-    "workspace_tests_passed": 123,
+    "workspace_tests_passed": 125,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 736,
+    "desktop_vite_build_ms": 891,
     "curate_114s_audio_ms": 70,
     "curate_114s_max_rss_kb": 61648,
     "curate_114s_dereverb_ms": 190,
@@ -67,6 +67,7 @@
     "R42: Mode 2/3 Dataset Readiness Gate & Auto-Tuned Re-Curation (added DatasetReadinessGrade, DatasetReadinessReport & evaluate_dataset_readiness in veora-core::dataset with 0-100 weighted duration/SNR/purity/voicing scoring, NaN/Inf guards, recommended_epochs, actionable risks & auto-tuned CurationConfig suggestion; wired into curate_dataset_files_with_node & prune_curated_dataset_slices; surfaced in CLI `veora curate` & Desktop Mode 2 readiness gate card with one-click apply recommended epochs and one-click auto-tuned re-curation; 117/117 Rust + 65/65 local-onnx + 4/4 Python tests, Vite 732ms)",
     "R43: Mode 3 Batch Queue Live Cancel & Resume (added atomic per-item completion checkpoint `.veora_item_done.json`, `skip_completed` resume mode & `skipped`/`skipped_items` telemetry in veora-core::hunter::execute_batch_cover_queue_with_progress; added CLI `veora batch-cover --resume`; wired shared `batch_queue_cancel`/`batch_queue_running` AtomicBools with CAS concurrency guard, RAII reset guard, window-close cancel hook & `cancel_batch_cover_queue` IPC in Tauri AppState; upgraded Desktop Mode 3 Batch Queue UI with live cancel button, one-click resume for failed/cancelled items & SKIP/CANCELLED status badges; 119/119 Rust + 66/66 local-onnx + 4/4 Python tests, Vite 729ms)",
     "R44: Red-Team & Prune (eliminated ~368 MB transient stereo/silence peak allocations in veora-dsp::mixer render_master_offline & remix_vocal_with_backing_file via zero-alloc harmony buffer, zero-copy stereo move & early drop before Pass 2/3 and mastering/export; hardened BatchItemCheckpoint resume in hunter.rs with canonical item_dir path confinement & export_preset/format verification blocking traversal spoofing; sanitized non-finite CurationConfig thresholds in dataset::evaluate_dataset_readiness; added 2 red-team unit tests; verified 0 TODO/FIXME, 121/121 Rust + 68/68 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 741ms, 214s remix FLAC24 5.13s / 435.2 MB RSS, WAV24 master 980ms / 87.9 MB RSS, inspect-qc 490ms)",
-    "R45: Local ONNX RVC v2 Feature Index Retrieval & k-NN Blending (added zero-dep pure-Rust RvcFeatureIndex in veora-core::local_onnx supporting .veora_index VRI1 compact binary with atomic save + 256 MiB cap and NumPy .npy v1.0/v2.0 2D C-contiguous <f4 matrices, honest fail-closed error with 1-line Python reconstruct_n guide for raw FAISS .index, precomputed sq_norms & bounded std::thread::scope parallel k=8 inverse-squared-distance-weighted feature blending wired into convert_vocal_rvc_local_onnx before 2x ContentVec upsampling; extended LocalOnnxConfig/Status/Request, CLI `veora onnx configure --rvc-index --index-rate`, Tauri IPC & Desktop Local ONNX drawer picker/slider/pill; 123/123 Rust + 70/70 local-onnx + 4/4 Python tests, Vite 736ms)"
+    "R45: Local ONNX RVC v2 Feature Index Retrieval & k-NN Blending (added zero-dep pure-Rust RvcFeatureIndex in veora-core::local_onnx supporting .veora_index VRI1 compact binary with atomic save + 256 MiB cap and NumPy .npy v1.0/v2.0 2D C-contiguous <f4 matrices, honest fail-closed error with 1-line Python reconstruct_n guide for raw FAISS .index, precomputed sq_norms & bounded std::thread::scope parallel k=8 inverse-squared-distance-weighted feature blending wired into convert_vocal_rvc_local_onnx before 2x ContentVec upsampling; extended LocalOnnxConfig/Status/Request, CLI `veora onnx configure --rvc-index --index-rate`, Tauri IPC & Desktop Local ONNX drawer picker/slider/pill; 123/123 Rust + 70/70 local-onnx + 4/4 Python tests, Vite 736ms)",
+    "R46: Mode 1/3 Studio Harmony Stem Generator & Independent Level Remix (added StudioHarmonyMode [Off/DiatonicThirdAbove/DiatonicThirdBelow/OctaveDouble/ThirdAndOctave], StudioHarmonyReport & pure-Rust generate_studio_harmony_stem in veora-dsp::mixer using Krumhansl-Schmuckler key detection, smooth dual-grain pitch shifting, 140Hz-5.5kHz vocal-pocket band-shaping & Haas stereo spread with zero-alloc Off fast path; wired into VocalBackingRemixRequest/Result & remix_vocal_with_backing_file, Mode 3 AutonomousCoverRequest/Outcome with harmony_stem.wav export and 92 MB zero-alloc Off pruning, CLI `veora remix`/`veora hunt --harmony --harmony-gain-db`, and Desktop Mode 1 & Mode 3 selectors/sliders; 125/125 Rust + 70/70 local-onnx + 4/4 Python tests, Vite 891ms)"
   ]
 }
