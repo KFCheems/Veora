@@ -52,6 +52,8 @@ import type {
   VocalQualityReport,
   AutonomousCoverOutcome,
   ConfigureLocalOnnxPayload,
+  CoverArchiveRequest,
+  CoverArchiveResult,
   LiveVcChunkResult,
   LocalOnnxExecutionProvider,
   LocalOnnxStatus,
@@ -336,11 +338,13 @@ export function ThreeModeStudioDrawer({
     active: false,
   });
 
-  // Mode 1/3 Master Export & Streaming Loudness Presets
+  // Mode 1/3 Master Export & Streaming Loudness Presets + Cover Archive ZIP Exporter
   const [masterPreset, setMasterPreset] = useState<LoudnessPreset>("spotify");
   const [masterFormat, setMasterFormat] = useState<ExportBitDepth>("flac24");
   const [masterExportBusy, setMasterExportBusy] = useState(false);
   const [masterExportResult, setMasterExportResult] = useState<MasterExportResult | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveResult, setArchiveResult] = useState<CoverArchiveResult | null>(null);
 
   // Local session snapshot persistence & auto-recovery across restarts
   const [sessionHydrated, setSessionHydrated] = useState(false);
@@ -549,7 +553,40 @@ export function ThreeModeStudioDrawer({
     }
   };
 
-  const renderMasterExportStrip = (sourcePath: string, defaultBase: string, title: string) => (
+  const runCoverArchiveExport = async (partial: Omit<CoverArchiveRequest, "output_dir">) => {
+    setArchiveBusy(true);
+    try {
+      const selectedDir = await open({
+        directory: true,
+        multiple: false,
+        title: "选择工程归档与 ZIP 战报导出目录",
+      });
+      if (typeof selectedDir !== "string" || !selectedDir.trim()) return;
+      const res = await invoke<CoverArchiveResult>("export_cover_archive_cmd", {
+        request: {
+          ...partial,
+          output_dir: selectedDir,
+          create_zip: true,
+        },
+      });
+      setArchiveResult(res);
+      onToast(
+        `工程归档已导出：${res.stems.length} 轨分轨 + JSON/MD 战报` +
+          (res.zip_size_bytes ? ` · ZIP ${fmtBytes(res.zip_size_bytes)}` : "")
+      );
+    } catch (e) {
+      onToast(`工程归档打包失败: ${e}`, true);
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const renderMasterExportStrip = (
+    sourcePath: string,
+    defaultBase: string,
+    title: string,
+    archiveSpec?: Omit<CoverArchiveRequest, "output_dir">
+  ) => (
     <div
       style={{
         border: "1px solid var(--border-subtle)",
@@ -595,6 +632,15 @@ export function ThreeModeStudioDrawer({
         >
           <Download size={12} /> {masterExportBusy ? "归一化导出中..." : "一键导出母带"}
         </button>
+        {archiveSpec && (
+          <button
+            disabled={archiveBusy}
+            onClick={() => runCoverArchiveExport(archiveSpec)}
+            title="一键打包分轨（母带/干声/伴奏/和声）、SHA-256 清单、JSON & Markdown 制作战报为 .zip"
+          >
+            {archiveBusy ? "打包中..." : "打包工程与战报 (.zip)"}
+          </button>
+        )}
       </div>
       {masterExportResult && (
         <div
@@ -619,6 +665,28 @@ export function ThreeModeStudioDrawer({
             {masterExportResult.qc.before_lufs.toFixed(1)} → {masterExportResult.qc.after_lufs.toFixed(1)} LUFS ·{" "}
             {masterExportResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP{" "}
             {masterExportResult.qc.compliant ? "PASS" : "WARN"}
+          </span>
+        </div>
+      )}
+      {archiveResult && (
+        <div
+          className="mono"
+          style={{
+            fontSize: 10.5,
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            color: "#7dffb0",
+          }}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "68%" }}>
+            归档已就绪: {archiveResult.zip_path ?? archiveResult.archive_dir}
+          </span>
+          <span>
+            {archiveResult.stems.length} 轨 ·{" "}
+            {fmtBytes(archiveResult.zip_size_bytes ?? archiveResult.total_stem_bytes)}
           </span>
         </div>
       )}
@@ -3848,7 +3916,15 @@ export function ThreeModeStudioDrawer({
                   patchedOutPath ? "veora_patched_vocal" : "veora_vocal_master",
                   patchedOutPath
                     ? "Mode 1 · 精修干声母带响度导出（24-bit WAV / FLAC）"
-                    : "Mode 1 · 当前干声母带响度导出（24-bit WAV / FLAC）"
+                    : "Mode 1 · 当前干声母带响度导出（24-bit WAV / FLAC）",
+                  {
+                    title: patchedOutPath ? "Veora Mode1 Patched Cover" : "Veora Mode1 Vocal Session",
+                    master_path: remixResult?.output_path ?? masterExportResult?.output_path ?? null,
+                    vocal_path: patchedOutPath || vocalPath,
+                    backing_path: mode1BackingPath || null,
+                    mastering_qc: remixResult?.qc ?? masterExportResult?.qc ?? null,
+                    vocal_qc: qcReport,
+                  }
                 )}
             </div>
           </>
@@ -4654,7 +4730,20 @@ export function ThreeModeStudioDrawer({
                   renderMasterExportStrip(
                     autoOutcome.master_mix_path || autoOutcome.converted_vocal_path || "",
                     "veora_cover_master",
-                    "Mode 3 · 流媒体响度预设一键母带导出（24-bit WAV / FLAC）"
+                    "Mode 3 · 流媒体响度预设一键母带导出（24-bit WAV / FLAC）",
+                    {
+                      title: `${autoOutcome.plan.intent.character_query || "Veora"} - ${autoOutcome.plan.intent.song_query || "AI Cover"}`,
+                      character_name: autoOutcome.plan.intent.character_query || null,
+                      master_path: autoOutcome.master_mix_path,
+                      vocal_path: autoOutcome.converted_vocal_path,
+                      backing_path: autoOutcome.backing_stem_path,
+                      harmony_path: autoOutcome.harmony_stem_path ?? null,
+                      backend_used: autoOutcome.backend_used,
+                      executed_tier: autoOutcome.executed_tier,
+                      mastering_qc: autoOutcome.master_qc ?? null,
+                      vocal_qc: autoOutcome.qc_report ?? null,
+                      warnings: autoOutcome.warnings,
+                    }
                   )}
                 {autoOutcome.train_job &&
                   renderTrainTelemetryCard(autoOutcome.train_job, { showAutoPollToggle: false })}

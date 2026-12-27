@@ -1141,6 +1141,43 @@ export interface LiveVcChunkResult {
   warnings: string[];
 }
 
+export interface ArchivedStemEntry {
+  role: string;
+  archive_rel_path: string;
+  source_path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface CoverArchiveRequest {
+  title: string;
+  character_name?: string | null;
+  output_dir: string;
+  master_path?: string | null;
+  vocal_path?: string | null;
+  backing_path?: string | null;
+  harmony_path?: string | null;
+  backend_used?: string | null;
+  executed_tier?: string | null;
+  mastering_qc?: MasteringQcReport | null;
+  vocal_qc?: VocalQualityReport | null;
+  warnings?: string[];
+  create_zip?: boolean;
+}
+
+export interface CoverArchiveResult {
+  slug: string;
+  archive_dir: string;
+  report_json_path: string;
+  report_md_path: string;
+  zip_path: string | null;
+  zip_size_bytes: number | null;
+  stems: ArchivedStemEntry[];
+  total_stem_bytes: number;
+  created_at_utc: string;
+  warnings: string[];
+}
+
 export interface AutonomousCoverOutcome {
   plan: VoiceHuntPlan;
   executed_tier: HuntTier;

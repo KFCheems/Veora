@@ -52,5 +52,5 @@
 - [x] **[Red-Team / Prune] Round 48 红队压测与瘦身剪枝轮**：审查本地索引检索内存与检索复杂度、和声轨相位一致性及会话持久化原子性，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 48
 - [x] **[Local ONNX Session Pool & Quantization] ONNX 会话常驻 LRU 缓存池与 FP16/INT8 执行优化**（Radar 2026-12-27）：在 `veora-core::local_onnx` 引入带内存上限的 `ort::Session` 常驻复用池与 Graph Optimization Level 3，避免 Mode 1 连续局部重绘与 Mode 3 批量队列反复冷加载 Mel-Band RoFormer / RMVPE / RVC v2 模型权重，显著降低批处理延迟。 — Round 49
 - [x] **[Realtime Live VC Preview] 基于纯 Rust 环形缓冲与 VAD 门控的低延迟麦克风实时选音色试音**（Radar 2026-12-27）：复用 `local-onnx` 分块 RVC v2 推理链路与静音 VAD 门控（防静音伪影），提供低延迟麦克风实时试听目标音模能力，选定角色音色后再进入整曲翻唱或精修。 — Round 50
-- [ ] **[Mode 3 Smart Cover Report & Stem Zip Exporter] 成品翻唱一键打包归档（母带/干声/伴奏/和声/QC 报告）**：在 `veora-core` 与桌面端 Mode 1/3 增加一键导出完整工程归档目录与 JSON/Markdown 制作战报，方便二次混音与跨设备分发。
+- [x] **[Mode 3 Smart Cover Report & Stem Zip Exporter] 成品翻唱一键打包归档（母带/干声/伴奏/和声/QC 报告）**：在 `veora-core` 与桌面端 Mode 1/3 增加一键导出完整工程归档目录与 JSON/Markdown 制作战报，方便二次混音与跨设备分发。 — Round 51
 - [ ] **[Red-Team / Prune] Round 52 红队压测与瘦身剪枝轮**：审查 ONNX LRU 会话池显存/内存驱逐边界、实时试音环形缓冲锁自由安全性及工程导出路径穿越防护，复测全链路 RTF/RSS 与死代码零容忍审计。

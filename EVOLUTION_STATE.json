@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 50,
+  "round_count": 51,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-27T04:12:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-27T05:14:00Z",
   "baseline": {
-    "workspace_tests_passed": 135,
+    "workspace_tests_passed": 139,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 736,
+    "desktop_vite_build_ms": 792,
     "curate_114s_audio_ms": 70,
     "curate_114s_max_rss_kb": 61648,
     "curate_114s_dereverb_ms": 190,
@@ -74,6 +74,7 @@
     "R47: Desktop Three-Mode Session Snapshot Persistence & Auto-Recovery (added zero-dep atomic StudioSessionSnapshot persistence under {data_dir}/studio_session_snapshot.json in veora-desktop commands.rs with 4 MiB read cap, NaN/Inf/list-size sanitization, PID+AtomicU64 atomic .tmp rename & load/save/clear Tauri IPCs; wired mount auto-hydration, 600ms debounced auto-save across Mode 1/2/3 paths, mixer/harmony gains & Mode 3 batch cover queue, plus header snapshot timestamp pill & one-click reset in ThreeModeStudioDrawer; 127/127 Rust + 70/70 local-onnx + 4/4 Python tests, Vite 727ms)",
     "R48: Red-Team & Prune (converted RvcFeatureIndex::load in local_onnx.rs to 64 KiB streaming BufReader cutting peak load RAM by 50% / up to 256 MiB; hardened blend_frame_slice with 4x unrolled SIMD dot-product, f64 overflow fallback eliminating Inf-Inf=NaN on extreme feature magnitudes & f64 inverse-squared weights; early-dropped pitch_track in generate_studio_harmony_stem and 4 aligned stereo stems (~368 MB) before mastering/export in hunter.rs; whitelisted master_preset/master_format/batch_queue_preset & added NUL-strip/4 KiB cap to StudioSessionSnapshot; verified 0 TODO/FIXME, 128/128 Rust + 71/71 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 846ms, 214s benchmarks: inspect-qc 430ms/110.9MB, master WAV24 840ms/75.9MB, remix FLAC24 4.57s/393.1MB, remix+harmony FLAC24 5.11s/406.7MB)",
     "R49: Local ONNX Session Pool & FP16 Execution Optimization (added zero-dep memory-bounded LRU OnnxSessionPool<T> keyed by canonical path/mtime/size/EP/threads/prefer_fp16 with automatic mtime staleness invalidation, OnnxSessionPoolStats telemetry & clear_local_onnx_session_pool() in veora-core::local_onnx; wired global SESSION_POOL + GraphOptimizationLevel::Level3 + with_memory_pattern(true) across all 6 local-onnx session sites [RoFormer, RMVPE, ContentVec, RVC v2] building sessions outside pool lock; exposed session_pool_max_mb & prefer_fp16 in LocalOnnxConfig/Status, CLI `veora onnx configure --pool-max-mb --fp16|--no-fp16` & `veora onnx clear-pool`, Tauri `clear_local_onnx_session_pool_cmd` IPC & Desktop Local ONNX drawer controls/live pool badge; 130/130 Rust + 73/73 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 740ms)",
-    "R50: Realtime Live VC Preview (added zero-dep veora-core::live_vc with preallocated NaN-sanitizing LiveVcRingBuffer, RMS+hysteresis LiveVcVadGate with cosine release ramp preventing RVC silence hallucinations, complementary Hann overlap-add block stitcher, and LiveVcSession prioritizing Local ONNX RVC v2 warm SESSION_POOL -> Remote GPU Neural Node /v1/convert -> StrictStudio fail-closed / AllowPreviewWithWarning explicit degradation warning; added CLI `veora live-preview --input --output --model --index --semitone --block-ms --vad-db --strict --json`; wired stateful AppState::live_vc_session + Tauri `process_live_vc_chunk_cmd`/`reset_live_vc_session_cmd` IPCs & Desktop Mode 1 Web Audio microphone live voice audition panel with VAD/latency/RTF/backend telemetry; 135/135 Rust + 76/76 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 736ms)"
+    "R50: Realtime Live VC Preview (added zero-dep veora-core::live_vc with preallocated NaN-sanitizing LiveVcRingBuffer, RMS+hysteresis LiveVcVadGate with cosine release ramp preventing RVC silence hallucinations, complementary Hann overlap-add block stitcher, and LiveVcSession prioritizing Local ONNX RVC v2 warm SESSION_POOL -> Remote GPU Neural Node /v1/convert -> StrictStudio fail-closed / AllowPreviewWithWarning explicit degradation warning; added CLI `veora live-preview --input --output --model --index --semitone --block-ms --vad-db --strict --json`; wired stateful AppState::live_vc_session + Tauri `process_live_vc_chunk_cmd`/`reset_live_vc_session_cmd` IPCs & Desktop Mode 1 Web Audio microphone live voice audition panel with VAD/latency/RTF/backend telemetry; 135/135 Rust + 76/76 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 736ms)",
+    "R51: Mode 1/3 Smart Cover Report & Streaming Stem ZIP Exporter (added zero-dep veora-core::bundle::{CoverArchiveRequest, ArchivedStemEntry, CoverArchiveResult, sanitize_archive_slug, export_cover_archive_bundle} exporting stems/{master,vocal,backing,harmony} via 64 KiB streaming copy + SHA-256 + 2 GiB total cap, cover_report.json, human-readable COVER_REPORT.md with BS.1770-4 Mastering QC & Vocal QC tables, and optional atomic pure-Rust ZIP32 Store + crc32fast archive with RAII TempFileCleanup & path-traversal sanitization; added CLI `veora archive --title --output-dir --master --vocal --backing --harmony --no-zip --json`, Tauri `export_cover_archive_cmd` IPC & Desktop Mode 1/3 one-click archive button + confirmation strip; 139/139 Rust + 78/78 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 792ms)"
   ]
 }

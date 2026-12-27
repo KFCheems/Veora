@@ -7,12 +7,13 @@ use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, clear_local_onnx_session_pool,
     curate_dataset_files_with_node, default_data_dir, diagnose_neural_node,
     download_community_rvc_model, execute_autonomous_cover,
-    execute_batch_cover_queue_with_progress, hunt_voice_waterfall, local_onnx_session_pool_stats,
-    native_simd_profile, poll_neural_train, probe_local_onnx, probe_neural_node,
-    prune_curated_dataset_slices, register_trained_voice_to_vault, run_live_vc_preview_file, submit_neural_train,
-    surgical_patch_vocal_buffer_with_node, AutonomousCoverRequest, BatchAutoPatchRequest,
-    BatchCoverQueueItem, BatchCoverQueueRequest, CharacterAssetVault, CommunityDownloadRequest,
-    ExportRequest, FallbackPolicy, LiveVcPreviewConfig, LocalOnnxConfig, LocalOnnxExecutionProvider,
+    execute_batch_cover_queue_with_progress, export_cover_archive_bundle, hunt_voice_waterfall,
+    local_onnx_session_pool_stats, native_simd_profile, poll_neural_train, probe_local_onnx,
+    probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
+    run_live_vc_preview_file, submit_neural_train, surgical_patch_vocal_buffer_with_node,
+    AutonomousCoverRequest, BatchAutoPatchRequest, BatchCoverQueueItem, BatchCoverQueueRequest,
+    CharacterAssetVault, CommunityDownloadRequest, CoverArchiveRequest, ExportRequest,
+    FallbackPolicy, LiveVcPreviewConfig, LocalOnnxConfig, LocalOnnxExecutionProvider,
     ModelTier, NeuralNodeConfig, NeuralTrainRequest, PipelineConfig, PipelineOrchestrator,
     PublicSourcingConfig, RegisterAssetInput, SceneDirector, SurgicalPatchRequest, TrainJobState,
     UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
@@ -67,6 +68,7 @@ USAGE:
   veora master --input <audio> --output <out.flac|out.wav> [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--target-lufs <num>] [--true-peak <num>] [--sample-rate <hz>] [--json]
   veora remix --vocal <vocal.wav> --backing <backing.wav> --output <out.flac|out.wav> [--vocal-gain-db 0] [--backing-gain-db 0] [--reverb-wet 0.12] [--preset spotify|apple_music|bilibili|club|custom] [--format wav24|wav32f|flac24] [--json]
   veora live-preview --input <mic.wav> --output <out.wav> [--model <voice.onnx|.pth>] [--index <voice.veora_index>] [--ref <clip.wav>] [--semitone 0] [--formant 0] [--index-rate 0.5] [--block-ms 320] [--vad-db -42] [--strict] [--json]
+  veora archive --title <name> --output-dir <dir> [--character <name>] [--master <path>] [--vocal <path>] [--backing <path>] [--harmony <path>] [--backend <name>] [--no-zip] [--json]
   veora produce --song <audio> [--voice <voice.vvoice|vocal.wav>] [OPTIONS]
   veora --version
 
@@ -134,6 +136,7 @@ async fn main() {
         "master" => run_master(&args),
         "remix" => run_remix(&args),
         "live-preview" => run_live_preview(&args),
+        "archive" => run_archive(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
         _ => {
@@ -1817,6 +1820,59 @@ fn run_live_preview(args: &[String]) {
     }
 }
 
+fn execute_archive_command(args: &[String]) -> Result<String, String> {
+    let title = parse_arg(args, "--title")
+        .ok_or_else(|| "Missing required --title <name>".to_string())?;
+    let output_dir = parse_arg(args, "--output-dir")
+        .ok_or_else(|| "Missing required --output-dir <dir>".to_string())?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let create_zip = !args.iter().any(|a| a == "--no-zip");
+
+    let req = CoverArchiveRequest {
+        title,
+        character_name: parse_arg(args, "--character"),
+        output_dir,
+        master_path: parse_arg(args, "--master"),
+        vocal_path: parse_arg(args, "--vocal"),
+        backing_path: parse_arg(args, "--backing"),
+        harmony_path: parse_arg(args, "--harmony"),
+        backend_used: parse_arg(args, "--backend"),
+        executed_tier: parse_arg(args, "--tier"),
+        mastering_qc: None,
+        vocal_qc: None,
+        warnings: Vec::new(),
+        create_zip,
+    };
+    let res = export_cover_archive_bundle(&req).map_err(|e| e.to_string())?;
+    if as_json {
+        return serde_json::to_string_pretty(&res).map_err(|e| e.to_string());
+    }
+    let zip_info = res
+        .zip_path
+        .as_deref()
+        .map(|p| format!(" zip={p} ({} bytes)", res.zip_size_bytes.unwrap_or(0)))
+        .unwrap_or_default();
+    Ok(format!(
+        "[Veora Cover Archive] slug={} stems={} ({} bytes) dir={}{} report={}",
+        res.slug,
+        res.stems.len(),
+        res.total_stem_bytes,
+        res.archive_dir,
+        zip_info,
+        res.report_md_path
+    ))
+}
+
+fn run_archive(args: &[String]) {
+    match execute_archive_command(args) {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("Cover archive export failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn execute_master_command(args: &[String]) -> Result<String, String> {
     let input_path = parse_arg(args, "--input")
         .ok_or_else(|| "missing --input <audio_path>".to_string())?;
@@ -2387,6 +2443,41 @@ mod tests {
         assert!(!summary.is_studio_neural);
         assert!(summary.warnings.iter().any(|w| w.contains("PREVIEW DEGRADATION")));
         assert!(dst.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_archive_bundle_json_roundtrip() {
+        let tmp = unique_tmp_dir("veora_cli_archive");
+        let out_dir = tmp.join("bundles");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let master = tmp.join("master.flac");
+        let vocal = tmp.join("vocal.wav");
+        std::fs::write(&master, b"FLAC_TEST_DATA").unwrap();
+        std::fs::write(&vocal, b"WAV_TEST_DATA").unwrap();
+
+        let json_out = execute_archive_command(&sv(&[
+            "archive",
+            "--title",
+            "Nightcore Test Cover",
+            "--character",
+            "Hatsune",
+            "--output-dir",
+            &out_dir.to_string_lossy(),
+            "--master",
+            &master.to_string_lossy(),
+            "--vocal",
+            &vocal.to_string_lossy(),
+            "--backend",
+            "local-onnx:rvc_v2",
+            "--json",
+        ]))
+        .unwrap();
+        let parsed: veora_core::CoverArchiveResult = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed.stems.len(), 2);
+        assert!(parsed.zip_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+        assert!(Path::new(&parsed.report_md_path).is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -138,6 +138,7 @@ pub fn run() {
             commands::clear_local_onnx_session_pool_cmd,
             commands::process_live_vc_chunk_cmd,
             commands::reset_live_vc_session_cmd,
+            commands::export_cover_archive_cmd,
             commands::export_master_with_preset,
             commands::remix_vocal_with_backing,
             commands::load_studio_session_snapshot,

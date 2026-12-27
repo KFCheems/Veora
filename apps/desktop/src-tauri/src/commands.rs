@@ -14,14 +14,14 @@ use veora_core::{
     clear_local_onnx_session_pool, curate_dataset_files_with_node, diagnose_neural_node,
     download_community_rvc_model, encode_wav_window_pcm16_b64,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
-    hunt_voice_waterfall, local_onnx_session_pool_stats, poll_neural_train, probe_local_onnx,
-    probe_neural_node,
+    export_cover_archive_bundle, hunt_voice_waterfall, local_onnx_session_pool_stats,
+    poll_neural_train, probe_local_onnx, probe_neural_node,
     prune_curated_dataset_slices, register_trained_voice_to_vault, render_music_video,
     submit_neural_train, surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult,
     BatchCoverQueueItem, BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
-    DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
+    CoverArchiveRequest, CoverArchiveResult, DatasetCurationOutcome, DirectionOutcome, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LiveVcChunkResult, LiveVcPreviewConfig, LiveVcSession, LivingScene,
     LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
     ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig, NeuralNodeStatus, NeuralTrainJobStatus,
@@ -1482,6 +1482,17 @@ pub async fn reset_live_vc_session_cmd(state: State<'_, AppState>) -> Result<(),
 }
 
 #[tauri::command]
+pub async fn export_cover_archive_cmd(
+    request: CoverArchiveRequest,
+) -> Result<CoverArchiveResult, String> {
+    tokio::task::spawn_blocking(move || {
+        export_cover_archive_bundle(&request).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn export_master_with_preset(
     request: MasterExportRequest,
 ) -> Result<MasterExportResult, String> {
@@ -2356,5 +2367,31 @@ mod tests {
         assert!(res.skipped_silence);
         assert_eq!(res.num_samples, 4_800);
         assert_eq!(res.backend_used, "vad-gate:silence-bypass");
+    }
+
+    #[test]
+    fn cover_archive_ipc_request_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "veora_ipc_archive_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let vocal = tmp.join("v.wav");
+        std::fs::write(&vocal, b"WAV_IPC_BYTES").unwrap();
+
+        let json = serde_json::json!({
+            "title": "IPC Archive Test",
+            "character_name": "Kiana",
+            "output_dir": tmp.join("out").to_string_lossy(),
+            "vocal_path": vocal.to_string_lossy(),
+            "create_zip": true
+        })
+        .to_string();
+        let req: CoverArchiveRequest = serde_json::from_str(&json).unwrap();
+        let res = export_cover_archive_bundle(&req).unwrap();
+        assert_eq!(res.stems.len(), 1);
+        assert!(res.zip_path.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

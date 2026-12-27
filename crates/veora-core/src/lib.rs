@@ -6,6 +6,7 @@
 //!   `.vvoice` DNA capsule forging, Void Creation, and Orbital Stage Choreography.
 
 pub mod blob_store;
+pub mod bundle;
 pub mod conductor;
 pub mod dag;
 pub mod dataset;
@@ -26,6 +27,10 @@ pub mod waveform;
 use std::path::PathBuf;
 
 pub use blob_store::{BlobMeta, BlobStore};
+pub use bundle::{
+    export_cover_archive_bundle, sanitize_archive_slug, ArchivedStemEntry, CoverArchiveRequest,
+    CoverArchiveResult,
+};
 pub use conductor::{apply_direction, sample_gesture_automation};
 pub use dag::PipelineOrchestrator;
 pub use dataset::{
