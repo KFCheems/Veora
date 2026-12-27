@@ -4261,6 +4261,122 @@ export function ThreeModeStudioDrawer({
                         ))}
                       </div>
                     )}
+                    {curateOutcome.coverage && (
+                      <div
+                        style={{
+                          marginTop: 4,
+                          paddingTop: 6,
+                          borderTop: "1px dashed rgba(148,163,184,0.22)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                        }}
+                      >
+                        <div className="tm-row" style={{ justifyContent: "space-between", fontSize: 10 }}>
+                          <span style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
+                            音域与元音覆盖诊断：
+                            <span className="mono" style={{ marginLeft: 4, color: "#7dd3fc" }}>
+                              {curateOutcome.coverage.coverage_score}/100
+                            </span>
+                            {curateOutcome.coverage.min_note && curateOutcome.coverage.max_note && (
+                              <span className="mono" style={{ marginLeft: 6, color: "var(--ink-secondary)" }}>
+                                {curateOutcome.coverage.min_note}–{curateOutcome.coverage.max_note} (中位{" "}
+                                {curateOutcome.coverage.median_note ?? "-"}, 跨度{" "}
+                                {curateOutcome.coverage.span_semitones.toFixed(1)} st)
+                              </span>
+                            )}
+                          </span>
+                          <span className="mono" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <span style={{ color: "var(--ink-secondary)" }}>
+                              元音均衡 {curateOutcome.coverage.vowel_balance_score}/100
+                            </span>
+                            {curateOutcome.coverage.high_register_scarce && (
+                              <span
+                                style={{
+                                  padding: "1px 5px",
+                                  borderRadius: 4,
+                                  background: "rgba(251,191,36,0.16)",
+                                  border: "1px solid rgba(251,191,36,0.45)",
+                                  color: "#fbbf24",
+                                }}
+                              >
+                                高音区稀缺 ({(curateOutcome.coverage.high_register_ratio * 100).toFixed(0)}%)
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
+                            gap: 4,
+                          }}
+                        >
+                          {curateOutcome.coverage.pitch_buckets.map((b) => {
+                            const pct = Math.round(b.ratio * 100);
+                            const isHigh = b.id === "high" || b.id === "super_high";
+                            return (
+                              <div
+                                key={b.id}
+                                style={{
+                                  padding: "4px 5px",
+                                  borderRadius: 4,
+                                  background: "rgba(15,23,42,0.55)",
+                                  border: `1px solid ${
+                                    isHigh && curateOutcome.coverage?.high_register_scarce
+                                      ? "rgba(251,191,36,0.35)"
+                                      : "rgba(148,163,184,0.16)"
+                                  }`,
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 3,
+                                }}
+                              >
+                                <div className="tm-row" style={{ justifyContent: "space-between", fontSize: 9 }}>
+                                  <span className="mono" style={{ color: "var(--ink-secondary)" }}>
+                                    {b.label}
+                                  </span>
+                                  <span className="mono" style={{ color: isHigh ? "#facc15" : "#7dd3fc" }}>
+                                    {pct}%
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    height: 4,
+                                    borderRadius: 2,
+                                    background: "rgba(148,163,184,0.18)",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: `${Math.min(100, Math.max(pct, b.voiced_sec > 0 ? 4 : 0))}%`,
+                                      height: "100%",
+                                      background: isHigh ? "#facc15" : "#38bdf8",
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
+                          共振峰分布：低频胸声 {(curateOutcome.coverage.warm_formant_ratio * 100).toFixed(0)}% ·
+                          中频开口元音 {(curateOutcome.coverage.mid_formant_ratio * 100).toFixed(0)}% · 高频前元音{" "}
+                          {(curateOutcome.coverage.bright_formant_ratio * 100).toFixed(0)}%
+                        </div>
+                        {curateOutcome.coverage.suggestions.length > 0 && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#7dd3fc" }}>
+                            {curateOutcome.coverage.suggestions.map((tip, idx) => (
+                              <div key={idx} style={{ display: "flex", gap: 5 }}>
+                                <AlertTriangle size={11} style={{ flexShrink: 0, marginTop: 2 }} />
+                                <span>{tip}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 

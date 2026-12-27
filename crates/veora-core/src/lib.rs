@@ -34,9 +34,10 @@ pub use bundle::{
 pub use conductor::{apply_direction, sample_gesture_automation};
 pub use dag::PipelineOrchestrator;
 pub use dataset::{
-    curate_dataset_files, curate_dataset_files_with_node, evaluate_dataset_readiness,
-    prune_curated_dataset_slices, DatasetCurationOutcome, DatasetReadinessGrade,
-    DatasetReadinessReport,
+    analyze_dataset_pitch_and_phoneme_coverage, curate_dataset_files,
+    curate_dataset_files_with_node, evaluate_dataset_readiness, prune_curated_dataset_slices,
+    DatasetCoverageReport, DatasetCurationOutcome, DatasetReadinessGrade, DatasetReadinessReport,
+    PitchBandBucket,
 };
 pub use db::StateDb;
 pub use director::SceneDirector;

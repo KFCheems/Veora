@@ -633,6 +633,36 @@ export interface DatasetReadinessReport {
   suggested_config?: CurationConfig | null;
 }
 
+export interface PitchBandBucket {
+  id: string;
+  label: string;
+  midi_min: number;
+  midi_max: number;
+  voiced_sec: number;
+  ratio: number;
+}
+
+export interface DatasetCoverageReport {
+  analyzed_slices: number;
+  voiced_sec: number;
+  min_midi: number | null;
+  median_midi: number | null;
+  max_midi: number | null;
+  min_note: string | null;
+  median_note: string | null;
+  max_note: string | null;
+  span_semitones: number;
+  pitch_buckets: PitchBandBucket[];
+  high_register_ratio: number;
+  high_register_scarce: boolean;
+  warm_formant_ratio: number;
+  mid_formant_ratio: number;
+  bright_formant_ratio: number;
+  vowel_balance_score: number;
+  coverage_score: number;
+  suggestions: string[];
+}
+
 export interface DatasetCurationOutcome {
   voice_name: string;
   output_dir: string;
@@ -642,6 +672,7 @@ export interface DatasetCurationOutcome {
   vvoice_capsule_path: string | null;
   pre_dereverb_backend?: string | null;
   readiness?: DatasetReadinessReport | null;
+  coverage?: DatasetCoverageReport | null;
   curation: CurationReport;
 }
 

@@ -769,6 +769,27 @@ fn run_curate(args: &[String]) {
             println!("  [RISK] {risk}");
         }
     }
+    if let Some(ref cov) = outcome.coverage {
+        let range_str = match (&cov.min_note, &cov.max_note, &cov.median_note) {
+            (Some(lo), Some(hi), Some(med)) => {
+                format!("{lo}..{hi} (median {med}, span {:.1} st)", cov.span_semitones)
+            }
+            _ => "n/a".to_string(),
+        };
+        println!(
+            "  Coverage:   {}/100 | pitch {range_str} | high>=G4 {:.1}%{} | vowel_balance={}/100 (warm={:.0}% mid={:.0}% bright={:.0}%)",
+            cov.coverage_score,
+            cov.high_register_ratio * 100.0,
+            if cov.high_register_scarce { " [SCARCE]" } else { "" },
+            cov.vowel_balance_score,
+            cov.warm_formant_ratio * 100.0,
+            cov.mid_formant_ratio * 100.0,
+            cov.bright_formant_ratio * 100.0
+        );
+        for tip in &cov.suggestions {
+            println!("  [COVERAGE] {tip}");
+        }
+    }
     println!("  Slices dir: {}", outcome.slices_dir);
     println!("  Manifest:   {}", outcome.manifest_path);
     if let Some(cap) = &outcome.vvoice_capsule_path {

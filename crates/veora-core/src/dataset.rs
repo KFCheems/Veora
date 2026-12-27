@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use veora_dsp::{
-    curate_speaker_slices, decode_audio_file, export_wav, resample_buffer, AudioBuffer,
-    CurationConfig, CurationReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    curate_speaker_slices, decode_audio_file, export_wav, extract_f0_yin_fft, resample_buffer,
+    AudioBuffer, CurationConfig, CurationReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 use veora_nn::{distill_voice_capsule, DistillationReport};
 
@@ -274,6 +274,305 @@ pub fn evaluate_dataset_readiness(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PitchBandBucket {
+    pub id: String,
+    pub label: String,
+    pub midi_min: u8,
+    pub midi_max: u8,
+    pub voiced_sec: f32,
+    pub ratio: f32,
+}
+
+/// Pure-Rust pitch-register & vowel/formant balance diagnostic for Mode 2/3 training datasets.
+///
+/// Helps identify narrow vocal range, high-register sample scarcity (a leading cause of RVC v2 48k
+/// high-note cracking), and skewed vowel/spectral timbre before launching GPU fine-tuning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetCoverageReport {
+    pub analyzed_slices: usize,
+    pub voiced_sec: f32,
+    pub min_midi: Option<f32>,
+    pub median_midi: Option<f32>,
+    pub max_midi: Option<f32>,
+    pub min_note: Option<String>,
+    pub median_note: Option<String>,
+    pub max_note: Option<String>,
+    pub span_semitones: f32,
+    pub pitch_buckets: Vec<PitchBandBucket>,
+    pub high_register_ratio: f32,
+    pub high_register_scarce: bool,
+    pub warm_formant_ratio: f32,
+    pub mid_formant_ratio: f32,
+    pub bright_formant_ratio: f32,
+    pub vowel_balance_score: u8,
+    pub coverage_score: u8,
+    pub suggestions: Vec<String>,
+}
+
+fn midi_to_note_name(midi: f32) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let rounded = midi.round() as i32;
+    let pc = rounded.rem_euclid(12) as usize;
+    let oct = rounded.div_euclid(12) - 1;
+    format!("{}{}", NAMES[pc], oct)
+}
+
+#[derive(Default)]
+struct CoverageAccumulator {
+    analyzed_slices: usize,
+    voiced_sec: f32,
+    bucket_sec: [f32; 5],
+    voiced_midis: Vec<f32>,
+    warm_energy: f64,
+    mid_energy: f64,
+    bright_energy: f64,
+}
+
+impl CoverageAccumulator {
+    fn ingest_slice(&mut self, buf: &AudioBuffer) {
+        self.analyzed_slices += 1;
+        let sr = buf.sample_rate.max(1);
+        let n = buf.num_frames();
+        if n == 0 || buf.channels.is_empty() {
+            return;
+        }
+        let mut mono = vec![0.0_f32; n];
+        let ch_count = buf.channels.len() as f32;
+        for ch in &buf.channels {
+            for (dst, &s) in mono.iter_mut().zip(ch.iter()) {
+                if s.is_finite() {
+                    *dst += s / ch_count;
+                }
+            }
+        }
+
+        // 1) Fast 50 Hz YIN F0 histogram across musical vocal registers.
+        let hop = (sr / 50).max(1) as usize;
+        let frame_sec = hop as f32 / sr as f32;
+        let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
+        for (&f0, &conf) in track.f0_hz.iter().zip(track.confidence.iter()) {
+            if f0.is_finite() && conf.is_finite() && f0 > 55.0 && conf >= 0.45 {
+                let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
+                if midi.is_finite() && (24.0..=108.0).contains(&midi) {
+                    self.voiced_sec += frame_sec;
+                    self.voiced_midis.push(midi);
+                    let bucket_idx = if midi < 48.0 {
+                        0 // < C3
+                    } else if midi < 60.0 {
+                        1 // C3..C4
+                    } else if midi < 67.0 {
+                        2 // C4..G4
+                    } else if midi < 72.0 {
+                        3 // G4..C5
+                    } else {
+                        4 // >= C5
+                    };
+                    self.bucket_sec[bucket_idx] += frame_sec;
+                }
+            }
+        }
+
+        // 2) Single-pass 3-band formant/vowel spectral balance (<800 Hz, 800..2200 Hz, 2200..5500 Hz).
+        let two_pi = std::f64::consts::TAU;
+        let sr_f = sr as f64;
+        let a_warm = 1.0 - (-two_pi * 800.0 / sr_f).exp();
+        let a_mid = 1.0 - (-two_pi * 2200.0 / sr_f).exp();
+        let a_bright = 1.0 - (-two_pi * 5500.0 / sr_f).exp();
+        let mut lp_warm = 0.0_f64;
+        let mut lp_mid = 0.0_f64;
+        let mut lp_bright = 0.0_f64;
+
+        // Only accumulate energy on active windows above -48 dBFS to ignore silence tails.
+        let win = (sr / 50).max(64) as usize;
+        for chunk in mono.chunks(win) {
+            let mut sq = 0.0_f64;
+            for &s in chunk {
+                let x = s as f64;
+                sq += x * x;
+            }
+            let rms = (sq / chunk.len().max(1) as f64).sqrt();
+            let active = rms >= 0.004;
+            for &s in chunk {
+                let x = s as f64;
+                lp_warm += a_warm * (x - lp_warm);
+                lp_mid += a_mid * (x - lp_mid);
+                lp_bright += a_bright * (x - lp_bright);
+                if active {
+                    let b_warm = lp_warm;
+                    let b_mid = lp_mid - lp_warm;
+                    let b_bright = lp_bright - lp_mid;
+                    self.warm_energy += b_warm * b_warm;
+                    self.mid_energy += b_mid * b_mid;
+                    self.bright_energy += b_bright * b_bright;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> DatasetCoverageReport {
+        let bucket_specs: [(&str, &str, u8, u8); 5] = [
+            ("low", "< C3", 0, 47),
+            ("chest", "C3–C4", 48, 59),
+            ("mid", "C4–G4", 60, 66),
+            ("high", "G4–C5", 67, 71),
+            ("super_high", "≥ C5", 72, 127),
+        ];
+
+        let voiced_denom = self.voiced_sec.max(1e-6);
+        let pitch_buckets: Vec<PitchBandBucket> = bucket_specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, label, midi_min, midi_max))| {
+                let sec = self.bucket_sec[i];
+                let ratio = if self.voiced_sec > 0.0 {
+                    (sec / voiced_denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                PitchBandBucket {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    midi_min,
+                    midi_max,
+                    voiced_sec: (sec * 100.0).round() / 100.0,
+                    ratio: (ratio * 1000.0).round() / 1000.0,
+                }
+            })
+            .collect();
+
+        let (min_midi, median_midi, max_midi, span_semitones) = if self.voiced_midis.is_empty() {
+            (None, None, None, 0.0)
+        } else {
+            self.voiced_midis.sort_by(|a, b| a.total_cmp(b));
+            let len = self.voiced_midis.len();
+            let p5 = self.voiced_midis[((len - 1) as f32 * 0.05).round() as usize];
+            let p50 = self.voiced_midis[len / 2];
+            let p95 = self.voiced_midis[((len - 1) as f32 * 0.95).round() as usize];
+            let span = (p95 - p5).max(0.0);
+            (
+                Some((p5 * 10.0).round() / 10.0),
+                Some((p50 * 10.0).round() / 10.0),
+                Some((p95 * 10.0).round() / 10.0),
+                (span * 10.0).round() / 10.0,
+            )
+        };
+
+        let high_sec = self.bucket_sec[3] + self.bucket_sec[4];
+        let high_register_ratio = if self.voiced_sec > 0.0 {
+            (high_sec / voiced_denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let high_register_scarce = self.voiced_sec > 0.0
+            && (high_register_ratio < 0.08 || (self.voiced_sec >= 12.0 && high_sec < 2.0));
+
+        let total_formant = self.warm_energy + self.mid_energy + self.bright_energy;
+        let (warm_ratio, mid_ratio, bright_ratio, vowel_balance_score) = if total_formant > 1e-12 {
+            let p_w = (self.warm_energy / total_formant).clamp(0.0, 1.0);
+            let p_m = (self.mid_energy / total_formant).clamp(0.0, 1.0);
+            let p_b = (self.bright_energy / total_formant).clamp(0.0, 1.0);
+            let mut entropy = 0.0_f64;
+            for p in [p_w, p_m, p_b] {
+                if p > 1e-6 {
+                    entropy -= p * p.ln();
+                }
+            }
+            let norm_h = (entropy / 3.0_f64.ln()).clamp(0.0, 1.0);
+            (
+                ((p_w as f32) * 1000.0).round() / 1000.0,
+                ((p_m as f32) * 1000.0).round() / 1000.0,
+                ((p_b as f32) * 1000.0).round() / 1000.0,
+                (norm_h * 100.0).round().clamp(0.0, 100.0) as u8,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0)
+        };
+
+        let span_score = lerp_score(span_semitones, 3.0, 20.0, 16.0, 100.0);
+        let high_score = lerp_score(high_register_ratio, 0.0, 15.0, 0.20, 100.0);
+        let coverage_score = if self.voiced_sec < 0.2 {
+            0
+        } else {
+            (0.50 * span_score + 0.25 * high_score + 0.25 * vowel_balance_score as f32)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        };
+
+        let mut suggestions = Vec::new();
+        if self.voiced_sec < 0.2 {
+            suggestions.push(
+                "未检测到有效有声基频，请检查输入音频是否为静音、纯伴奏或未成功分离的干声。"
+                    .to_string(),
+            );
+        } else {
+            if high_register_scarce {
+                suggestions.push(format!(
+                    "高音区样本稀缺（G4 及以上仅占 {:.1}%，约 {:.1}s）：RVC v2 48k 翻唱副歌高音易破音或变电音，建议补充 30–60s 高音/强混声/假声副歌干声。",
+                    high_register_ratio * 100.0,
+                    high_sec
+                ));
+            }
+            if span_semitones < 8.0 {
+                suggestions.push(format!(
+                    "有效音域跨度较窄（{:.1} 半音）：建议混入不同调式或情绪起伏更大的演唱片段，将音域覆盖拉宽至 12+ 半音。",
+                    span_semitones
+                ));
+            }
+            if vowel_balance_score < 60 {
+                if bright_ratio < 0.08 {
+                    suggestions.push(
+                        "高频前元音与齿音能量偏少（< 8%）：模型咬字清晰度可能偏闷，建议补充咬字清晰、高频通透的近场清唱素材。"
+                            .to_string(),
+                    );
+                } else if warm_ratio < 0.12 {
+                    suggestions.push(
+                        "低频胸声/后元音能量偏少（< 12%）：建议补充中低音区厚实共鸣干声以防模型发虚。"
+                            .to_string(),
+                    );
+                } else {
+                    suggestions.push(format!(
+                        "元音共振峰分布偏斜（均衡分 {}/100）：建议补充涵盖开/闭元音与不同发声位置的清唱段落。",
+                        vowel_balance_score
+                    ));
+                }
+            }
+        }
+
+        DatasetCoverageReport {
+            analyzed_slices: self.analyzed_slices,
+            voiced_sec: (self.voiced_sec * 100.0).round() / 100.0,
+            min_midi,
+            median_midi,
+            max_midi,
+            min_note: min_midi.map(midi_to_note_name),
+            median_note: median_midi.map(midi_to_note_name),
+            max_note: max_midi.map(midi_to_note_name),
+            span_semitones,
+            pitch_buckets,
+            high_register_ratio: (high_register_ratio * 1000.0).round() / 1000.0,
+            high_register_scarce,
+            warm_formant_ratio: warm_ratio,
+            mid_formant_ratio: mid_ratio,
+            bright_formant_ratio: bright_ratio,
+            vowel_balance_score,
+            coverage_score,
+            suggestions,
+        }
+    }
+}
+
+/// Analyze MIDI pitch-register distribution and 3-band formant/vowel balance across curated slices.
+pub fn analyze_dataset_pitch_and_phoneme_coverage(slices: &[AudioBuffer]) -> DatasetCoverageReport {
+    let mut acc = CoverageAccumulator::default();
+    for buf in slices {
+        acc.ingest_slice(buf);
+    }
+    acc.finish()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetCurationOutcome {
     pub voice_name: String,
     pub output_dir: String,
@@ -286,6 +585,8 @@ pub struct DatasetCurationOutcome {
     pub pre_dereverb_backend: Option<String>,
     #[serde(default)]
     pub readiness: Option<DatasetReadinessReport>,
+    #[serde(default)]
+    pub coverage: Option<DatasetCoverageReport>,
     pub curation: CurationReport,
 }
 
@@ -510,6 +811,7 @@ pub fn curate_dataset_files_with_node(
     } else {
         Vec::new()
     };
+    let mut coverage_acc = CoverageAccumulator::default();
 
     for (idx, (meta, buf)) in accepted_pairs.into_iter().enumerate() {
         let sim_pct = (meta.speaker_similarity * 100.0).round() as u32;
@@ -518,10 +820,12 @@ pub fn curate_dataset_files_with_node(
         let out_path = slices_dir.join(fname);
         export_wav(&buf, &out_path, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
         exported_slice_paths.push(out_path.to_string_lossy().into_owned());
+        coverage_acc.ingest_slice(&buf);
         if forge_vvoice {
             accepted_bufs.push(buf);
         }
     }
+    let coverage = Some(coverage_acc.finish());
 
     let mut vvoice_capsule_path = None;
     let mut vvoice_report = None;
@@ -559,6 +863,7 @@ pub fn curate_dataset_files_with_node(
         vvoice_report,
         pre_dereverb_backend,
         readiness: Some(evaluate_dataset_readiness(&curation, Some(cfg))),
+        coverage,
         curation,
     };
 
@@ -711,6 +1016,15 @@ pub fn prune_curated_dataset_slices(
         0.0
     };
     outcome.readiness = Some(evaluate_dataset_readiness(&outcome.curation, None));
+    if outcome.exported_slice_paths.len() <= 200 {
+        let mut acc = CoverageAccumulator::default();
+        for p in &outcome.exported_slice_paths {
+            if let Ok(buf) = decode_audio_file(Path::new(p)) {
+                acc.ingest_slice(&buf);
+            }
+        }
+        outcome.coverage = Some(acc.finish());
+    }
 
     write_manifest_atomic(manifest_path, &outcome)?;
     Ok(outcome)
@@ -1104,5 +1418,71 @@ mod tests {
             assert!(cfg.min_speaker_similarity.is_finite());
             assert!(cfg.min_slice_sec.is_finite());
         }
+    }
+
+    #[test]
+    fn coverage_analyzer_detects_high_register_scarcity_vs_wide_range() {
+        let sr = INTERNAL_SAMPLE_RATE;
+        let synth = |f0: f32, dur_sec: f32, bright_boost: f32| -> AudioBuffer {
+            let n = (sr as f32 * dur_sec) as usize;
+            let k_mid = (1350.0 / f0).round().max(2.0);
+            let k_bright = (3200.0 / f0).round().max(k_mid + 1.0);
+            let samples: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    0.38 * (2.0 * PI * f0 * t).sin()
+                        + 0.22 * (2.0 * PI * f0 * 2.0 * t).sin()
+                        + 0.16 * (2.0 * PI * f0 * k_mid * t).sin()
+                        + bright_boost * (2.0 * PI * f0 * k_bright * t).sin()
+                })
+                .collect();
+            AudioBuffer::from_planar(sr, vec![samples]).unwrap()
+        };
+
+        // Narrow low-chest only dataset (D3 = 146.83 Hz, F3 = 174.61 Hz) -> high register scarce
+        let narrow = vec![synth(146.83, 1.5, 0.08), synth(174.61, 1.5, 0.08)];
+        let rep_narrow = analyze_dataset_pitch_and_phoneme_coverage(&narrow);
+        assert_eq!(rep_narrow.analyzed_slices, 2);
+        assert!(rep_narrow.voiced_sec > 2.0);
+        assert!(rep_narrow.high_register_scarce);
+        assert!(rep_narrow.high_register_ratio < 0.08);
+        assert!(rep_narrow.span_semitones < 8.0);
+        assert!(
+            rep_narrow.suggestions.iter().any(|s| s.contains("高音区样本稀缺")),
+            "expected high-register scarcity suggestion, got {:?}",
+            rep_narrow.suggestions
+        );
+
+        // Wide dataset spanning chest (E3=164.81), mid (D4=293.66), high (A4=440.0), super-high (D5=587.33)
+        let wide = vec![
+            synth(164.81, 1.2, 0.15),
+            synth(293.66, 1.2, 0.18),
+            synth(440.0, 1.2, 0.20),
+            synth(587.33, 1.2, 0.22),
+        ];
+        let rep_wide = analyze_dataset_pitch_and_phoneme_coverage(&wide);
+        assert!(!rep_wide.high_register_scarce);
+        assert!(rep_wide.high_register_ratio >= 0.35);
+        assert!(rep_wide.span_semitones >= 18.0);
+        assert!(rep_wide.vowel_balance_score >= 60);
+        assert!(rep_wide.coverage_score > rep_narrow.coverage_score);
+        assert_eq!(rep_wide.pitch_buckets.len(), 5);
+    }
+
+    #[test]
+    fn coverage_analyzer_handles_silence_and_nan_gracefully() {
+        let sr = INTERNAL_SAMPLE_RATE;
+        let poisoned = AudioBuffer::from_planar(
+            sr,
+            vec![[f32::NAN, f32::INFINITY, 0.0, f32::NEG_INFINITY].repeat(2048)],
+        )
+        .unwrap();
+        let rep = analyze_dataset_pitch_and_phoneme_coverage(&[poisoned]);
+        assert_eq!(rep.analyzed_slices, 1);
+        assert_eq!(rep.coverage_score, 0);
+        assert_eq!(rep.vowel_balance_score, 0);
+        assert!(!rep.high_register_scarce);
+        assert!(rep.min_midi.is_none());
+        assert!(!rep.suggestions.is_empty());
     }
 }
