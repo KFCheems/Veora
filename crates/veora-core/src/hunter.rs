@@ -3534,15 +3534,25 @@ pub fn compose_duet_vocal_buffer(
     if n == 0 {
         return Err(CoreError::Other("lead_a vocal buffer is empty".to_string()));
     }
-    let aligned_b = if lead_b.sample_rate != sr {
-        resample_buffer(lead_b, sr)?
+    let resampled_b = if lead_b.sample_rate != sr {
+        Some(resample_buffer(lead_b, sr)?)
     } else {
-        lead_b.clone()
+        None
     };
-
-    let a_st = lead_a.to_stereo();
-    let b_st = aligned_b.to_stereo();
-    let b_len = b_st.num_frames();
+    let b_ref = resampled_b.as_ref().unwrap_or(lead_b);
+    let b_len = b_ref.num_frames();
+    if lead_a.channels.is_empty() {
+        return Err(CoreError::Other("lead_a vocal buffer has no channels".to_string()));
+    }
+    let a_l = lead_a.channels[0].as_slice();
+    let a_r = lead_a.channels.get(1).unwrap_or(&lead_a.channels[0]).as_slice();
+    let b_l = b_ref.channels.first().map(Vec::as_slice).unwrap_or(&[]);
+    let b_r = b_ref
+        .channels
+        .get(1)
+        .or_else(|| b_ref.channels.first())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let pan = if duet_pan_width.is_finite() {
         duet_pan_width.clamp(0.0, 0.85)
@@ -3589,8 +3599,8 @@ pub fn compose_duet_vocal_buffer(
 
     if plan.segments.is_empty() {
         for i in 0..n {
-            out_l[i] = sample_at(&a_st.channels[0], i);
-            out_r[i] = sample_at(&a_st.channels[1], i);
+            out_l[i] = sample_at(a_l, i);
+            out_r[i] = sample_at(a_r, i);
         }
         return Ok(AudioBuffer::from_planar(sr, vec![out_l, out_r])?);
     }
@@ -3607,40 +3617,35 @@ pub fn compose_duet_vocal_buffer(
         } else {
             (al, ar, bl, br)
         };
-        let xf = if seg_idx > 0 {
+        let xf = if seg_idx > 0 && plan.segments[seg_idx - 1].role != seg.role {
             fade_frames.min(end - start)
         } else {
             0
         };
 
-        for i in start..end {
-            let t = if xf > 0 && i - start < xf {
-                (i - start) as f32 / xf as f32
-            } else {
-                1.0
-            };
-            // Equal-power fade curve between previous phrase role and current phrase role.
-            let w_in = (t * std::f32::consts::FRAC_PI_2).sin();
-            let w_prev = (t * std::f32::consts::FRAC_PI_2).cos();
+        let xf_end = start + xf;
+        for i in start..xf_end {
+            let t = (i - start) as f32 / xf as f32;
+            let (w_in, w_prev) = (t * std::f32::consts::FRAC_PI_2).sin_cos();
             let gal = prev_gains.0 * w_prev + al * w_in;
             let gar = prev_gains.1 * w_prev + ar * w_in;
             let gbl = prev_gains.2 * w_prev + bl * w_in;
             let gbr = prev_gains.3 * w_prev + br * w_in;
 
-            let a0 = sample_at(&a_st.channels[0], i);
-            let a1 = sample_at(&a_st.channels[1], i);
-            let b0 = if i < b_len {
-                sample_at(&b_st.channels[0], i)
-            } else {
-                0.0
-            };
-            let b1 = if i < b_len {
-                sample_at(&b_st.channels[1], i)
-            } else {
-                0.0
-            };
+            let a0 = sample_at(a_l, i);
+            let a1 = sample_at(a_r, i);
+            let b0 = if i < b_len { sample_at(b_l, i) } else { 0.0 };
+            let b1 = if i < b_len { sample_at(b_r, i) } else { 0.0 };
             out_l[i] = (a0 * gal + b0 * gbl).clamp(-1.0, 1.0);
             out_r[i] = (a1 * gar + b1 * gbr).clamp(-1.0, 1.0);
+        }
+        for i in xf_end..end {
+            let a0 = sample_at(a_l, i);
+            let a1 = sample_at(a_r, i);
+            let b0 = if i < b_len { sample_at(b_l, i) } else { 0.0 };
+            let b1 = if i < b_len { sample_at(b_r, i) } else { 0.0 };
+            out_l[i] = (a0 * al + b0 * bl).clamp(-1.0, 1.0);
+            out_r[i] = (a1 * ar + b1 * br).clamp(-1.0, 1.0);
         }
     }
 
@@ -3679,6 +3684,10 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
     let duet_vocal_path = out_dir.join("duet_vocal.wav");
     export_wav(&duet_buf, &duet_vocal_path, WavBitDepth::Int24, sr)?;
     let vocal_qc = inspect_vocal_quality(&duet_buf);
+    // Drop decoded/composed stems before invoking full-track backing remix to cap peak RSS.
+    drop(duet_buf);
+    drop(lead_a);
+    drop(lead_b);
 
     let (master_mix_path, master_qc) = if let Some(ref backing) = req.backing_path {
         let backing_trimmed = backing.trim();

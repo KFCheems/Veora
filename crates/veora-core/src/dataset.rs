@@ -319,15 +319,47 @@ fn midi_to_note_name(midi: f32) -> String {
     format!("{}{}", NAMES[pc], oct)
 }
 
-#[derive(Default)]
+const MIDI_HIST_MIN: f32 = 24.0;
+const MIDI_HIST_MAX: f32 = 108.0;
+const MIDI_HIST_STEPS_PER_SEMITONE: f32 = 4.0;
+const MIDI_HIST_BINS: usize = 337; // ((108 - 24) * 4) + 1 quarter-tone bins (~2.7 KB O(1))
+
 struct CoverageAccumulator {
     analyzed_slices: usize,
     voiced_sec: f32,
+    voiced_frames: u64,
     bucket_sec: [f32; 5],
-    voiced_midis: Vec<f32>,
+    midi_hist: [u64; MIDI_HIST_BINS],
     warm_energy: f64,
     mid_energy: f64,
     bright_energy: f64,
+}
+
+impl Default for CoverageAccumulator {
+    fn default() -> Self {
+        Self {
+            analyzed_slices: 0,
+            voiced_sec: 0.0,
+            voiced_frames: 0,
+            bucket_sec: [0.0; 5],
+            midi_hist: [0; MIDI_HIST_BINS],
+            warm_energy: 0.0,
+            mid_energy: 0.0,
+            bright_energy: 0.0,
+        }
+    }
+}
+
+fn midi_hist_quantile(hist: &[u64; MIDI_HIST_BINS], total: u64, q: f64) -> f32 {
+    let target = (((total.saturating_sub(1)) as f64) * q).round() as u64;
+    let mut cum = 0u64;
+    for (idx, &cnt) in hist.iter().enumerate() {
+        cum = cum.saturating_add(cnt);
+        if cum > target {
+            return MIDI_HIST_MIN + idx as f32 / MIDI_HIST_STEPS_PER_SEMITONE;
+        }
+    }
+    MIDI_HIST_MAX
 }
 
 impl CoverageAccumulator {
@@ -355,9 +387,13 @@ impl CoverageAccumulator {
         for (&f0, &conf) in track.f0_hz.iter().zip(track.confidence.iter()) {
             if f0.is_finite() && conf.is_finite() && f0 > 55.0 && conf >= 0.45 {
                 let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
-                if midi.is_finite() && (24.0..=108.0).contains(&midi) {
+                if midi.is_finite() && (MIDI_HIST_MIN..=MIDI_HIST_MAX).contains(&midi) {
                     self.voiced_sec += frame_sec;
-                    self.voiced_midis.push(midi);
+                    self.voiced_frames = self.voiced_frames.saturating_add(1);
+                    let bin = ((midi - MIDI_HIST_MIN) * MIDI_HIST_STEPS_PER_SEMITONE)
+                        .round()
+                        .clamp(0.0, (MIDI_HIST_BINS - 1) as f32) as usize;
+                    self.midi_hist[bin] = self.midi_hist[bin].saturating_add(1);
                     let bucket_idx = if midi < 48.0 {
                         0 // < C3
                     } else if midi < 60.0 {
@@ -411,7 +447,7 @@ impl CoverageAccumulator {
         }
     }
 
-    fn finish(mut self) -> DatasetCoverageReport {
+    fn finish(self) -> DatasetCoverageReport {
         let bucket_specs: [(&str, &str, u8, u8); 5] = [
             ("low", "< C3", 0, 47),
             ("chest", "C3–C4", 48, 59),
@@ -442,14 +478,12 @@ impl CoverageAccumulator {
             })
             .collect();
 
-        let (min_midi, median_midi, max_midi, span_semitones) = if self.voiced_midis.is_empty() {
+        let (min_midi, median_midi, max_midi, span_semitones) = if self.voiced_frames == 0 {
             (None, None, None, 0.0)
         } else {
-            self.voiced_midis.sort_by(|a, b| a.total_cmp(b));
-            let len = self.voiced_midis.len();
-            let p5 = self.voiced_midis[((len - 1) as f32 * 0.05).round() as usize];
-            let p50 = self.voiced_midis[len / 2];
-            let p95 = self.voiced_midis[((len - 1) as f32 * 0.95).round() as usize];
+            let p5 = midi_hist_quantile(&self.midi_hist, self.voiced_frames, 0.05);
+            let p50 = midi_hist_quantile(&self.midi_hist, self.voiced_frames, 0.50);
+            let p95 = midi_hist_quantile(&self.midi_hist, self.voiced_frames, 0.95);
             let span = (p95 - p5).max(0.0);
             (
                 Some((p5 * 10.0).round() / 10.0),
@@ -1484,5 +1518,24 @@ mod tests {
         assert!(!rep.high_register_scarce);
         assert!(rep.min_midi.is_none());
         assert!(!rep.suggestions.is_empty());
+    }
+
+    #[test]
+    fn red_team_midi_histogram_quantiles_are_o1_and_accurate() {
+        let mut hist = [0u64; MIDI_HIST_BINS];
+        // Populate 1000 samples linearly across C3 (48.0) .. C5 (72.0)
+        for i in 0..1000 {
+            let midi = 48.0 + (i as f32 / 999.0) * 24.0;
+            let bin = ((midi - MIDI_HIST_MIN) * MIDI_HIST_STEPS_PER_SEMITONE)
+                .round()
+                .clamp(0.0, (MIDI_HIST_BINS - 1) as f32) as usize;
+            hist[bin] += 1;
+        }
+        let p5 = midi_hist_quantile(&hist, 1000, 0.05);
+        let p50 = midi_hist_quantile(&hist, 1000, 0.50);
+        let p95 = midi_hist_quantile(&hist, 1000, 0.95);
+        assert!((p5 - 49.2).abs() <= 0.3, "p5={p5}");
+        assert!((p50 - 60.0).abs() <= 0.3, "p50={p50}");
+        assert!((p95 - 70.8).abs() <= 0.3, "p95={p95}");
     }
 }

@@ -57,4 +57,4 @@
 - [x] **[Mode 1/3 Vocal Expression & Breath/Vibrato Preserver] 气声/颤音表现力保留与智能呼吸门控**：在 `veora-dsp::mixer` 与 Mode 1/3 混音及局部精修中接入可调气声保留/呼吸抑制与轻度动态压缩（Soft-Knee Vocal Comp），避免翻唱干声在伴奏中“发飘”或“贴脸过干”。 — Round 53
 - [x] **[Mode 2/3 Dataset Pitch & Phoneme Coverage Analyzer] 炼丹数据集音域覆盖与元音均衡诊断**：在 `veora-core::dataset` 与 Mode 2 就绪度面板补充角色素材的 MIDI 音高直方图、高音区样本稀缺告警与针对性补料建议，进一步降低 RVC v2 48k 高音破音率。 — Round 54
 - [x] **[Mode 3 Duet / Multi-Character Phrase Router] 双角色/多角色按乐句自动合唱编排**：扩展 `veora-core::hunter`、CLI 与 Mode 3 面板，支持指定两个角色按乐句能量/段落时间轴交替主唱与副歌合声，一轨输出双人 AI 翻唱。 — Round 55
-- [ ] **[Red-Team / Prune] Round 56 红队压测与瘦身剪枝轮**：审查动态压缩/呼吸门控相位与零分配热路径、数据集音高直方图边界及双角色编排内存峰值，复测全链路 RTF/RSS 与死代码零容忍审计。
+- [x] **[Red-Team / Prune] Round 56 红队压测与瘦身剪枝轮**：审查动态压缩/呼吸门控相位与零分配热路径、数据集音高直方图边界及双角色编排内存峰值，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 56
