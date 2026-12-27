@@ -91,6 +91,17 @@ pub fn align_sub_sample_gcc_phat(
 ) -> AlignmentResult {
     let ref_mono = reference.to_mono_vec();
     let tgt_mono = target.to_mono_vec();
+    align_sub_sample_gcc_phat_slices(&ref_mono, &tgt_mono, reference.sample_rate, max_lag_samples)
+}
+
+/// Zero-copy mono-slice GCC-PHAT estimator reused by per-phrase micro-alignment
+/// to avoid per-phrase `AudioBuffer` / `Vec<f32>` heap allocations.
+fn align_sub_sample_gcc_phat_slices(
+    ref_mono: &[f32],
+    tgt_mono: &[f32],
+    sample_rate: u32,
+    max_lag_samples: usize,
+) -> AlignmentResult {
     let common_len = ref_mono.len().min(tgt_mono.len());
     if common_len < 1024 || max_lag_samples == 0 {
         return AlignmentResult {
@@ -103,7 +114,7 @@ pub fn align_sub_sample_gcc_phat(
     let nfft = 8192usize;
     let hop = 4096usize;
     let max_lag = max_lag_samples.min(nfft / 2 - 2);
-    let sr = reference.sample_rate.max(1) as f64;
+    let sr = sample_rate.max(1) as f64;
 
     let mut planner = FftPlanner::<f32>::new();
     let fft_fwd = planner.plan_fft_forward(nfft);
@@ -427,12 +438,12 @@ pub fn micro_align_vocal_phrases_in_place(
     let frames = target_vocal.num_frames();
     let channels = target_vocal.num_channels();
     let sr = target_vocal.sample_rate.max(1);
-    let common_frames = frames.min(reference_vocal.num_frames());
 
     if clean_max_ms < 0.35
-        || common_frames < 1024
+        || frames < 1024
         || channels == 0
         || reference_vocal.num_channels() == 0
+        || reference_vocal.num_frames() == 0
     {
         return PhraseAlignmentReport {
             max_shift_ms: clean_max_ms,
@@ -444,7 +455,26 @@ pub fn micro_align_vocal_phrases_in_place(
         };
     }
 
-    let mut ref_mono = reference_vocal.to_mono_vec();
+    // Guard direct callers passing mismatched sample rates (e.g. 44.1 kHz reference vs 48 kHz target).
+    let resampled_ref: Option<AudioBuffer> = if reference_vocal.sample_rate.max(1) != sr {
+        crate::resampler::resample_buffer(reference_vocal, sr).ok()
+    } else {
+        None
+    };
+    let effective_ref = resampled_ref.as_ref().unwrap_or(reference_vocal);
+    let common_frames = frames.min(effective_ref.num_frames());
+    if common_frames < 1024 {
+        return PhraseAlignmentReport {
+            max_shift_ms: clean_max_ms,
+            total_phrases: 0,
+            aligned_phrases: 0,
+            mean_abs_shift_ms: 0.0,
+            max_abs_shift_ms: 0.0,
+            phrases: Vec::new(),
+        };
+    }
+
+    let mut ref_mono = effective_ref.to_mono_vec();
     for s in &mut ref_mono {
         if !s.is_finite() {
             *s = 0.0;
@@ -486,16 +516,12 @@ pub fn micro_align_vocal_phrases_in_place(
             continue;
         }
 
-        let ref_seg = AudioBuffer {
-            sample_rate: sr,
-            channels: vec![ref_mono[start..end].to_vec()],
-        };
-        let tgt_seg = AudioBuffer {
-            sample_rate: sr,
-            channels: vec![tgt_mono[start..end].to_vec()],
-        };
-
-        let mut est = align_sub_sample_gcc_phat(&ref_seg, &tgt_seg, max_lag_samples);
+        let mut est = align_sub_sample_gcc_phat_slices(
+            &ref_mono[start..end],
+            &tgt_mono[start..end],
+            sr,
+            max_lag_samples,
+        );
         if est.confidence < 0.22 {
             let env_est = estimate_envelope_lag_gcc_phat(
                 &ref_mono[start..end],
@@ -543,21 +569,26 @@ pub fn micro_align_vocal_phrases_in_place(
                     p_idx += 1;
                 }
                 let mut shift = phrase_shifts_samples[p_idx];
-                // Smoothly Hann-blend shift across the 35 ms breath-valley boundary with neighbor phrase.
-                if p_idx > 0 {
+                let phrase_len = phrases[p_idx]
+                    .end_frame
+                    .saturating_sub(phrases[p_idx].start_frame);
+                let local_half_fade = half_fade.min(phrase_len / 2);
+                // Smoothly Hann-blend shift across the 35 ms breath-valley boundary with neighbor phrase
+                // (clamped to half the phrase length so left and right ramps never collide on short phrases).
+                if p_idx > 0 && local_half_fade > 0 {
                     let b = phrases[p_idx].start_frame;
-                    if i < b.saturating_add(half_fade) {
+                    if i < b.saturating_add(local_half_fade) {
                         let dist = i.saturating_sub(b);
-                        let alpha = 0.5 + 0.5 * (dist as f64 / half_fade as f64);
+                        let alpha = 0.5 + 0.5 * (dist as f64 / local_half_fade as f64);
                         let w = 0.5 - 0.5 * (std::f64::consts::PI * alpha).cos();
                         shift = phrase_shifts_samples[p_idx - 1] * (1.0 - w) + shift * w;
                     }
                 }
-                if p_idx + 1 < phrases.len() {
+                if p_idx + 1 < phrases.len() && local_half_fade > 0 {
                     let b = phrases[p_idx].end_frame;
-                    if i + half_fade > b {
+                    if i + local_half_fade > b {
                         let dist = b.saturating_sub(i);
-                        let alpha = 0.5 - 0.5 * (dist as f64 / half_fade as f64);
+                        let alpha = 0.5 - 0.5 * (dist as f64 / local_half_fade as f64);
                         let w = 0.5 - 0.5 * (std::f64::consts::PI * alpha).cos();
                         shift = shift * (1.0 - w) + phrase_shifts_samples[p_idx + 1] * w;
                     }
@@ -673,5 +704,27 @@ mod tests {
         let rep_nan = micro_align_vocal_phrases_in_place(&reference, &mut target, f32::NAN);
         assert_eq!(rep_nan.aligned_phrases, 0);
         assert_eq!(rep_nan.max_shift_ms, 0.0);
+    }
+
+    #[test]
+    fn red_team_phrase_micro_alignment_handles_mismatched_sample_rates_and_short_phrases() {
+        // 44.1 kHz reference vs 48 kHz target delayed by +15 ms
+        let reference_44k = make_pulsed_vocal(44_100, 2.2, 261.63, 2.5);
+        let reference_48k = crate::resampler::resample_buffer(&reference_44k, 48_000).unwrap();
+        let mut target_48k = apply_fractional_shift(&reference_48k, 0.015 * 48_000.0);
+
+        let report = micro_align_vocal_phrases_in_place(&reference_44k, &mut target_48k, 40.0);
+        assert!(
+            report.aligned_phrases >= 1,
+            "expected mismatched-SR alignment to succeed: {:?}",
+            report
+        );
+        let after = align_sub_sample_gcc_phat(&reference_48k, &target_48k, (0.045 * 48_000.0) as usize);
+        assert!(
+            after.lag_ms.abs() < 2.0,
+            "expected residual lag < 2.0 ms after mismatched-SR alignment, got {:.2} ms",
+            after.lag_ms
+        );
+        assert!(target_48k.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
     }
 }

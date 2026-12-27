@@ -873,48 +873,76 @@ pub fn curate_speaker_slices(
             }
         }
 
-        // Resolve requested target speaker cluster safely.
+        // Prune any 0-slice ghost clusters produced by nearest-centroid reassignment and
+        // re-order surviving clusters strictly by post-assignment duration so Cluster #0 is
+        // guaranteed to be the dominant speaker with dense 0..K IDs.
+        let mut surviving_old_ids: Vec<usize> = (0..k_count)
+            .filter(|&cid| cluster_slice_counts[cid] > 0)
+            .collect();
+        if surviving_old_ids.is_empty() {
+            surviving_old_ids.push(0);
+        } else {
+            surviving_old_ids.sort_by(|&a, &b| {
+                cluster_dur_sums[b]
+                    .total_cmp(&cluster_dur_sums[a])
+                    .then_with(|| cluster_slice_counts[b].cmp(&cluster_slice_counts[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+
+        let new_k = surviving_old_ids.len();
+        let mut old_to_new: Vec<Option<usize>> = vec![None; k_count];
+        for (new_cid, &old_cid) in surviving_old_ids.iter().enumerate() {
+            old_to_new[old_cid] = Some(new_cid);
+        }
+        for &i in &valid_indices {
+            if let Some(old_cid) = candidates[i].meta.speaker_cluster_id {
+                candidates[i].meta.speaker_cluster_id = old_to_new.get(old_cid).copied().flatten();
+            }
+        }
+
+        // Resolve requested target speaker cluster safely against surviving dense clusters.
         selected_cluster_id = match cfg.target_speaker_cluster {
-            Some(req_id) if req_id < k_count => req_id,
+            Some(req_id) if req_id < new_k => req_id,
             Some(req_id) => {
                 warnings.push(format!(
-                    "Requested target_speaker_cluster #{req_id} exceeds discovered clusters ({k_count}); falling back to dominant cluster #0."
+                    "Requested target_speaker_cluster #{req_id} exceeds discovered clusters ({new_k}); falling back to dominant cluster #0."
                 ));
                 0
             }
             None => 0,
         };
 
-        for (cid, rc) in raw_clusters.iter().enumerate() {
-            let cnt = cluster_slice_counts[cid];
-            let med = &candidates[rc.medoid_idx].meta;
+        for (new_cid, &old_cid) in surviving_old_ids.iter().enumerate() {
+            let cnt = cluster_slice_counts[old_cid];
+            let med = &candidates[raw_clusters[old_cid].medoid_idx].meta;
             speaker_clusters.push(SpeakerClusterSummary {
-                cluster_id: cid,
+                cluster_id: new_cid,
                 slice_count: cnt,
-                total_duration_sec: cluster_dur_sums[cid],
+                total_duration_sec: cluster_dur_sums[old_cid],
                 mean_snr_db: if cnt > 0 {
-                    cluster_snr_sums[cid] / cnt as f32
+                    cluster_snr_sums[old_cid] / cnt as f32
                 } else {
                     0.0
                 },
                 mean_intra_similarity: if cnt > 0 {
-                    cluster_sim_sums[cid] / cnt as f32
+                    cluster_sim_sums[old_cid] / cnt as f32
                 } else {
                     0.0
                 },
                 representative_source: med.source_label.clone(),
                 representative_start_sec: med.start_sec,
-                selected: cid == selected_cluster_id,
+                selected: new_cid == selected_cluster_id,
             });
         }
 
         // 3. Score every valid candidate against the selected speaker centroid.
-        let target_centroid = &raw_clusters[selected_cluster_id].centroid;
+        let target_centroid = &raw_clusters[surviving_old_ids[selected_cluster_id]].centroid;
         for &i in &valid_indices {
             let ei = candidates[i].embedding.as_ref().unwrap();
             let sim = cosine_sim(ei, target_centroid).max(0.0);
             candidates[i].meta.speaker_similarity = sim;
-            let belongs_elsewhere = k_count >= 2
+            let belongs_elsewhere = new_k >= 2
                 && candidates[i]
                     .meta
                     .speaker_cluster_id
@@ -1315,5 +1343,45 @@ mod tests {
             "expected transparent fallback warning, got {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn red_team_multi_speaker_clusters_never_emit_zero_slice_ghost_clusters() {
+        let sr = 48_000;
+        let bass_harm = [(1.0, 1.0), (2.0, 0.35), (3.0, 0.12)];
+        let mid_harm = [(1.0, 0.8), (2.0, 0.75), (3.0, 0.45), (4.0, 0.2)];
+        let soprano_harm = [(1.0, 0.55), (2.0, 1.0), (3.0, 0.85), (4.0, 0.70), (5.0, 0.50)];
+        // Mix of 3 distinct timbres with high similarity threshold to stress cluster peeling + reassignment.
+        let sources = vec![
+            ("a1.wav".into(), synth_speaker_clip(sr, 2.0, 125.0, &bass_harm, 0.24)),
+            ("a2.wav".into(), synth_speaker_clip(sr, 2.1, 132.0, &bass_harm, 0.24)),
+            ("m1.wav".into(), synth_speaker_clip(sr, 2.0, 260.0, &mid_harm, 0.24)),
+            ("s1.wav".into(), synth_speaker_clip(sr, 2.0, 480.0, &soprano_harm, 0.24)),
+            ("s2.wav".into(), synth_speaker_clip(sr, 2.1, 505.0, &soprano_harm, 0.24)),
+        ];
+        let cfg = CurationConfig {
+            min_speaker_similarity: 0.86,
+            deduplicate_slices: false,
+            ..Default::default()
+        };
+        let (accepted, report) = curate_speaker_slices(&sources, &cfg).unwrap();
+        assert!(!accepted.is_empty());
+        assert!(!report.speaker_clusters.is_empty());
+        for (idx, cl) in report.speaker_clusters.iter().enumerate() {
+            assert_eq!(cl.cluster_id, idx, "cluster IDs must be dense 0..K");
+            assert!(
+                cl.slice_count > 0,
+                "ghost 0-slice cluster detected: {:?}",
+                report.speaker_clusters
+            );
+        }
+        // Clusters must be ordered non-increasing by post-assignment duration.
+        for w in report.speaker_clusters.windows(2) {
+            assert!(
+                w[0].total_duration_sec + 1e-4 >= w[1].total_duration_sec,
+                "clusters not sorted by duration: {:?}",
+                report.speaker_clusters
+            );
+        }
     }
 }
