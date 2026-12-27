@@ -139,6 +139,8 @@ export function ThreeModeStudioDrawer({
   const [remixBreathControl, setRemixBreathControl] = useState(0);
   const [remixCompAmount, setRemixCompAmount] = useState(0.35);
   const [remixPresenceDb, setRemixPresenceDb] = useState(0);
+  const [remixPlosiveGuard, setRemixPlosiveGuard] = useState(0);
+  const [remixDeesserAmount, setRemixDeesserAmount] = useState(0.35);
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -251,6 +253,8 @@ export function ThreeModeStudioDrawer({
   const [autoHarmonyGainDb, setAutoHarmonyGainDb] = useState(-9);
   const [autoBreathControl, setAutoBreathControl] = useState(0);
   const [autoCompAmount, setAutoCompAmount] = useState(0.35);
+  const [autoPlosiveGuard, setAutoPlosiveGuard] = useState(0);
+  const [autoDeesserAmount, setAutoDeesserAmount] = useState(0.35);
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
@@ -1584,6 +1588,8 @@ export function ThreeModeStudioDrawer({
           breath_control: remixBreathControl,
           comp_amount: remixCompAmount,
           presence_db: remixPresenceDb,
+          plosive_guard: remixPlosiveGuard,
+          deesser_amount: remixDeesserAmount,
           format: masterFormat,
           preset: masterPreset,
           target_lufs_override: null,
@@ -2412,6 +2418,8 @@ export function ThreeModeStudioDrawer({
           harmony_gain_db: autoHarmonyGainDb,
           breath_control: autoBreathControl,
           comp_amount: autoCompAmount,
+          plosive_guard: autoPlosiveGuard,
+          deesser_amount: autoDeesserAmount,
         },
       });
       setAutoOutcome(outcome);
@@ -3966,6 +3974,30 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 54 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="40–110 Hz 动态喷麦低频瞬态防爆抑制（最高 -18 dB，无损中高频清晰度）">
+                          防喷麦 <span className="mono">{Math.round(remixPlosiveGuard * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixPlosiveGuard}
+                            onChange={(e) => setRemixPlosiveGuard(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="6.6 kHz 自适应分频去齿音强度（0% 关闭，100% 最高 -10 dB）">
+                          去齿音 <span className="mono">{Math.round(remixDeesserAmount * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixDeesserAmount}
+                            onChange={(e) => setRemixDeesserAmount(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4850,6 +4882,30 @@ export function ThreeModeStudioDrawer({
                       value={autoCompAmount}
                       onChange={(e) => setAutoCompAmount(Number(e.target.value))}
                       style={{ width: 52 }}
+                    />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="40–110 Hz 动态喷麦低频瞬态抑制">
+                    防喷麦 <span className="mono">{Math.round(autoPlosiveGuard * 100)}%</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={autoPlosiveGuard}
+                      onChange={(e) => setAutoPlosiveGuard(Number(e.target.value))}
+                      style={{ width: 48 }}
+                    />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="6.6 kHz 自适应分频去齿音强度">
+                    去齿音 <span className="mono">{Math.round(autoDeesserAmount * 100)}%</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={autoDeesserAmount}
+                      onChange={(e) => setAutoDeesserAmount(Number(e.target.value))}
+                      style={{ width: 48 }}
                     />
                   </label>
                   <button className="cta-cyan" onClick={runAutonomousCover} disabled={autoBusy}>

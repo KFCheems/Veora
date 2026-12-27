@@ -1923,9 +1923,19 @@ pub struct AutonomousCoverRequest {
     /// Soft-knee vocal compressor intensity (`0.0..=1.0`, default `0.35`).
     #[serde(default = "default_autonomous_comp_amount")]
     pub comp_amount: f32,
+    /// Dynamic 40–110 Hz sub-bass plosive/pop guard (`0.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub plosive_guard: f32,
+    /// Adaptive split-band de-esser intensity (`0.0..=1.0`, default `0.35`).
+    #[serde(default = "default_autonomous_deesser_amount")]
+    pub deesser_amount: f32,
 }
 
 fn default_autonomous_comp_amount() -> f32 {
+    0.35
+}
+
+fn default_autonomous_deesser_amount() -> f32 {
     0.35
 }
 
@@ -2797,6 +2807,8 @@ where
         breath_control: req.breath_control,
         comp_amount: req.comp_amount,
         presence_db: 0.0,
+        plosive_guard: req.plosive_guard,
+        deesser_amount: req.deesser_amount,
     }
     .sanitized();
     let comp_info = configure_mix_rack_expression(&mut mix_params, expr_params);
@@ -3153,6 +3165,8 @@ where
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             pre_dereverb: req.pre_dereverb,
         };
 
@@ -3714,6 +3728,8 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 breath_control: 0.0,
                 comp_amount: 0.0,
                 presence_db: 0.0,
+                plosive_guard: 0.0,
+                deesser_amount: 0.35,
                 preset,
                 format,
                 target_lufs_override: None,
@@ -3890,6 +3906,8 @@ where
         harmony_gain_db: -9.0,
         breath_control: 0.0,
         comp_amount: 0.35,
+        plosive_guard: 0.0,
+        deesser_amount: 0.35,
     };
     let cover_a = execute_autonomous_cover_with_progress(&cover_a_req, data_dir, |ev| {
         on_progress(&AutonomousProgressEvent {
@@ -3938,6 +3956,8 @@ where
         harmony_gain_db: -9.0,
         breath_control: 0.0,
         comp_amount: 0.35,
+        plosive_guard: 0.0,
+        deesser_amount: 0.35,
     };
     let cover_b = execute_autonomous_cover_with_progress(&cover_b_req, data_dir, |ev| {
         on_progress(&AutonomousProgressEvent {
@@ -4338,6 +4358,8 @@ mod tests {
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             },
             &tmp,
         )
@@ -4380,6 +4402,8 @@ mod tests {
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             },
             &tmp,
         )
@@ -4444,6 +4468,8 @@ mod tests {
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             },
             &tmp,
         )
@@ -4512,6 +4538,8 @@ mod tests {
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             },
             &tmp,
         )
@@ -4645,6 +4673,8 @@ mod tests {
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             },
             &tmp,
         )
@@ -4879,6 +4909,8 @@ exit /b 0\r\n",
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             },
             &data_dir,
         )
@@ -5079,6 +5111,8 @@ exit /b 0\r\n",
             harmony_gain_db: -9.0,
             breath_control: 0.0,
             comp_amount: 0.35,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,
         };

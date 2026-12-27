@@ -1028,6 +1028,12 @@ fn run_hunt(args: &[String]) {
         let comp_amount = parse_arg(args, "--comp")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.35);
+        let plosive_guard = parse_arg(args, "--plosive-guard")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let deesser_amount = parse_arg(args, "--deesser")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.35);
         let auto_req = AutonomousCoverRequest {
             prompt: req.prompt,
             song_audio_path,
@@ -1049,6 +1055,8 @@ fn run_hunt(args: &[String]) {
             harmony_gain_db,
             breath_control,
             comp_amount,
+            plosive_guard,
+            deesser_amount,
         };
         let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
             eprintln!("Autonomous cover execution failed: {e}");
@@ -2261,6 +2269,12 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let presence_db = parse_arg(args, "--presence-db")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
+    let plosive_guard = parse_arg(args, "--plosive-guard")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let deesser_amount = parse_arg(args, "--deesser")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.35);
     let target_lufs_override =
         parse_arg(args, "--target-lufs").and_then(|v| v.parse::<f32>().ok());
     let true_peak_ceiling_override =
@@ -2290,6 +2304,8 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         breath_control,
         comp_amount,
         presence_db,
+        plosive_guard,
+        deesser_amount,
         format,
         preset,
         target_lufs_override,

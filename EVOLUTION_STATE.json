@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 64,
-  "last_mode": "red_team_prune",
+  "round_count": 65,
+  "last_mode": "feature_evolution",
   "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-27T22:40:00Z",
+  "last_updated_utc": "2026-12-27T23:12:00Z",
   "baseline": {
-    "workspace_tests_passed": 162,
+    "workspace_tests_passed": 164,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 734,
+    "desktop_vite_build_ms": 740,
     "duet_214s_stereo_ms": 820,
     "duet_214s_stereo_max_rss_kb": 288900,
     "archive_zip32_102mb_ms": 60,
@@ -96,6 +96,7 @@
     "R61: Mode 1/3 Reference Track Tone & Spectral Balance Matcher (added SpectralBandDelta, SpectralMatchReport, SPECTRAL_MATCH_BANDS_HZ, SPECTRAL_MATCH_MAX_GAIN_DB=4.0 & match_spectral_balance_in_place in veora-dsp::mixer using 4096-pt Hann STFT active-frame 1/3-octave smoothed 9-band profile, mean-centered 3-tap smoothed deltas clamped to ±4.0 dB & zero-extra-buffer in-place f64 RBJ minimum-phase LowShelf/Peak/HighShelf biquad mastering EQ before BS.1770-4 LUFS/4x True-Peak normalization; wired optional reference_match_path & reference_match_strength into MasterExportRequest/Result & VocalBackingRemixRequest/Result with backward-compatible serde defaults, CLI `veora master`/`veora remix --ref-tone --ref-strength`, and Desktop Mode 1 Remix UI; 156/156 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 733ms)",
     "R62: Mode 1/3 Vocal Timing & Phrase Micro-Alignment (added PhraseTimingShift, PhraseAlignmentReport, PHRASE_MICRO_ALIGN_HARD_CAP_MS=40.0 & micro_align_vocal_phrases_in_place in veora-dsp::alignment combining direct GCC-PHAT with singer/pitch-invariant 1 kHz onset-envelope cross-correlation fallback across breath-bounded phrases, clamped to ±40 ms and applied via 35 ms Hann-ramped Catmull-Rom cubic Hermite interpolation using single-channel scratch RAM; wired optional timing_reference_vocal_path & timing_max_shift_ms into VocalBackingRemixRequest/Result with backward-compatible serde defaults, CLI `veora remix --align-ref-vocal --align-max-ms`, and Desktop Mode 1 Remix UI; 158/158 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 745ms)",
     "R63: Mode 2/3 Multi-Speaker Cluster Selector (added MAX_DISCOVERED_SPEAKER_CLUSTERS=4, SpeakerClusterSummary, CurationConfig::target_speaker_cluster, CuratedSliceMeta::speaker_cluster_id & CurationReport::{selected_cluster_id, speaker_clusters} with greedy medoid-peeling Top-K speaker discovery in veora-dsp::purity preserving dominant Cluster #0 default and safe fallback warning for out-of-range cluster IDs; wired CLI `veora curate --speaker-cluster <id>` + multi-cluster summary output and Desktop Mode 2 clickable cluster switcher chips calling runCurateWithConfig; 160/160 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 734ms)",
-    "R64: Red-Team & Prune (extracted zero-copy align_sub_sample_gcc_phat_slices in veora-dsp::alignment eliminating 2x per-phrase Vec<f32>/AudioBuffer heap allocations, added automatic sample-rate mismatch resampling guard [e.g. 44.1 kHz ref vs 48 kHz target] & clamped short-phrase boundary Hann ramp half_fade to phrase_len/2; pruned 0-slice ghost clusters after nearest-centroid reassignment in veora-dsp::purity with dense 0..K re-indexing & post-assignment duration sorting; added 2 red-team unit tests; verified 0 TODO/FIXME, 162/162 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 734ms, and release CLI benchmarks: 214s inspect-qc 360ms/128.2MB, 214s master+ref-tone WAV24 1.22s/168.3MB, 214s remix+phrase-align+ref-tone FLAC24 5.65s/454.9MB, 54s multi-speaker curate 110ms/66.3MB)"
+    "R64: Red-Team & Prune (extracted zero-copy align_sub_sample_gcc_phat_slices in veora-dsp::alignment eliminating 2x per-phrase Vec<f32>/AudioBuffer heap allocations, added automatic sample-rate mismatch resampling guard [e.g. 44.1 kHz ref vs 48 kHz target] & clamped short-phrase boundary Hann ramp half_fade to phrase_len/2; pruned 0-slice ghost clusters after nearest-centroid reassignment in veora-dsp::purity with dense 0..K re-indexing & post-assignment duration sorting; added 2 red-team unit tests; verified 0 TODO/FIXME, 162/162 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 734ms, and release CLI benchmarks: 214s inspect-qc 360ms/128.2MB, 214s master+ref-tone WAV24 1.22s/168.3MB, 214s remix+phrase-align+ref-tone FLAC24 5.65s/454.9MB, 54s multi-speaker curate 110ms/66.3MB)",
+    "R65: Mode 1/3 Vocal Plosive & Adaptive De-Esser Guard (extended VocalExpressionParams & VocalExpressionReport in veora-dsp::mixer with backward-compatible plosive_guard [0..1] & deesser_amount [0..1, default 0.35]; implemented zero-alloc stack-state 40-110 Hz sub-bass vs 250-3500 Hz body sidechain plosive detector driving a 2-pole cascaded dynamic 150 Hz HPF [bit-exact pass-through on clean singing, up to -18 dB sub-bass pop suppression at 2.5ms/45ms]; mapped deesser_amount onto SplitBandDeEsser [6.6 kHz, up to -10 dB] in configure_mix_rack_expression; wired VocalBackingRemixRequest, AutonomousCoverRequest, CLI `veora remix`/`veora hunt --plosive-guard --deesser`, and Desktop Mode 1 & Mode 3 sliders; 164/164 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 740ms)"
   ]
 }

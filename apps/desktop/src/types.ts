@@ -1017,6 +1017,10 @@ export interface VocalExpressionReport {
   air_shelf_boost_db: number;
   comp_threshold_db: number;
   comp_ratio: number;
+  plosive_guard?: number;
+  plosive_frames_attenuated_pct?: number;
+  deesser_amount?: number;
+  deesser_max_reduction_db?: number;
 }
 
 export interface AutonomousCoverRequest {
@@ -1037,6 +1041,8 @@ export interface AutonomousCoverRequest {
   harmony_gain_db?: number;
   breath_control?: number;
   comp_amount?: number;
+  plosive_guard?: number;
+  deesser_amount?: number;
 }
 
 export interface CommunityDownloadOutcome {

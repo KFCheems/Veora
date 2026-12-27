@@ -984,7 +984,12 @@ fn default_vocal_comp_amount() -> f32 {
     0.35
 }
 
-/// Pure-Rust studio vocal expression, smart breath control, soft-knee compression & presence profile.
+fn default_vocal_deesser_amount() -> f32 {
+    0.35
+}
+
+/// Pure-Rust studio vocal expression, smart breath control, plosive pop guard, adaptive de-esser,
+/// soft-knee compression & presence profile.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VocalExpressionParams {
     /// `-1.0..=1.0` (`< 0`: smart high-band breath attenuation up to -14 dB; `> 0`: 7.5 kHz air/breathiness preserver up to +4.5 dB).
@@ -996,6 +1001,12 @@ pub struct VocalExpressionParams {
     /// `-4.0..=6.0` dB vocal presence trim around 3.2 kHz for sitting naturally inside dense backing tracks.
     #[serde(default)]
     pub presence_db: f32,
+    /// `0.0..=1.0` dynamic 40–110 Hz sub-bass plosive/pop suppressor (`0.0` = bypass, `1.0` = up to -18 dB sub-band transient ducking).
+    #[serde(default)]
+    pub plosive_guard: f32,
+    /// `0.0..=1.0` adaptive split-band de-esser intensity (`0.0` = bypass, `0.35` = studio default, `1.0` = up to -10 dB sibilance taming).
+    #[serde(default = "default_vocal_deesser_amount")]
+    pub deesser_amount: f32,
 }
 
 impl Default for VocalExpressionParams {
@@ -1004,6 +1015,8 @@ impl Default for VocalExpressionParams {
             breath_control: 0.0,
             comp_amount: default_vocal_comp_amount(),
             presence_db: 0.0,
+            plosive_guard: 0.0,
+            deesser_amount: default_vocal_deesser_amount(),
         }
     }
 }
@@ -1026,6 +1039,16 @@ impl VocalExpressionParams {
             } else {
                 0.0
             },
+            plosive_guard: if self.plosive_guard.is_finite() {
+                self.plosive_guard.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            deesser_amount: if self.deesser_amount.is_finite() {
+                self.deesser_amount.clamp(0.0, 1.0)
+            } else {
+                default_vocal_deesser_amount()
+            },
         }
     }
 }
@@ -1040,9 +1063,18 @@ pub struct VocalExpressionReport {
     pub air_shelf_boost_db: f32,
     pub comp_threshold_db: f32,
     pub comp_ratio: f32,
+    #[serde(default)]
+    pub plosive_guard: f32,
+    #[serde(default)]
+    pub plosive_frames_attenuated_pct: f32,
+    #[serde(default = "default_vocal_deesser_amount")]
+    pub deesser_amount: f32,
+    #[serde(default)]
+    pub deesser_max_reduction_db: f32,
 }
 
-/// Map [`VocalExpressionParams`] onto `MixRackParams` soft-knee vocal compressor and presence EQ band.
+/// Map [`VocalExpressionParams`] onto `MixRackParams` soft-knee vocal compressor, adaptive
+/// split-band de-esser, and presence EQ band.
 pub fn configure_mix_rack_expression(rack: &mut MixRackParams, expr: VocalExpressionParams) -> (f32, f32) {
     let clean = expr.sanitized();
     if clean.comp_amount <= 0.01 {
@@ -1056,6 +1088,16 @@ pub fn configure_mix_rack_expression(rack: &mut MixRackParams, expr: VocalExpres
         rack.compressor.attack_ms = 18.0 - 10.0 * a;
         rack.compressor.release_ms = 110.0 - 35.0 * a;
         rack.compressor.makeup_db = 1.8 * a;
+    }
+    if clean.deesser_amount <= 0.01 {
+        rack.deesser.enabled = false;
+        rack.deesser.max_reduction_db = 0.0;
+    } else {
+        let d = clean.deesser_amount;
+        rack.deesser.enabled = true;
+        rack.deesser.freq_hz = 6600.0;
+        rack.deesser.threshold_db = -12.0 - 12.0 * d;
+        rack.deesser.max_reduction_db = 1.5 + 8.5 * d;
     }
     // Band 2 in default_vocal_eq_bands() is the upper-mid presence peaking bell (~3.2 kHz).
     rack.eq_bands[2].gain_db = (rack.eq_bands[2].gain_db + clean.presence_db).clamp(-9.0, 9.0);
@@ -1073,8 +1115,12 @@ pub fn configure_mix_rack_expression(rack: &mut MixRackParams, expr: VocalExpres
     )
 }
 
-/// Zero-allocation in-place vocal breath/air expression shaper (pure Rust, NaN/Inf safe).
+/// Zero-allocation in-place vocal plosive pop guard and breath/air expression shaper
+/// (pure Rust, NaN/Inf safe).
 ///
+/// - When `plosive_guard > 0.0`: detects close-mic 40–110 Hz sub-bass plosive bursts (`> -24 dBFS`
+///   where sub-bass energy dominates the 250–3500 Hz vocal body) and dynamically ducks ONLY the
+///   `< 120 Hz` low band by up to `-18 dB` (2.5 ms attack / 45 ms release), preserving mid/high vocal clarity.
 /// - When `breath_control < 0.0`: detects quiet high-frequency unvoiced breath regions (`-54..-20 dBFS`
 ///   where `> 2.2 kHz` energy exceeds `< 2.2 kHz` fundamental) and smoothly ducks them up to `-14 dB`
 ///   with a 12 ms attack / 65 ms release envelope without harming voiced singing.
@@ -1092,9 +1138,17 @@ pub fn apply_vocal_expression_in_place(
         (-14.0 - 10.0 * clean.comp_amount, 1.6 + 2.9 * clean.comp_amount)
     };
     let (comp_threshold_db, comp_ratio) = rack_comp_info.unwrap_or(default_comp);
+    let deesser_max_reduction_db = if clean.deesser_amount <= 0.01 {
+        0.0
+    } else {
+        1.5 + 8.5 * clean.deesser_amount
+    };
     let frames = vocal.num_frames();
     let channels = vocal.num_channels();
-    if frames == 0 || channels == 0 || clean.breath_control.abs() < 1e-3 {
+    if frames == 0
+        || channels == 0
+        || (clean.breath_control.abs() < 1e-3 && clean.plosive_guard < 1e-3)
+    {
         return VocalExpressionReport {
             breath_control: clean.breath_control,
             comp_amount: clean.comp_amount,
@@ -1103,14 +1157,104 @@ pub fn apply_vocal_expression_in_place(
             air_shelf_boost_db: 0.0,
             comp_threshold_db,
             comp_ratio,
+            plosive_guard: clean.plosive_guard,
+            plosive_frames_attenuated_pct: 0.0,
+            deesser_amount: clean.deesser_amount,
+            deesser_max_reduction_db,
         };
     }
 
     let sr = vocal.sample_rate.max(8_000) as f64;
+    let mut plosive_frames = 0usize;
     let mut breath_frames = 0usize;
     let mut air_boost_db = 0.0_f32;
 
-    if clean.breath_control < 0.0 {
+    // Stage 1: Zero-allocation dynamic 40-110 Hz sub-bass plosive/pop suppressor.
+    if clean.plosive_guard >= 1e-3 {
+        let strength = clean.plosive_guard;
+        let max_pop_atten = db_to_linear(-18.0 * strength) as f64;
+        // Sidechain split: sub-bass plosive band (35..115 Hz) vs vocal body band (250..3500 Hz).
+        let hp_sub_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 35.0 / sr).exp();
+        let lp_sub_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 115.0 / sr).exp();
+        let hp_body_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 250.0 / sr).exp();
+        let lp_body_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 3500.0 / sr).exp();
+        let lp_split_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 150.0 / sr).exp();
+
+        let env_sub_alpha = 1.0 - (-1.0 / (sr * 0.004)).exp(); // 4 ms fast pop detector
+        let env_body_alpha = 1.0 - (-1.0 / (sr * 0.015)).exp(); // 15 ms vocal body detector
+        let att_alpha = 1.0 - (-1.0 / (sr * 0.0025)).exp(); // 2.5 ms attack
+        let rel_alpha = 1.0 - (-1.0 / (sr * 0.045)).exp(); // 45 ms release
+
+        let pop_thresh_lin = db_to_linear(-24.0) as f64;
+
+        let mut hp_sub_lp = 0.0_f64;
+        let mut lp_sub = 0.0_f64;
+        let mut hp_body_lp = 0.0_f64;
+        let mut lp_body = 0.0_f64;
+        let mut env_sub = 0.0_f64;
+        let mut env_body = 0.0_f64;
+        let mut low_gain = 1.0_f64;
+        // 2-pole cascaded LPF per channel on stack (zero heap allocation for mono/stereo/surround).
+        let mut ch_lp1_state = [0.0_f64; 8];
+        let mut ch_lp2_state = [0.0_f64; 8];
+        let active_ch = channels.min(ch_lp1_state.len());
+
+        for i in 0..frames {
+            let mut mono = 0.0_f64;
+            for ch in vocal.channels.iter_mut().take(active_ch) {
+                let s = ch[i];
+                if s.is_finite() {
+                    mono += s as f64;
+                } else {
+                    ch[i] = 0.0;
+                }
+            }
+            mono /= active_ch.max(1) as f64;
+
+            // Bandpass 35..115 Hz
+            hp_sub_lp += (mono - hp_sub_lp) * hp_sub_alpha;
+            let sub_hp = mono - hp_sub_lp;
+            lp_sub += (sub_hp - lp_sub) * lp_sub_alpha;
+
+            // Bandpass 250..3500 Hz
+            hp_body_lp += (mono - hp_body_lp) * hp_body_alpha;
+            let body_hp = mono - hp_body_lp;
+            lp_body += (body_hp - lp_body) * lp_body_alpha;
+
+            env_sub += (lp_sub * lp_sub - env_sub) * env_sub_alpha;
+            env_body += (lp_body * lp_body - env_body) * env_body_alpha;
+
+            let rms_sub = env_sub.sqrt();
+            let rms_body = env_body.sqrt();
+
+            let is_plosive = rms_sub >= pop_thresh_lin && rms_sub > rms_body * 0.90;
+            let target_gain = if is_plosive {
+                plosive_frames += 1;
+                max_pop_atten
+            } else {
+                1.0
+            };
+            let coeff = if target_gain < low_gain {
+                att_alpha
+            } else {
+                rel_alpha
+            };
+            low_gain += (target_gain - low_gain) * coeff;
+
+            for (c_idx, ch) in vocal.channels.iter_mut().take(active_ch).enumerate() {
+                let x = ch[i] as f64;
+                // 2-pole cascaded dynamic HPF @ 150 Hz: bit-exact pass-through when low_gain == 1.0,
+                // smoothly morphing to 12 dB/oct sub-bass attenuation during plosive bursts.
+                ch_lp1_state[c_idx] += (x - ch_lp1_state[c_idx]) * lp_split_alpha;
+                let hp1 = x - ch_lp1_state[c_idx];
+                ch_lp2_state[c_idx] += (hp1 - ch_lp2_state[c_idx]) * lp_split_alpha;
+                let hp2 = hp1 - ch_lp2_state[c_idx];
+                ch[i] = (x * low_gain + hp2 * (1.0 - low_gain)) as f32;
+            }
+        }
+    }
+
+    if clean.breath_control < -1e-3 {
         let strength = -clean.breath_control;
         let max_atten_lin = db_to_linear(-14.0 * strength) as f64;
         // 1-pole lowpass at 2.2 kHz to split fundamental vs unvoiced breath sibilance/air.
@@ -1168,7 +1312,7 @@ pub fn apply_vocal_expression_in_place(
                 ch[i] *= g32;
             }
         }
-    } else {
+    } else if clean.breath_control > 1e-3 {
         // Positive breath_control: smooth 1-pole high-shelf air preserver above 7.5 kHz.
         air_boost_db = 4.5 * clean.breath_control;
         let air_gain = (db_to_linear(air_boost_db) - 1.0) as f64;
@@ -1198,6 +1342,10 @@ pub fn apply_vocal_expression_in_place(
         air_shelf_boost_db: air_boost_db,
         comp_threshold_db,
         comp_ratio,
+        plosive_guard: clean.plosive_guard,
+        plosive_frames_attenuated_pct: (plosive_frames as f32 / frames as f32) * 100.0,
+        deesser_amount: clean.deesser_amount,
+        deesser_max_reduction_db,
     }
 }
 
@@ -1511,6 +1659,12 @@ pub struct VocalBackingRemixRequest {
     /// Vocal presence trim around 3.2 kHz (`-4.0..=6.0` dB, default `0.0`).
     #[serde(default)]
     pub presence_db: f32,
+    /// Dynamic 40–110 Hz sub-bass plosive/pop guard (`0.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub plosive_guard: f32,
+    /// Adaptive split-band de-esser intensity (`0.0..=1.0`, default `0.35`).
+    #[serde(default = "default_vocal_deesser_amount")]
+    pub deesser_amount: f32,
     #[serde(default = "default_remix_format")]
     pub format: ExportBitDepth,
     #[serde(default)]
@@ -1699,6 +1853,8 @@ pub fn remix_vocal_with_backing_file(
         breath_control: req.breath_control,
         comp_amount: req.comp_amount,
         presence_db: req.presence_db,
+        plosive_guard: req.plosive_guard,
+        deesser_amount: req.deesser_amount,
     }
     .sanitized();
     let comp_info = configure_mix_rack_expression(&mut params, expr_params);
@@ -2230,6 +2386,8 @@ mod tests {
             breath_control: 0.0,
             comp_amount: 0.35,
             presence_db: 0.0,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             format: ExportBitDepth::Flac24,
             preset: LoudnessPreset::Spotify,
             target_lufs_override: None,
@@ -2285,6 +2443,8 @@ mod tests {
             breath_control: f32::NAN,
             comp_amount: f32::INFINITY,
             presence_db: f32::NEG_INFINITY,
+            plosive_guard: f32::NAN,
+            deesser_amount: f32::INFINITY,
             format: ExportBitDepth::Wav24,
             preset: LoudnessPreset::Bilibili,
             target_lufs_override: Some(f32::NAN),
@@ -2399,6 +2559,8 @@ mod tests {
             breath_control: 0.0,
             comp_amount: 0.35,
             presence_db: 0.0,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
             format: ExportBitDepth::Wav24,
             preset: LoudnessPreset::Spotify,
             target_lufs_override: None,
@@ -2448,6 +2610,8 @@ mod tests {
                 breath_control: -0.9,
                 comp_amount: 0.5,
                 presence_db: 1.5,
+                plosive_guard: 0.0,
+                deesser_amount: 0.35,
             },
             None,
         );
@@ -2481,6 +2645,8 @@ mod tests {
                 breath_control: 0.8,
                 comp_amount: 0.0,
                 presence_db: 0.0,
+                plosive_guard: 0.0,
+                deesser_amount: 0.35,
             },
             None,
         );
@@ -2524,6 +2690,8 @@ mod tests {
             breath_control: 0.6,
             comp_amount: 0.75,
             presence_db: 2.0,
+            plosive_guard: 0.6,
+            deesser_amount: 0.7,
             format: ExportBitDepth::Wav24,
             preset: LoudnessPreset::Spotify,
             target_lufs_override: None,
@@ -2540,11 +2708,120 @@ mod tests {
         assert!((erep.breath_control - 0.6).abs() < 1e-4);
         assert!((erep.comp_amount - 0.75).abs() < 1e-4);
         assert!((erep.presence_db - 2.0).abs() < 1e-4);
+        assert!((erep.plosive_guard - 0.6).abs() < 1e-4);
+        assert!((erep.deesser_amount - 0.7).abs() < 1e-4);
+        assert!(erep.deesser_max_reduction_db > 7.0);
         assert!(erep.comp_ratio > 3.5);
         assert!(res.qc.compliant);
         assert!(out_wav.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn plosive_guard_suppresses_low_freq_pop_without_harming_mid_vocal() {
+        let sr = 48_000u32;
+        let half = sr as usize / 2;
+        let total = half * 2;
+        let mut l = vec![0.0_f32; total];
+        // First 0.5s: strong 70 Hz close-mic plosive pop burst (-6 dBFS)
+        for (i, s) in l.iter_mut().take(half).enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.50 * (2.0 * std::f32::consts::PI * 70.0 * t).sin();
+        }
+        // Second 0.5s: clean 440 Hz vocal tone (-12 dBFS)
+        for (i, s) in l.iter_mut().skip(half).enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        let orig_pop_energy: f32 = l[half / 4..half].iter().map(|v| v * v).sum();
+        let orig_mid_energy: f32 = l[half + half / 4..].iter().map(|v| v * v).sum();
+
+        let mut buf = AudioBuffer::from_planar(sr, vec![l.clone(), l]).unwrap();
+        let rep = apply_vocal_expression_in_place(
+            &mut buf,
+            VocalExpressionParams {
+                plosive_guard: 0.9,
+                deesser_amount: 0.5,
+                ..Default::default()
+            },
+            None,
+        );
+        let new_pop_energy: f32 = buf.channels[0][half / 4..half]
+            .iter()
+            .map(|v| v * v)
+            .sum();
+        let new_mid_energy: f32 = buf.channels[0][half + half / 4..]
+            .iter()
+            .map(|v| v * v)
+            .sum();
+
+        assert!(
+            rep.plosive_frames_attenuated_pct > 25.0,
+            "expected plosive burst detection, got {:.1}%",
+            rep.plosive_frames_attenuated_pct
+        );
+        assert!(
+            new_pop_energy < orig_pop_energy * 0.25,
+            "expected >6 dB sub-bass pop suppression, ratio={:.3}",
+            new_pop_energy / orig_pop_energy
+        );
+        assert!(
+            (new_mid_energy / orig_mid_energy) > 0.92,
+            "440 Hz mid-band vocal clarity must stay intact, ratio={:.3}",
+            new_mid_energy / orig_mid_energy
+        );
+    }
+
+    #[test]
+    fn red_team_plosive_guard_and_deesser_sanitize_nan_and_configure_rack() {
+        let mut rack = MixRackParams::default();
+        configure_mix_rack_expression(
+            &mut rack,
+            VocalExpressionParams {
+                deesser_amount: 0.0,
+                ..Default::default()
+            },
+        );
+        assert!(!rack.deesser.enabled);
+        assert_eq!(rack.deesser.max_reduction_db, 0.0);
+
+        configure_mix_rack_expression(
+            &mut rack,
+            VocalExpressionParams {
+                deesser_amount: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(rack.deesser.enabled);
+        assert!((rack.deesser.max_reduction_db - 10.0).abs() < 1e-4);
+
+        let mut buf = make_stereo_sine(48_000, 0.5, 70.0, 0.45);
+        buf.channels[0][42] = f32::NAN;
+        buf.channels[1][99] = f32::INFINITY;
+        let rep = apply_vocal_expression_in_place(
+            &mut buf,
+            VocalExpressionParams {
+                plosive_guard: f32::NAN,
+                deesser_amount: f32::INFINITY,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(rep.plosive_guard, 0.0);
+        assert!((rep.deesser_amount - 0.35).abs() < 1e-4);
+
+        let rep_active = apply_vocal_expression_in_place(
+            &mut buf,
+            VocalExpressionParams {
+                plosive_guard: 1.5,
+                deesser_amount: 0.8,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(rep_active.plosive_guard, 1.0);
+        assert!(buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
     }
 
     #[test]
