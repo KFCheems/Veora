@@ -131,6 +131,9 @@ export function ThreeModeStudioDrawer({
   const [remixReverbWet, setRemixReverbWet] = useState(0.12);
   const [remixHarmonyMode, setRemixHarmonyMode] = useState<StudioHarmonyMode>("off");
   const [remixHarmonyGainDb, setRemixHarmonyGainDb] = useState(-9);
+  const [remixBreathControl, setRemixBreathControl] = useState(0);
+  const [remixCompAmount, setRemixCompAmount] = useState(0.35);
+  const [remixPresenceDb, setRemixPresenceDb] = useState(0);
   const [remixBusy, setRemixBusy] = useState(false);
   const [remixResult, setRemixResult] = useState<VocalBackingRemixResult | null>(null);
   const [capsulePath, setCapsulePath] = useState("");
@@ -236,6 +239,8 @@ export function ThreeModeStudioDrawer({
   const [autoPreDereverb, setAutoPreDereverb] = useState(false);
   const [autoHarmonyMode, setAutoHarmonyMode] = useState<StudioHarmonyMode>("off");
   const [autoHarmonyGainDb, setAutoHarmonyGainDb] = useState(-9);
+  const [autoBreathControl, setAutoBreathControl] = useState(0);
+  const [autoCompAmount, setAutoCompAmount] = useState(0.35);
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
@@ -1554,6 +1559,9 @@ export function ThreeModeStudioDrawer({
           harmony_mode: remixHarmonyMode,
           harmony_gain_db: remixHarmonyGainDb,
           harmony_width: 0.65,
+          breath_control: remixBreathControl,
+          comp_amount: remixCompAmount,
+          presence_db: remixPresenceDb,
           format: masterFormat,
           preset: masterPreset,
           target_lufs_override: null,
@@ -2376,6 +2384,8 @@ export function ThreeModeStudioDrawer({
           run_post_qc: true,
           harmony_mode: autoHarmonyMode,
           harmony_gain_db: autoHarmonyGainDb,
+          breath_control: autoBreathControl,
+          comp_amount: autoCompAmount,
         },
       });
       setAutoOutcome(outcome);
@@ -3894,6 +3904,42 @@ export function ThreeModeStudioDrawer({
                             />
                           </label>
                         )}
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="负值抑制换气呼吸声，正值提升 7.5kHz 气声空气感">
+                          气声/呼吸 <span className="mono">{remixBreathControl >= 0 ? `+${Math.round(remixBreathControl * 100)}%` : `${Math.round(remixBreathControl * 100)}%`}</span>
+                          <input
+                            type="range"
+                            min={-1}
+                            max={1}
+                            step={0.05}
+                            value={remixBreathControl}
+                            onChange={(e) => setRemixBreathControl(Number(e.target.value))}
+                            style={{ width: 62 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="Soft-Knee 人声动态压缩，让干声紧贴伴奏不发飘">
+                          压缩 <span className="mono">{Math.round(remixCompAmount * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixCompAmount}
+                            onChange={(e) => setRemixCompAmount(Number(e.target.value))}
+                            style={{ width: 56 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="3.2kHz 人声临场感微调">
+                          临场 <span className="mono">{remixPresenceDb >= 0 ? `+${remixPresenceDb.toFixed(1)}` : remixPresenceDb.toFixed(1)} dB</span>
+                          <input
+                            type="range"
+                            min={-4}
+                            max={6}
+                            step={0.5}
+                            value={remixPresenceDb}
+                            onChange={(e) => setRemixPresenceDb(Number(e.target.value))}
+                            style={{ width: 54 }}
+                          />
+                        </label>
                         <button className="cta-cyan" onClick={runMode1BackingRemix} disabled={remixBusy}>
                           <Download size={11} /> {remixBusy ? "重混母带中..." : `一键重混导出 (${masterFormat.toUpperCase()})`}
                         </button>
@@ -3902,6 +3948,7 @@ export function ThreeModeStudioDrawer({
                         <div className="mono" style={{ fontSize: 10, color: remixResult.qc.compliant ? "#7dffb0" : "#fbbf24" }}>
                           已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP
                           {remixResult.harmony_report ? ` · 和声 ${remixResult.harmony_report.detected_scale} (${remixResult.harmony_report.harmony_gain_db >= 0 ? "+" : ""}${remixResult.harmony_report.harmony_gain_db.toFixed(1)} dB)` : ""}
+                          {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
                           {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                         </div>
                       )}
@@ -4552,6 +4599,30 @@ export function ThreeModeStudioDrawer({
                       />
                     </label>
                   )}
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="负值抑制换气呼吸声，正值提升 7.5kHz 气声空气感">
+                    气声/呼吸 <span className="mono">{autoBreathControl >= 0 ? `+${Math.round(autoBreathControl * 100)}%` : `${Math.round(autoBreathControl * 100)}%`}</span>
+                    <input
+                      type="range"
+                      min={-1}
+                      max={1}
+                      step={0.05}
+                      value={autoBreathControl}
+                      onChange={(e) => setAutoBreathControl(Number(e.target.value))}
+                      style={{ width: 58 }}
+                    />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="Soft-Knee 人声动态压缩强度">
+                    压缩 <span className="mono">{Math.round(autoCompAmount * 100)}%</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={autoCompAmount}
+                      onChange={(e) => setAutoCompAmount(Number(e.target.value))}
+                      style={{ width: 52 }}
+                    />
+                  </label>
                   <button className="cta-cyan" onClick={runAutonomousCover} disabled={autoBusy}>
                     <Sparkles size={12} /> {autoBusy ? "全自动编排执行中..." : "一键全自动寻声并翻唱"}
                   </button>

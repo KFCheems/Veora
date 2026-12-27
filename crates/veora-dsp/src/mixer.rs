@@ -569,6 +569,227 @@ fn default_remix_harmony_width() -> f32 {
     0.65
 }
 
+fn default_vocal_comp_amount() -> f32 {
+    0.35
+}
+
+/// Pure-Rust studio vocal expression, smart breath control, soft-knee compression & presence profile.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct VocalExpressionParams {
+    /// `-1.0..=1.0` (`< 0`: smart high-band breath attenuation up to -14 dB; `> 0`: 7.5 kHz air/breathiness preserver up to +4.5 dB).
+    #[serde(default)]
+    pub breath_control: f32,
+    /// `0.0..=1.0` soft-knee vocal compressor intensity (`0.0` = bypass, `0.35` = studio pop, `1.0` = tight broadcast/rock).
+    #[serde(default = "default_vocal_comp_amount")]
+    pub comp_amount: f32,
+    /// `-4.0..=6.0` dB vocal presence trim around 3.2 kHz for sitting naturally inside dense backing tracks.
+    #[serde(default)]
+    pub presence_db: f32,
+}
+
+impl Default for VocalExpressionParams {
+    fn default() -> Self {
+        Self {
+            breath_control: 0.0,
+            comp_amount: default_vocal_comp_amount(),
+            presence_db: 0.0,
+        }
+    }
+}
+
+impl VocalExpressionParams {
+    pub fn sanitized(self) -> Self {
+        Self {
+            breath_control: if self.breath_control.is_finite() {
+                self.breath_control.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            comp_amount: if self.comp_amount.is_finite() {
+                self.comp_amount.clamp(0.0, 1.0)
+            } else {
+                default_vocal_comp_amount()
+            },
+            presence_db: if self.presence_db.is_finite() {
+                self.presence_db.clamp(-4.0, 6.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Verified telemetry returned by [`apply_vocal_expression_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalExpressionReport {
+    pub breath_control: f32,
+    pub comp_amount: f32,
+    pub presence_db: f32,
+    pub breath_frames_attenuated_pct: f32,
+    pub air_shelf_boost_db: f32,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+}
+
+/// Map [`VocalExpressionParams`] onto `MixRackParams` soft-knee vocal compressor and presence EQ band.
+pub fn configure_mix_rack_expression(rack: &mut MixRackParams, expr: VocalExpressionParams) -> (f32, f32) {
+    let clean = expr.sanitized();
+    if clean.comp_amount <= 0.01 {
+        rack.compressor.enabled = false;
+    } else {
+        let a = clean.comp_amount;
+        rack.compressor.enabled = true;
+        rack.compressor.threshold_db = -14.0 - 10.0 * a;
+        rack.compressor.ratio = 1.6 + 2.9 * a;
+        rack.compressor.knee_db = 5.0 + 3.0 * a;
+        rack.compressor.attack_ms = 18.0 - 10.0 * a;
+        rack.compressor.release_ms = 110.0 - 35.0 * a;
+        rack.compressor.makeup_db = 1.8 * a;
+    }
+    // Band 2 in default_vocal_eq_bands() is the upper-mid presence peaking bell (~3.2 kHz).
+    rack.eq_bands[2].gain_db = (rack.eq_bands[2].gain_db + clean.presence_db).clamp(-9.0, 9.0);
+    (
+        if rack.compressor.enabled {
+            rack.compressor.threshold_db
+        } else {
+            0.0
+        },
+        if rack.compressor.enabled {
+            rack.compressor.ratio
+        } else {
+            1.0
+        },
+    )
+}
+
+/// Zero-allocation in-place vocal breath/air expression shaper (pure Rust, NaN/Inf safe).
+///
+/// - When `breath_control < 0.0`: detects quiet high-frequency unvoiced breath regions (`-54..-20 dBFS`
+///   where `> 2.2 kHz` energy exceeds `< 2.2 kHz` fundamental) and smoothly ducks them up to `-14 dB`
+///   with a 12 ms attack / 65 ms release envelope without harming voiced singing.
+/// - When `breath_control > 0.0`: applies a phase-clean 1-pole high-shelf air boost above `7.5 kHz`
+///   (up to `+4.5 dB`) with soft saturation protection above `0.92` linear.
+pub fn apply_vocal_expression_in_place(
+    vocal: &mut AudioBuffer,
+    expr: VocalExpressionParams,
+    rack_comp_info: Option<(f32, f32)>,
+) -> VocalExpressionReport {
+    let clean = expr.sanitized();
+    let default_comp = if clean.comp_amount <= 0.01 {
+        (0.0, 1.0)
+    } else {
+        (-14.0 - 10.0 * clean.comp_amount, 1.6 + 2.9 * clean.comp_amount)
+    };
+    let (comp_threshold_db, comp_ratio) = rack_comp_info.unwrap_or(default_comp);
+    let frames = vocal.num_frames();
+    let channels = vocal.num_channels();
+    if frames == 0 || channels == 0 || clean.breath_control.abs() < 1e-3 {
+        return VocalExpressionReport {
+            breath_control: clean.breath_control,
+            comp_amount: clean.comp_amount,
+            presence_db: clean.presence_db,
+            breath_frames_attenuated_pct: 0.0,
+            air_shelf_boost_db: 0.0,
+            comp_threshold_db,
+            comp_ratio,
+        };
+    }
+
+    let sr = vocal.sample_rate.max(8_000) as f64;
+    let mut breath_frames = 0usize;
+    let mut air_boost_db = 0.0_f32;
+
+    if clean.breath_control < 0.0 {
+        let strength = -clean.breath_control;
+        let max_atten_lin = db_to_linear(-14.0 * strength) as f64;
+        // 1-pole lowpass at 2.2 kHz to split fundamental vs unvoiced breath sibilance/air.
+        let lp_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 2200.0 / sr).exp();
+        let env_alpha = 1.0 - (-1.0 / (sr * 0.012)).exp(); // 12 ms detector
+        let att_alpha = 1.0 - (-1.0 / (sr * 0.012)).exp(); // 12 ms attack
+        let rel_alpha = 1.0 - (-1.0 / (sr * 0.065)).exp(); // 65 ms release
+
+        let mut lp_state = 0.0_f64;
+        let mut env_low = 0.0_f64;
+        let mut env_high = 0.0_f64;
+        let mut env_total = 0.0_f64;
+        let mut gain = 1.0_f64;
+
+        let min_breath_lin = db_to_linear(-54.0) as f64;
+        let max_breath_lin = db_to_linear(-18.0) as f64;
+
+        for i in 0..frames {
+            let mut mono = 0.0_f64;
+            for ch in &mut vocal.channels {
+                let s = ch[i];
+                if s.is_finite() {
+                    mono += s as f64;
+                } else {
+                    ch[i] = 0.0;
+                }
+            }
+            mono /= channels as f64;
+
+            lp_state += (mono - lp_state) * lp_alpha;
+            let low = lp_state;
+            let high = mono - lp_state;
+
+            env_low += (low * low - env_low) * env_alpha;
+            env_high += (high * high - env_high) * env_alpha;
+            env_total += (mono * mono - env_total) * env_alpha;
+
+            let rms_total = env_total.sqrt();
+            let rms_low = env_low.sqrt();
+            let rms_high = env_high.sqrt();
+
+            let is_breath = rms_total >= min_breath_lin
+                && rms_total <= max_breath_lin
+                && rms_high > rms_low * 1.15;
+            let target_gain = if is_breath {
+                breath_frames += 1;
+                max_atten_lin
+            } else {
+                1.0
+            };
+            let coeff = if target_gain < gain { att_alpha } else { rel_alpha };
+            gain += (target_gain - gain) * coeff;
+            let g32 = gain as f32;
+            for ch in &mut vocal.channels {
+                ch[i] *= g32;
+            }
+        }
+    } else {
+        // Positive breath_control: smooth 1-pole high-shelf air preserver above 7.5 kHz.
+        air_boost_db = 4.5 * clean.breath_control;
+        let air_gain = (db_to_linear(air_boost_db) - 1.0) as f64;
+        let lp_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 7500.0 / sr).exp();
+        for ch in &mut vocal.channels {
+            let mut lp_state = 0.0_f64;
+            for sample in ch.iter_mut() {
+                let x = if sample.is_finite() { *sample as f64 } else { 0.0 };
+                lp_state += (x - lp_state) * lp_alpha;
+                let high = x - lp_state;
+                let mut y = x + high * air_gain;
+                // Gentle soft-clip protection above 0.92 so air lift never introduces hard clipping.
+                if y.abs() > 0.92 {
+                    let sign = y.signum();
+                    y = sign * (0.92 + 0.075 * ((y.abs() - 0.92) / 0.075).tanh());
+                }
+                *sample = y as f32;
+            }
+        }
+    }
+
+    VocalExpressionReport {
+        breath_control: clean.breath_control,
+        comp_amount: clean.comp_amount,
+        presence_db: clean.presence_db,
+        breath_frames_attenuated_pct: (breath_frames as f32 / frames as f32) * 100.0,
+        air_shelf_boost_db: air_boost_db,
+        comp_threshold_db,
+        comp_ratio,
+    }
+}
+
 /// Optional studio harmony backing-vocal generator mode for Mode 1 remix & Mode 3 master mixdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -866,6 +1087,15 @@ pub struct VocalBackingRemixRequest {
     /// Harmony stereo spread width (`0.0..=1.0`, default `0.65`).
     #[serde(default = "default_remix_harmony_width")]
     pub harmony_width: f32,
+    /// Smart breath/air expression control (`-1.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub breath_control: f32,
+    /// Soft-knee vocal compressor intensity (`0.0..=1.0`, default `0.35`).
+    #[serde(default = "default_vocal_comp_amount")]
+    pub comp_amount: f32,
+    /// Vocal presence trim around 3.2 kHz (`-4.0..=6.0` dB, default `0.0`).
+    #[serde(default)]
+    pub presence_db: f32,
     #[serde(default = "default_remix_format")]
     pub format: ExportBitDepth,
     #[serde(default)]
@@ -897,6 +1127,8 @@ pub struct VocalBackingRemixResult {
     pub harmony_gain_db: f32,
     #[serde(default)]
     pub harmony_report: Option<StudioHarmonyReport>,
+    #[serde(default)]
+    pub expression_report: Option<VocalExpressionReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -1006,6 +1238,15 @@ pub fn remix_vocal_with_backing_file(
     params.reverb.enabled = reverb_wet > 1e-4;
     params.reverb.mix = reverb_wet;
 
+    let expr_params = VocalExpressionParams {
+        breath_control: req.breath_control,
+        comp_amount: req.comp_amount,
+        presence_db: req.presence_db,
+    }
+    .sanitized();
+    let comp_info = configure_mix_rack_expression(&mut params, expr_params);
+    let expression_report = apply_vocal_expression_in_place(&mut vocal_stereo, expr_params, Some(comp_info));
+
     // Generate optional studio harmony stem (or zero-allocation empty buffer when Off).
     let (harmony_buf, harmony_report) = if req.harmony_mode.is_enabled() {
         let (buf, report) = generate_studio_harmony_stem(
@@ -1062,6 +1303,7 @@ pub fn remix_vocal_with_backing_file(
         harmony_mode: req.harmony_mode,
         harmony_gain_db,
         harmony_report,
+        expression_report: Some(expression_report),
         qc,
     })
 }
@@ -1514,6 +1756,9 @@ mod tests {
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
             harmony_width: 0.65,
+            breath_control: 0.0,
+            comp_amount: 0.35,
+            presence_db: 0.0,
             format: ExportBitDepth::Flac24,
             preset: LoudnessPreset::Spotify,
             target_lufs_override: None,
@@ -1562,6 +1807,9 @@ mod tests {
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: f32::NAN,
             harmony_width: f32::INFINITY,
+            breath_control: f32::NAN,
+            comp_amount: f32::INFINITY,
+            presence_db: f32::NEG_INFINITY,
             format: ExportBitDepth::Wav24,
             preset: LoudnessPreset::Bilibili,
             target_lufs_override: Some(f32::NAN),
@@ -1669,6 +1917,9 @@ mod tests {
             harmony_mode: StudioHarmonyMode::ThirdAndOctave,
             harmony_gain_db: -8.0,
             harmony_width: 0.7,
+            breath_control: 0.0,
+            comp_amount: 0.35,
+            presence_db: 0.0,
             format: ExportBitDepth::Wav24,
             preset: LoudnessPreset::Spotify,
             target_lufs_override: None,
@@ -1683,6 +1934,127 @@ mod tests {
         assert_eq!(hrep.mode, StudioHarmonyMode::ThirdAndOctave);
         assert!(res.qc.compliant, "harmony master QC failed: {:?}", res.qc);
         assert!(res.qc.after_true_peak_dbtp <= -0.95);
+        assert!(out_wav.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn vocal_expression_attenuates_unvoiced_breath_preserves_singing_and_boosts_air_safely() {
+        let sr = 48_000u32;
+        let half = sr as usize / 2;
+        let total = half * 2;
+        let mut l = vec![0.0_f32; total];
+        // First 0.5s: quiet high-frequency breath (~5.5 kHz, -30 dBFS)
+        for (i, s) in l.iter_mut().take(half).enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.03 * (2.0 * std::f32::consts::PI * 5500.0 * t).sin();
+        }
+        // Second 0.5s: voiced singing fundamental (440 Hz, -12 dBFS)
+        for (i, s) in l.iter_mut().skip(half).enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        let orig_breath_energy: f32 = l[half / 4..half].iter().map(|v| v * v).sum();
+        let orig_sing_energy: f32 = l[half + half / 4..].iter().map(|v| v * v).sum();
+
+        let mut buf_duck = AudioBuffer::from_planar(sr, vec![l.clone(), l.clone()]).unwrap();
+        let rep_duck = apply_vocal_expression_in_place(
+            &mut buf_duck,
+            VocalExpressionParams {
+                breath_control: -0.9,
+                comp_amount: 0.5,
+                presence_db: 1.5,
+            },
+            None,
+        );
+        let new_breath_energy: f32 = buf_duck.channels[0][half / 4..half]
+            .iter()
+            .map(|v| v * v)
+            .sum();
+        let new_sing_energy: f32 = buf_duck.channels[0][half + half / 4..]
+            .iter()
+            .map(|v| v * v)
+            .sum();
+        assert!(
+            rep_duck.breath_frames_attenuated_pct > 25.0,
+            "expected breath frames detected, got {:.1}%",
+            rep_duck.breath_frames_attenuated_pct
+        );
+        assert!(
+            new_breath_energy < orig_breath_energy * 0.25,
+            "expected strong breath attenuation"
+        );
+        assert!(
+            (new_sing_energy / orig_sing_energy) > 0.92,
+            "voiced singing fundamental must stay intact"
+        );
+
+        // Positive breath_control boosts 8-12 kHz air without clipping or NaN.
+        let mut buf_air = AudioBuffer::from_planar(sr, vec![l.clone(), l]).unwrap();
+        let rep_air = apply_vocal_expression_in_place(
+            &mut buf_air,
+            VocalExpressionParams {
+                breath_control: 0.8,
+                comp_amount: 0.0,
+                presence_db: 0.0,
+            },
+            None,
+        );
+        assert!(rep_air.air_shelf_boost_db > 3.0);
+        assert!(buf_air.channels[0].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let air_energy: f32 = buf_air.channels[0][half / 4..half]
+            .iter()
+            .map(|v| v * v)
+            .sum();
+        assert!(air_energy > orig_breath_energy * 1.15);
+    }
+
+    #[test]
+    fn remix_vocal_with_backing_file_applies_expression_breath_comp_and_presence() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_remix_expr_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let vocal_path = tmp_dir.join("vocal.wav");
+        let backing_path = tmp_dir.join("backing.wav");
+        let out_wav = tmp_dir.join("expr_master.wav");
+
+        let vocal = make_stereo_sine(48_000, 1.0, 440.0, 0.28);
+        let backing = make_stereo_sine(48_000, 1.0, 220.0, 0.16);
+        export_wav(&vocal, &vocal_path, WavBitDepth::Int24, 48_000).unwrap();
+        export_wav(&backing, &backing_path, WavBitDepth::Int24, 48_000).unwrap();
+
+        let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+            vocal_path: vocal_path.to_string_lossy().to_string(),
+            backing_path: backing_path.to_string_lossy().to_string(),
+            output_path: out_wav.to_string_lossy().to_string(),
+            vocal_gain_db: 0.0,
+            backing_gain_db: 0.0,
+            reverb_wet: 0.1,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
+            harmony_width: 0.65,
+            breath_control: 0.6,
+            comp_amount: 0.75,
+            presence_db: 2.0,
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(48_000),
+        })
+        .unwrap();
+
+        let erep = res.expression_report.expect("expression report should exist");
+        assert!((erep.breath_control - 0.6).abs() < 1e-4);
+        assert!((erep.comp_amount - 0.75).abs() < 1e-4);
+        assert!((erep.presence_db - 2.0).abs() < 1e-4);
+        assert!(erep.comp_ratio > 3.5);
+        assert!(res.qc.compliant);
         assert!(out_wav.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

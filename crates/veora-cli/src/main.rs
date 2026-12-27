@@ -829,6 +829,12 @@ fn run_hunt(args: &[String]) {
         let harmony_gain_db = parse_arg(args, "--harmony-gain-db")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(-9.0);
+        let breath_control = parse_arg(args, "--breath")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let comp_amount = parse_arg(args, "--comp")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.35);
         let auto_req = AutonomousCoverRequest {
             prompt: req.prompt,
             song_audio_path,
@@ -848,6 +854,8 @@ fn run_hunt(args: &[String]) {
             run_post_qc,
             harmony_mode,
             harmony_gain_db,
+            breath_control,
+            comp_amount,
         };
         let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
             eprintln!("Autonomous cover execution failed: {e}");
@@ -2028,6 +2036,15 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let harmony_width = parse_arg(args, "--harmony-width")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.65);
+    let breath_control = parse_arg(args, "--breath")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let comp_amount = parse_arg(args, "--comp")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.35);
+    let presence_db = parse_arg(args, "--presence-db")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
     let target_lufs_override =
         parse_arg(args, "--target-lufs").and_then(|v| v.parse::<f32>().ok());
     let true_peak_ceiling_override =
@@ -2046,6 +2063,9 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         harmony_mode,
         harmony_gain_db,
         harmony_width,
+        breath_control,
+        comp_amount,
+        presence_db,
         format,
         preset,
         target_lufs_override,

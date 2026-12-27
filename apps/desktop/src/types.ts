@@ -959,6 +959,16 @@ export interface StudioHarmonyReport {
   stereo_width: number;
 }
 
+export interface VocalExpressionReport {
+  breath_control: number;
+  comp_amount: number;
+  presence_db: number;
+  breath_frames_attenuated_pct: number;
+  air_shelf_boost_db: number;
+  comp_threshold_db: number;
+  comp_ratio: number;
+}
+
 export interface AutonomousCoverRequest {
   prompt: string;
   song_audio_path: string;
@@ -975,6 +985,8 @@ export interface AutonomousCoverRequest {
   run_post_qc: boolean;
   harmony_mode?: StudioHarmonyMode;
   harmony_gain_db?: number;
+  breath_control?: number;
+  comp_amount?: number;
 }
 
 export interface CommunityDownloadOutcome {
@@ -1048,6 +1060,7 @@ export interface VocalBackingRemixResult {
   harmony_mode?: StudioHarmonyMode;
   harmony_gain_db?: number;
   harmony_report?: StudioHarmonyReport | null;
+  expression_report?: VocalExpressionReport | null;
   qc: MasteringQcReport;
 }
 

@@ -46,11 +46,13 @@ pub use limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 pub use live_pitch::LivePitchShifter;
 pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
 pub use mixer::{
-    compute_auto_vocal_match_gain_db, export_master_audio_file, generate_studio_harmony_stem,
+    apply_vocal_expression_in_place, compute_auto_vocal_match_gain_db,
+    configure_mix_rack_expression, export_master_audio_file, generate_studio_harmony_stem,
     match_patch_loudness_and_true_peak, normalize_master_lufs_true_peak,
     remix_vocal_with_backing_file, render_master_offline, LoudnessPreset, MasterExportRequest,
     MasterExportResult, MasteringMixer, MasteringQcReport, MixRackParams, MonitorMode,
     StudioHarmonyMode, StudioHarmonyReport, VocalBackingRemixRequest, VocalBackingRemixResult,
+    VocalExpressionParams, VocalExpressionReport,
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, MusicalMode, PhraseSegment};

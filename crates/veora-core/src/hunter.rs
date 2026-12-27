@@ -26,11 +26,13 @@ use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
-    decode_audio_file, export_master_audio_file, export_wav, extract_f0_yin_fft,
-    generate_studio_harmony_stem, inspect_vocal_quality, normalize_master_lufs_true_peak,
-    render_master_offline, resample_buffer, separate_stems_dsp, AudioBuffer, CurationConfig,
-    ExportBitDepth, LoudnessPreset, MasterExportRequest, MasteringQcReport, MixRackParams,
-    StudioHarmonyMode, StudioHarmonyReport, VocalQualityReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    apply_vocal_expression_in_place, configure_mix_rack_expression, decode_audio_file,
+    export_master_audio_file, export_wav, extract_f0_yin_fft, generate_studio_harmony_stem,
+    inspect_vocal_quality, normalize_master_lufs_true_peak, render_master_offline, resample_buffer,
+    separate_stems_dsp, AudioBuffer, CurationConfig, ExportBitDepth, LoudnessPreset,
+    MasterExportRequest, MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport,
+    VocalExpressionParams, VocalExpressionReport, VocalQualityReport, WavBitDepth,
+    INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -1914,6 +1916,16 @@ pub struct AutonomousCoverRequest {
     /// Independent harmony stem level in dB when `harmony_mode != Off` (default `-9.0`).
     #[serde(default = "default_autonomous_harmony_gain_db")]
     pub harmony_gain_db: f32,
+    /// Smart breath/air expression control (`-1.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub breath_control: f32,
+    /// Soft-knee vocal compressor intensity (`0.0..=1.0`, default `0.35`).
+    #[serde(default = "default_autonomous_comp_amount")]
+    pub comp_amount: f32,
+}
+
+fn default_autonomous_comp_amount() -> f32 {
+    0.35
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1929,6 +1941,8 @@ pub struct AutonomousCoverOutcome {
     pub harmony_stem_path: Option<String>,
     #[serde(default)]
     pub harmony_report: Option<StudioHarmonyReport>,
+    #[serde(default)]
+    pub expression_report: Option<VocalExpressionReport>,
     pub master_mix_path: Option<String>,
     #[serde(default)]
     pub master_qc: Option<MasteringQcReport>,
@@ -2518,6 +2532,7 @@ where
             converted_vocal_path: None,
             harmony_stem_path: None,
             harmony_report: None,
+            expression_report: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2635,6 +2650,7 @@ where
             converted_vocal_path: None,
             harmony_stem_path: None,
             harmony_report: None,
+            expression_report: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2766,12 +2782,26 @@ where
     let orig_aligned = pad_or_trim_stereo(original_buf, frames)?;
     let dry_aligned = pad_or_trim_stereo(dry_vocal_buf, frames)?;
     let back_aligned = pad_or_trim_stereo(backing_buf, frames)?;
-    let conv_aligned = pad_or_trim_stereo(converted_buf, frames)?;
+    let mut conv_aligned = pad_or_trim_stereo(converted_buf, frames)?;
     let harmony_gain_db = if req.harmony_gain_db.is_finite() {
         req.harmony_gain_db.clamp(-30.0, 6.0)
     } else {
         default_autonomous_harmony_gain_db()
     };
+    let mut mix_params = MixRackParams {
+        harmony_gain_db,
+        ..Default::default()
+    };
+    let expr_params = VocalExpressionParams {
+        breath_control: req.breath_control,
+        comp_amount: req.comp_amount,
+        presence_db: 0.0,
+    }
+    .sanitized();
+    let comp_info = configure_mix_rack_expression(&mut mix_params, expr_params);
+    let expression_report =
+        apply_vocal_expression_in_place(&mut conv_aligned, expr_params, Some(comp_info));
+
     let (harmony_buf, harmony_stem_path, harmony_report) = if req.harmony_mode.is_enabled() {
         let (hbuf, hrep) =
             generate_studio_harmony_stem(&conv_aligned, req.harmony_mode, harmony_gain_db, 0.65)?;
@@ -2800,10 +2830,6 @@ where
         "Rendering 24-bit/48kHz studio master mixdown".to_string(),
         0,
     );
-    let mix_params = MixRackParams {
-        harmony_gain_db,
-        ..Default::default()
-    };
     let (mut master_buf, _trim_db) = render_master_offline(
         &orig_aligned,
         &conv_aligned,
@@ -2855,6 +2881,7 @@ where
         converted_vocal_path: Some(converted_vocal_path),
         harmony_stem_path,
         harmony_report,
+        expression_report: Some(expression_report),
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         master_qc: Some(master_qc),
         qc_report,
@@ -3123,6 +3150,8 @@ where
             run_post_qc: true,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             pre_dereverb: req.pre_dereverb,
         };
 
@@ -3568,6 +3597,8 @@ mod tests {
                 run_post_qc: true,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             },
             &tmp,
         )
@@ -3608,6 +3639,8 @@ mod tests {
                 run_post_qc: true,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             },
             &tmp,
         )
@@ -3670,6 +3703,8 @@ mod tests {
                 run_post_qc: true,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             },
             &tmp,
         )
@@ -3736,6 +3771,8 @@ mod tests {
                 run_post_qc: false,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             },
             &tmp,
         )
@@ -3867,6 +3904,8 @@ mod tests {
                 run_post_qc: false,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             },
             &tmp,
         )
@@ -4099,6 +4138,8 @@ exit /b 0\r\n",
                 run_post_qc: true,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             },
             &data_dir,
         )
@@ -4297,6 +4338,8 @@ exit /b 0\r\n",
             run_post_qc: true,
             harmony_mode: StudioHarmonyMode::Off,
             harmony_gain_db: -9.0,
+            breath_control: 0.0,
+            comp_amount: 0.35,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,
         };
