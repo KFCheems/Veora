@@ -1550,11 +1550,51 @@ pub struct StudioSessionSnapshot {
     pub batch_queue_preset: String,
 }
 
+fn sanitize_session_string(s: String) -> String {
+    let cleaned: String = s.chars().filter(|&c| c != '\0').collect();
+    if cleaned.len() <= 4096 {
+        cleaned
+    } else {
+        let mut end = 4096;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned[..end].to_string()
+    }
+}
+
 fn sanitize_studio_session_snapshot(mut snap: StudioSessionSnapshot) -> StudioSessionSnapshot {
     snap.schema_version = 1;
     if !matches!(snap.active_tab.as_str(), "qc_patch" | "curate" | "hunter") {
         snap.active_tab = default_session_tab();
     }
+    if !matches!(
+        snap.master_preset.as_str(),
+        "spotify" | "apple_music" | "bilibili" | "club" | "custom"
+    ) {
+        snap.master_preset = default_session_master_preset();
+    }
+    if !matches!(snap.master_format.as_str(), "wav24" | "wav32f" | "flac24") {
+        snap.master_format = default_session_master_format();
+    }
+    if !matches!(
+        snap.batch_queue_preset.as_str(),
+        "none" | "spotify" | "apple_music" | "bilibili" | "club" | "custom"
+    ) {
+        snap.batch_queue_preset = default_session_master_preset();
+    }
+    snap.vocal_path = sanitize_session_string(snap.vocal_path);
+    snap.mode1_backing_path = sanitize_session_string(snap.mode1_backing_path);
+    snap.capsule_path = sanitize_session_string(snap.capsule_path);
+    snap.patched_out_path = sanitize_session_string(snap.patched_out_path);
+    snap.curate_voice_name = sanitize_session_string(snap.curate_voice_name);
+    snap.curate_out_dir = sanitize_session_string(snap.curate_out_dir);
+    snap.hunt_prompt = sanitize_session_string(snap.hunt_prompt);
+    snap.hunt_ref_path = sanitize_session_string(snap.hunt_ref_path);
+    snap.auto_song_path = sanitize_session_string(snap.auto_song_path);
+    snap.auto_out_dir = sanitize_session_string(snap.auto_out_dir);
+    snap.batch_queue_character = sanitize_session_string(snap.batch_queue_character);
+    snap.batch_queue_out_dir = sanitize_session_string(snap.batch_queue_out_dir);
     snap.remix_vocal_gain_db = if snap.remix_vocal_gain_db.is_finite() {
         snap.remix_vocal_gain_db.clamp(-18.0, 18.0)
     } else {
@@ -1582,8 +1622,18 @@ fn sanitize_studio_session_snapshot(mut snap: StudioSessionSnapshot) -> StudioSe
     };
     snap.train_epochs = snap.train_epochs.clamp(10, 2000);
     snap.curate_inputs.truncate(MAX_PERSISTED_SOURCE_PATHS);
+    for p in &mut snap.curate_inputs {
+        *p = sanitize_session_string(std::mem::take(p));
+    }
     snap.auto_raw_sources.truncate(MAX_PERSISTED_SOURCE_PATHS);
+    for p in &mut snap.auto_raw_sources {
+        *p = sanitize_session_string(std::mem::take(p));
+    }
     snap.batch_queue_items.truncate(MAX_PERSISTED_BATCH_ITEMS);
+    for item in &mut snap.batch_queue_items {
+        item.prompt = sanitize_session_string(std::mem::take(&mut item.prompt));
+        item.song_audio_path = sanitize_session_string(std::mem::take(&mut item.song_audio_path));
+    }
     snap.saved_at_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2159,6 +2209,10 @@ mod tests {
     fn studio_session_snapshot_sanitizes_nan_inf_and_caps_oversized_lists() {
         let mut snap: StudioSessionSnapshot = serde_json::from_str("{}").unwrap();
         snap.active_tab = "malicious_tab".to_string();
+        snap.master_preset = "invalid_preset".to_string();
+        snap.master_format = "exe".to_string();
+        snap.batch_queue_preset = "bogus".to_string();
+        snap.vocal_path = format!("/tmp/evil\0_{}.wav", "a".repeat(5000));
         snap.remix_vocal_gain_db = f32::NAN;
         snap.remix_backing_gain_db = f32::INFINITY;
         snap.remix_reverb_wet = -99.0;
@@ -2176,6 +2230,11 @@ mod tests {
 
         let clean = sanitize_studio_session_snapshot(snap);
         assert_eq!(clean.active_tab, "qc_patch");
+        assert_eq!(clean.master_preset, "spotify");
+        assert_eq!(clean.master_format, "flac24");
+        assert_eq!(clean.batch_queue_preset, "spotify");
+        assert!(!clean.vocal_path.contains('\0'));
+        assert!(clean.vocal_path.len() <= 4096);
         assert_eq!(clean.remix_vocal_gain_db, 0.0);
         assert_eq!(clean.remix_backing_gain_db, 0.0);
         assert_eq!(clean.remix_reverb_wet, 0.0);

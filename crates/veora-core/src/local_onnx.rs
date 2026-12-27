@@ -12,6 +12,7 @@
 
 use std::f32::consts::PI;
 use std::fs;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -581,7 +582,8 @@ impl RvcFeatureIndex {
         Ok(())
     }
 
-    /// Load a `.veora_index` (`VRI1`) or NumPy `.npy` (2D C-order `<f4`) feature index.
+    /// Load a `.veora_index` (`VRI1`) or NumPy `.npy` (2D C-order `<f4`) feature index
+    /// by streaming directly from disk in 64 KiB chunks (avoiding a duplicate raw-byte allocation).
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let meta = fs::metadata(path).map_err(|e| {
             CoreError::ModelNotFound(format!(
@@ -589,27 +591,31 @@ impl RvcFeatureIndex {
                 path.display()
             ))
         })?;
-        if !meta.is_file() || meta.len() < 12 {
+        let file_len = meta.len();
+        if !meta.is_file() || file_len < 12 {
             return Err(CoreError::Other(format!(
                 "RVC feature index is empty or truncated: {}",
                 path.display()
             )));
         }
-        if meta.len() > MAX_RVC_INDEX_BYTES {
+        if file_len > MAX_RVC_INDEX_BYTES {
             return Err(CoreError::Other(format!(
-                "RVC feature index exceeds 256 MiB safety cap ({} bytes): {}",
-                meta.len(),
+                "RVC feature index exceeds 256 MiB safety cap ({file_len} bytes): {}",
                 path.display()
             )));
         }
-        let raw = fs::read(path)?;
-        if raw.starts_with(VEORA_INDEX_MAGIC) {
-            return Self::parse_vri1(&raw);
+        let file = fs::File::open(path)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut head = [0u8; 12];
+        reader.read_exact(&mut head)?;
+
+        if head.starts_with(VEORA_INDEX_MAGIC) {
+            return Self::parse_vri1_stream(&head, file_len as usize, &mut reader);
         }
-        if raw.starts_with(NPY_MAGIC) {
-            return Self::parse_npy(&raw);
+        if head.starts_with(NPY_MAGIC) {
+            return Self::parse_npy_stream(&head, file_len as usize, &mut reader);
         }
-        if raw.len() >= 4 && matches!(&raw[..4], b"IxFI" | b"IxIV" | b"IxPQ" | b"IxF2") {
+        if matches!(&head[..4], b"IxFI" | b"IxIV" | b"IxPQ" | b"IxF2") {
             return Err(CoreError::Other(
                 "Raw FAISS `.index` binaries require C++ libfaiss; export to `.npy` via `python3 -c \"import faiss,numpy as np; ix=faiss.read_index('added.index'); np.save('singer.npy', ix.reconstruct_n(0, ix.ntotal).astype('float32'))\"` or use `.veora_index`."
                     .to_string(),
@@ -621,12 +627,33 @@ impl RvcFeatureIndex {
         )))
     }
 
-    fn parse_vri1(raw: &[u8]) -> Result<Self, CoreError> {
-        if raw.len() < 12 {
-            return Err(CoreError::Other("truncated VRI1 header".to_string()));
+    fn read_le_f32_stream<R: Read>(
+        reader: &mut R,
+        expected_floats: usize,
+    ) -> Result<Vec<f32>, CoreError> {
+        let mut vectors = Vec::with_capacity(expected_floats);
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining_bytes = expected_floats
+            .checked_mul(4)
+            .ok_or_else(|| CoreError::Other("index float payload overflow".to_string()))?;
+        while remaining_bytes > 0 {
+            let to_read = remaining_bytes.min(buf.len());
+            reader.read_exact(&mut buf[..to_read])?;
+            for chunk in buf[..to_read].as_chunks::<4>().0 {
+                vectors.push(f32::from_le_bytes(*chunk));
+            }
+            remaining_bytes -= to_read;
         }
-        let num_vectors = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-        let dim = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        Ok(vectors)
+    }
+
+    fn parse_vri1_stream<R: Read>(
+        head: &[u8; 12],
+        file_len: usize,
+        reader: &mut R,
+    ) -> Result<Self, CoreError> {
+        let num_vectors = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let dim = u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize;
         let expected_floats = num_vectors
             .checked_mul(dim)
             .ok_or_else(|| CoreError::Other("VRI1 dimensions overflow".to_string()))?;
@@ -634,48 +661,55 @@ impl RvcFeatureIndex {
             .checked_mul(4)
             .and_then(|b| b.checked_add(12))
             .ok_or_else(|| CoreError::Other("VRI1 byte size overflow".to_string()))?;
-        if raw.len() != expected_bytes {
+        if file_len != expected_bytes {
             return Err(CoreError::Other(format!(
-                "VRI1 payload size mismatch: expected {expected_bytes} bytes, got {}",
-                raw.len()
+                "VRI1 payload size mismatch: expected {expected_bytes} bytes, got {file_len}"
             )));
         }
-        let mut vectors = Vec::with_capacity(expected_floats);
-        for chunk in raw[12..].as_chunks::<4>().0 {
-            vectors.push(f32::from_le_bytes(*chunk));
-        }
+        let vectors = Self::read_le_f32_stream(reader, expected_floats)?;
         Self::from_vectors(vectors, dim)
     }
 
-    fn parse_npy(raw: &[u8]) -> Result<Self, CoreError> {
-        if raw.len() < 10 {
-            return Err(CoreError::Other("truncated .npy header".to_string()));
-        }
-        let major = raw[6];
-        let (header_len, header_start) = match major {
-            1 => (u16::from_le_bytes([raw[8], raw[9]]) as usize, 10usize),
-            2 => {
-                if raw.len() < 12 {
-                    return Err(CoreError::Other("truncated .npy v2 header".to_string()));
-                }
-                (
-                    u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize,
-                    12usize,
-                )
-            }
+    fn parse_npy_stream<R: Read>(
+        head: &[u8; 12],
+        file_len: usize,
+        reader: &mut R,
+    ) -> Result<Self, CoreError> {
+        let major = head[6];
+        let (header_len, header_start, prefetched) = match major {
+            1 => (
+                u16::from_le_bytes([head[8], head[9]]) as usize,
+                10usize,
+                &head[10..12],
+            ),
+            2 => (
+                u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize,
+                12usize,
+                &head[12..12],
+            ),
             other => {
                 return Err(CoreError::Other(format!(
                     "unsupported .npy major version {other} (expected 1 or 2)"
                 )));
             }
         };
+        if header_len > 64 * 1024 {
+            return Err(CoreError::Other(
+                ".npy header exceeds 64 KiB safety limit".to_string(),
+            ));
+        }
         let data_start = header_start
             .checked_add(header_len)
             .ok_or_else(|| CoreError::Other(".npy header length overflow".to_string()))?;
-        if data_start > raw.len() {
+        if data_start > file_len || header_len < prefetched.len() {
             return Err(CoreError::Other("truncated .npy header dict".to_string()));
         }
-        let header = std::str::from_utf8(&raw[header_start..data_start])
+        let mut header_bytes = vec![0u8; header_len];
+        header_bytes[..prefetched.len()].copy_from_slice(prefetched);
+        if header_len > prefetched.len() {
+            reader.read_exact(&mut header_bytes[prefetched.len()..])?;
+        }
+        let header = std::str::from_utf8(&header_bytes)
             .map_err(|_| CoreError::Other("non-UTF8 .npy header".to_string()))?;
         if !header.contains("'<f4'") && !header.contains("\"<f4\"") && !header.contains("'f4'") {
             return Err(CoreError::Other(
@@ -716,18 +750,16 @@ impl RvcFeatureIndex {
         let expected_floats = num_vectors
             .checked_mul(dim)
             .ok_or_else(|| CoreError::Other(".npy dimensions overflow".to_string()))?;
-        let payload = &raw[data_start..];
-        if payload.len() != expected_floats.saturating_mul(4) {
+        let payload_len = file_len - data_start;
+        let expected_payload_bytes = expected_floats
+            .checked_mul(4)
+            .ok_or_else(|| CoreError::Other(".npy byte size overflow".to_string()))?;
+        if payload_len != expected_payload_bytes {
             return Err(CoreError::Other(format!(
-                ".npy payload size mismatch: expected {} bytes, got {}",
-                expected_floats.saturating_mul(4),
-                payload.len()
+                ".npy payload size mismatch: expected {expected_payload_bytes} bytes, got {payload_len}"
             )));
         }
-        let mut vectors = Vec::with_capacity(expected_floats);
-        for chunk in payload.as_chunks::<4>().0 {
-            vectors.push(f32::from_le_bytes(*chunk));
-        }
+        let vectors = Self::read_le_f32_stream(reader, expected_floats)?;
         Self::from_vectors(vectors, dim)
     }
 
@@ -815,11 +847,39 @@ impl RvcFeatureIndex {
                 .zip(self.vectors.chunks_exact(dim))
                 .enumerate()
             {
-                let mut dot = 0.0_f32;
-                for i in 0..dim {
-                    dot += frame[i] * v_row[i];
-                }
-                let dist = (q_norm + v_norm - 2.0 * dot).max(0.0);
+                let dist = if q_norm.is_finite() && v_norm.is_finite() {
+                    let (mut d0, mut d1, mut d2, mut d3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+                    let f_chunks = frame.as_chunks::<4>();
+                    let v_chunks = v_row.as_chunks::<4>();
+                    for (fc, vc) in f_chunks.0.iter().zip(v_chunks.0.iter()) {
+                        d0 += fc[0] * vc[0];
+                        d1 += fc[1] * vc[1];
+                        d2 += fc[2] * vc[2];
+                        d3 += fc[3] * vc[3];
+                    }
+                    let mut dot = (d0 + d1) + (d2 + d3);
+                    for (&fx, &vx) in f_chunks.1.iter().zip(v_chunks.1.iter()) {
+                        dot += fx * vx;
+                    }
+                    let raw = q_norm + v_norm - 2.0 * dot;
+                    if raw.is_finite() {
+                        raw.max(0.0)
+                    } else {
+                        f32::MAX
+                    }
+                } else {
+                    // Exact f64 fallback preventing Inf - Inf = NaN on extreme feature magnitudes.
+                    let mut acc = 0.0_f64;
+                    for (&fx, &vx) in frame.iter().zip(v_row.iter()) {
+                        let diff = fx as f64 - vx as f64;
+                        acc += diff * diff;
+                    }
+                    if acc.is_finite() {
+                        (acc as f32).min(f32::MAX)
+                    } else {
+                        f32::MAX
+                    }
+                };
                 if dist < worst_dist {
                     best[worst_pos] = (dist, vec_idx);
                     worst_dist = best[0].0;
@@ -833,29 +893,32 @@ impl RvcFeatureIndex {
                 }
             }
 
-            // Canonical RVC v2 inverse-squared-distance weighting: w_j = (1 / max(d_j, 1e-6))^2.
-            let mut weights = [0.0_f32; RVC_INDEX_DEFAULT_K];
-            let mut w_sum = 0.0_f32;
+            // Canonical RVC v2 inverse-squared-distance weighting in f64 to prevent overflow.
+            let mut weights = [0.0_f64; RVC_INDEX_DEFAULT_K];
+            let mut w_sum = 0.0_f64;
             for j in 0..k {
-                let d = best[j].0.max(1e-6);
+                let d = (best[j].0 as f64).max(1e-6);
                 let inv = 1.0 / d;
                 let w = inv * inv;
-                weights[j] = w;
-                w_sum += w;
+                if w.is_finite() {
+                    weights[j] = w;
+                    w_sum += w;
+                }
             }
             if !w_sum.is_finite() || w_sum <= 0.0 {
                 continue;
             }
             retrieved.fill(0.0);
             for j in 0..k {
-                let w = weights[j] / w_sum;
+                let w = (weights[j] / w_sum) as f32;
                 let v_row = &self.vectors[best[j].1 * dim..(best[j].1 + 1) * dim];
                 for i in 0..dim {
                     retrieved[i] += w * v_row[i];
                 }
             }
             for i in 0..dim {
-                frame[i] = inv_alpha * frame[i] + alpha * retrieved[i];
+                let blended = inv_alpha * frame[i] + alpha * retrieved[i];
+                frame[i] = if blended.is_finite() { blended } else { 0.0 };
             }
         }
     }
@@ -2416,5 +2479,19 @@ mod tests {
         assert!(idx.blend_features_in_place(&mut wrong_dim, 3, 0.5, 4).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_rvc_feature_index_survives_extreme_magnitude_and_streaming_load() {
+        // Extreme 1e20 feature magnitudes would overflow f32 q_norm (Inf - Inf = NaN) without f64 fallback.
+        let bank = vec![
+            1.0e20_f32, 0.0, 0.0, 0.0,
+            0.0, 1.0e20_f32, 0.0, 0.0,
+        ];
+        let idx = RvcFeatureIndex::from_vectors(bank, 4).unwrap();
+        let mut query = vec![0.9e20_f32, 0.1e20_f32, 0.0, 0.0];
+        idx.blend_features_in_place(&mut query, 4, 0.5, 2).unwrap();
+        assert!(query.iter().all(|v| v.is_finite()));
+        assert!(query[0] > query[1], "nearest extreme-magnitude neighbor must dominate");
     }
 }

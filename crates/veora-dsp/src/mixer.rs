@@ -727,6 +727,7 @@ pub fn generate_studio_harmony_stem(
     } else {
         Vec::new()
     };
+    drop(pitch_track);
 
     let mut shifter_a = LivePitchShifter::new(sr);
     let mut shifter_b = LivePitchShifter::new(sr);

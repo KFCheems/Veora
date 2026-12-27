@@ -2813,6 +2813,10 @@ where
         &mix_params,
     )?;
     drop(harmony_buf);
+    drop(orig_aligned);
+    drop(conv_aligned);
+    drop(dry_aligned);
+    drop(back_aligned);
     let master_qc = normalize_master_lufs_true_peak(
         &mut master_buf,
         mix_params.master_target_lufs,
