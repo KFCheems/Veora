@@ -579,6 +579,17 @@ export interface RejectionBreakdown {
   near_duplicate?: number;
 }
 
+export interface SpeakerClusterSummary {
+  cluster_id: number;
+  slice_count: number;
+  total_duration_sec: number;
+  mean_snr_db: number;
+  mean_intra_similarity: number;
+  representative_source: string;
+  representative_start_sec: number;
+  selected: boolean;
+}
+
 export interface CurationConfig {
   min_slice_sec: number;
   max_slice_sec: number;
@@ -590,6 +601,7 @@ export interface CurationConfig {
   dereverb_lead: boolean;
   deduplicate_slices?: boolean;
   dedup_similarity_threshold?: number;
+  target_speaker_cluster?: number | null;
 }
 
 export interface CuratedSliceMeta {
@@ -602,6 +614,7 @@ export interface CuratedSliceMeta {
   voiced_ratio: number;
   peak_dbfs: number;
   speaker_similarity: number;
+  speaker_cluster_id?: number | null;
   accepted: boolean;
   reject_reason: SliceRejectReason | null;
 }
@@ -616,6 +629,8 @@ export interface CurationReport {
   rejection_breakdown: RejectionBreakdown;
   mean_snr_db: number;
   mean_speaker_similarity: number;
+  selected_cluster_id?: number;
+  speaker_clusters?: SpeakerClusterSummary[];
   warnings: string[];
   slices: CuratedSliceMeta[];
 }

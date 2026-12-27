@@ -37,12 +37,28 @@ pub struct RejectionBreakdown {
     pub near_duplicate: usize,
 }
 
+/// Maximum number of dominant speaker clusters discovered in multi-speaker curation.
+pub const MAX_DISCOVERED_SPEAKER_CLUSTERS: usize = 4;
+
 fn default_deduplicate_slices() -> bool {
     true
 }
 
 fn default_dedup_similarity_threshold() -> f32 {
     0.96
+}
+
+/// Summary of a discovered speaker voiceprint cluster in multi-speaker audio feeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerClusterSummary {
+    pub cluster_id: usize,
+    pub slice_count: usize,
+    pub total_duration_sec: f32,
+    pub mean_snr_db: f32,
+    pub mean_intra_similarity: f32,
+    pub representative_source: String,
+    pub representative_start_sec: f32,
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +68,7 @@ pub struct CurationConfig {
     pub min_snr_db: f32,
     pub min_voiced_ratio: f32,
     pub max_peak_dbfs: f32,
-    /// Minimum cosine similarity (`0.0..=1.0`) to the dominant speaker medoid cluster.
+    /// Minimum cosine similarity (`0.0..=1.0`) to the selected speaker medoid cluster.
     pub min_speaker_similarity: f32,
     pub separate_vocals: bool,
     pub dereverb_lead: bool,
@@ -63,6 +79,10 @@ pub struct CurationConfig {
     /// Similarity threshold (`0.85..=0.999`) for near-duplicate slice pruning.
     #[serde(default = "default_dedup_similarity_threshold")]
     pub dedup_similarity_threshold: f32,
+    /// Optional target speaker cluster index (`0` = dominant speaker, `1..3` = secondary speakers).
+    /// When `None`, automatically selects dominant cluster `0`.
+    #[serde(default)]
+    pub target_speaker_cluster: Option<usize>,
 }
 
 impl Default for CurationConfig {
@@ -78,6 +98,7 @@ impl Default for CurationConfig {
             dereverb_lead: false,
             deduplicate_slices: default_deduplicate_slices(),
             dedup_similarity_threshold: default_dedup_similarity_threshold(),
+            target_speaker_cluster: None,
         }
     }
 }
@@ -93,6 +114,8 @@ pub struct CuratedSliceMeta {
     pub voiced_ratio: f32,
     pub peak_dbfs: f32,
     pub speaker_similarity: f32,
+    #[serde(default)]
+    pub speaker_cluster_id: Option<usize>,
     pub accepted: bool,
     pub reject_reason: Option<SliceRejectReason>,
 }
@@ -108,6 +131,10 @@ pub struct CurationReport {
     pub rejection_breakdown: RejectionBreakdown,
     pub mean_snr_db: f32,
     pub mean_speaker_similarity: f32,
+    #[serde(default)]
+    pub selected_cluster_id: usize,
+    #[serde(default)]
+    pub speaker_clusters: Vec<SpeakerClusterSummary>,
     pub warnings: Vec<String>,
     pub slices: Vec<CuratedSliceMeta>,
 }
@@ -547,6 +574,7 @@ pub fn curate_speaker_slices(
                         voiced_ratio: 0.0,
                         peak_dbfs: -120.0,
                         speaker_similarity: 0.0,
+                        speaker_cluster_id: None,
                         accepted: false,
                         reject_reason: Some(SliceRejectReason::TooShort),
                     },
@@ -586,6 +614,7 @@ pub fn curate_speaker_slices(
                         voiced_ratio,
                         peak_dbfs,
                         speaker_similarity: 0.0,
+                        speaker_cluster_id: None,
                         accepted: false,
                         reject_reason: Some(reason),
                     },
@@ -611,6 +640,7 @@ pub fn curate_speaker_slices(
                         voiced_ratio,
                         peak_dbfs,
                         speaker_similarity: 1.0,
+                        speaker_cluster_id: None,
                         accepted: true,
                         reject_reason: None,
                     },
@@ -683,73 +713,213 @@ pub fn curate_speaker_slices(
         candidates.extend(batch.candidates);
     }
 
-    // Medoid-seeded dominant-speaker cosine clustering across all hygiene-passing candidates.
+    // Multi-speaker greedy medoid-peeling cosine clustering across all hygiene-passing candidates.
     let valid_indices: Vec<usize> = candidates
         .iter()
         .enumerate()
         .filter_map(|(i, c)| c.embedding.as_ref().map(|_| i))
         .collect();
 
-    if valid_indices.len() >= 2 {
+    let min_sim_thresh = if cfg.min_speaker_similarity.is_finite() {
+        cfg.min_speaker_similarity.clamp(0.0, 1.0)
+    } else {
+        0.72
+    };
+
+    let mut selected_cluster_id = 0usize;
+    let mut speaker_clusters: Vec<SpeakerClusterSummary> = Vec::new();
+
+    if valid_indices.len() == 1 {
+        let idx = valid_indices[0];
+        candidates[idx].meta.speaker_cluster_id = Some(0);
+        speaker_clusters.push(SpeakerClusterSummary {
+            cluster_id: 0,
+            slice_count: 1,
+            total_duration_sec: candidates[idx].meta.duration_sec,
+            mean_snr_db: candidates[idx].meta.snr_db,
+            mean_intra_similarity: 1.0,
+            representative_source: candidates[idx].meta.source_label.clone(),
+            representative_start_sec: candidates[idx].meta.start_sec,
+            selected: true,
+        });
+        if let Some(req_id) = cfg.target_speaker_cluster {
+            if req_id > 0 {
+                warnings.push(format!(
+                    "Requested target_speaker_cluster #{req_id} exceeds discovered clusters (1); falling back to dominant cluster #0."
+                ));
+            }
+        }
+    } else if valid_indices.len() >= 2 {
         let dim = candidates[valid_indices[0]]
             .embedding
             .as_ref()
             .map_or(CEPSTRAL_BINS + 3, Vec::len);
 
-        // 1. Find highest-density medoid (weighted by positive pairwise cosine affinity).
-        let mut best_medoid = valid_indices[0];
-        let mut best_affinity = f32::NEG_INFINITY;
+        struct RawCluster {
+            medoid_idx: usize,
+            centroid: Vec<f32>,
+            total_dur: f32,
+            slice_count: usize,
+        }
+
+        let mut unassigned = valid_indices.clone();
+        let mut raw_clusters: Vec<RawCluster> = Vec::new();
+
+        while !unassigned.is_empty() && raw_clusters.len() < MAX_DISCOVERED_SPEAKER_CLUSTERS {
+            // 1. Find highest-density medoid among remaining unassigned candidates.
+            let mut best_medoid = unassigned[0];
+            let mut best_affinity = f32::NEG_INFINITY;
+            for &i in &unassigned {
+                let ei = candidates[i].embedding.as_ref().unwrap();
+                let mut aff = 0.0_f32;
+                for &j in &unassigned {
+                    if i == j {
+                        continue;
+                    }
+                    let ej = candidates[j].embedding.as_ref().unwrap();
+                    let s = cosine_sim(ei, ej);
+                    if s > 0.55 {
+                        aff += s * candidates[j].meta.duration_sec;
+                    }
+                }
+                if aff > best_affinity {
+                    best_affinity = aff;
+                    best_medoid = i;
+                }
+            }
+
+            // 2. Refine centroid over unassigned inliers (2 iterations) to resist outlier contamination.
+            let mut centroid = candidates[best_medoid].embedding.clone().unwrap();
+            for _ in 0..2 {
+                let mut acc = vec![0.0_f32; dim];
+                let mut w_sum = 0.0_f32;
+                for &i in &unassigned {
+                    let ei = candidates[i].embedding.as_ref().unwrap();
+                    let s = cosine_sim(ei, &centroid);
+                    if s >= min_sim_thresh {
+                        let w = s * candidates[i].meta.duration_sec;
+                        for (a, &v) in acc.iter_mut().zip(ei.iter()) {
+                            *a += v * w;
+                        }
+                        w_sum += w;
+                    }
+                }
+                if w_sum > 1.0e-5 {
+                    let norm = acc.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                    if norm > 1.0e-6 {
+                        for v in &mut acc {
+                            *v /= norm;
+                        }
+                        centroid = acc;
+                    }
+                }
+            }
+
+            // Peel inliers belonging to this cluster (always include medoid to guarantee progress).
+            let mut members_dur = 0.0_f32;
+            let mut members_count = 0usize;
+            let mut next_unassigned = Vec::with_capacity(unassigned.len());
+            for &i in &unassigned {
+                let sim = cosine_sim(candidates[i].embedding.as_ref().unwrap(), &centroid);
+                if i == best_medoid || sim >= min_sim_thresh {
+                    members_dur += candidates[i].meta.duration_sec;
+                    members_count += 1;
+                } else {
+                    next_unassigned.push(i);
+                }
+            }
+
+            raw_clusters.push(RawCluster {
+                medoid_idx: best_medoid,
+                centroid,
+                total_dur: members_dur,
+                slice_count: members_count,
+            });
+            unassigned = next_unassigned;
+        }
+
+        // Order clusters deterministically so Cluster #0 is always the dominant speaker by duration.
+        raw_clusters.sort_by(|a, b| {
+            b.total_dur
+                .total_cmp(&a.total_dur)
+                .then_with(|| b.slice_count.cmp(&a.slice_count))
+                .then_with(|| a.medoid_idx.cmp(&b.medoid_idx))
+        });
+
+        // Assign each valid candidate to its closest discovered cluster centroid.
+        let k_count = raw_clusters.len();
+        let mut cluster_slice_counts = vec![0usize; k_count];
+        let mut cluster_dur_sums = vec![0.0_f32; k_count];
+        let mut cluster_snr_sums = vec![0.0_f32; k_count];
+        let mut cluster_sim_sums = vec![0.0_f32; k_count];
+
         for &i in &valid_indices {
             let ei = candidates[i].embedding.as_ref().unwrap();
-            let mut aff = 0.0_f32;
-            for &j in &valid_indices {
-                if i == j {
-                    continue;
-                }
-                let ej = candidates[j].embedding.as_ref().unwrap();
-                let s = cosine_sim(ei, ej);
-                if s > 0.55 {
-                    aff += s * candidates[j].meta.duration_sec;
+            let mut best_c = 0usize;
+            let mut best_s = f32::NEG_INFINITY;
+            for (cid, rc) in raw_clusters.iter().enumerate() {
+                let s = cosine_sim(ei, &rc.centroid);
+                if s > best_s {
+                    best_s = s;
+                    best_c = cid;
                 }
             }
-            if aff > best_affinity {
-                best_affinity = aff;
-                best_medoid = i;
-            }
-        }
-
-        // 2. Refine centroid over inliers (2 iterations) to resist outlier contamination.
-        let mut centroid = candidates[best_medoid].embedding.clone().unwrap();
-        for _ in 0..2 {
-            let mut acc = vec![0.0_f32; dim];
-            let mut w_sum = 0.0_f32;
-            for &i in &valid_indices {
-                let ei = candidates[i].embedding.as_ref().unwrap();
-                let s = cosine_sim(ei, &centroid);
-                if s >= cfg.min_speaker_similarity {
-                    let w = s * candidates[i].meta.duration_sec;
-                    for (a, &v) in acc.iter_mut().zip(ei.iter()) {
-                        *a += v * w;
-                    }
-                    w_sum += w;
-                }
-            }
-            if w_sum > 1.0e-5 {
-                let norm = acc.iter().map(|&v| v * v).sum::<f32>().sqrt();
-                if norm > 1.0e-6 {
-                    for v in &mut acc {
-                        *v /= norm;
-                    }
-                    centroid = acc;
-                }
+            if best_s >= min_sim_thresh {
+                candidates[i].meta.speaker_cluster_id = Some(best_c);
+                cluster_slice_counts[best_c] += 1;
+                cluster_dur_sums[best_c] += candidates[i].meta.duration_sec;
+                cluster_snr_sums[best_c] += candidates[i].meta.snr_db;
+                cluster_sim_sums[best_c] += best_s.max(0.0);
             }
         }
 
-        // 3. Score every valid candidate against the purified dominant speaker centroid.
+        // Resolve requested target speaker cluster safely.
+        selected_cluster_id = match cfg.target_speaker_cluster {
+            Some(req_id) if req_id < k_count => req_id,
+            Some(req_id) => {
+                warnings.push(format!(
+                    "Requested target_speaker_cluster #{req_id} exceeds discovered clusters ({k_count}); falling back to dominant cluster #0."
+                ));
+                0
+            }
+            None => 0,
+        };
+
+        for (cid, rc) in raw_clusters.iter().enumerate() {
+            let cnt = cluster_slice_counts[cid];
+            let med = &candidates[rc.medoid_idx].meta;
+            speaker_clusters.push(SpeakerClusterSummary {
+                cluster_id: cid,
+                slice_count: cnt,
+                total_duration_sec: cluster_dur_sums[cid],
+                mean_snr_db: if cnt > 0 {
+                    cluster_snr_sums[cid] / cnt as f32
+                } else {
+                    0.0
+                },
+                mean_intra_similarity: if cnt > 0 {
+                    cluster_sim_sums[cid] / cnt as f32
+                } else {
+                    0.0
+                },
+                representative_source: med.source_label.clone(),
+                representative_start_sec: med.start_sec,
+                selected: cid == selected_cluster_id,
+            });
+        }
+
+        // 3. Score every valid candidate against the selected speaker centroid.
+        let target_centroid = &raw_clusters[selected_cluster_id].centroid;
         for &i in &valid_indices {
-            let sim = cosine_sim(candidates[i].embedding.as_ref().unwrap(), &centroid).max(0.0);
+            let ei = candidates[i].embedding.as_ref().unwrap();
+            let sim = cosine_sim(ei, target_centroid).max(0.0);
             candidates[i].meta.speaker_similarity = sim;
-            if sim < cfg.min_speaker_similarity {
+            let belongs_elsewhere = k_count >= 2
+                && candidates[i]
+                    .meta
+                    .speaker_cluster_id
+                    .is_some_and(|cid| cid != selected_cluster_id);
+            if sim < min_sim_thresh || belongs_elsewhere {
                 candidates[i].meta.accepted = false;
                 candidates[i].meta.reject_reason = Some(SliceRejectReason::OffSpeakerOutlier);
                 candidates[i].buffer = None;
@@ -860,6 +1030,8 @@ pub fn curate_speaker_slices(
         } else {
             0.0
         },
+        selected_cluster_id,
+        speaker_clusters,
         warnings,
         slices: all_metas,
     };
@@ -1069,5 +1241,79 @@ mod tests {
         assert!(!is_near_duplicate(-2.0, &emb, &valid_tf, 2.0, &emb, &valid_tf, 0.96));
         assert!(!is_near_duplicate(2.0, &emb, &nan_zcr_tf, 2.0, &emb, &valid_tf, 0.96));
         assert!(!is_near_duplicate(2.0, &emb, &silent_tf, 2.0, &emb, &silent_tf, 0.96));
+    }
+
+    #[test]
+    fn multi_speaker_cluster_selector_discovers_two_speakers_and_switches_target_cleanly() {
+        let sr = 48_000;
+        let bass_harm = [(1.0, 1.0), (2.0, 0.45), (3.0, 0.20), (4.0, 0.08), (5.0, 0.03)];
+        let soprano_harm = [(1.0, 0.55), (2.0, 1.0), (3.0, 0.85), (4.0, 0.70), (5.0, 0.50)];
+
+        // 4 distinct slices of Speaker A (deep bass ~120..145 Hz) + 3 distinct slices of Speaker B (bright soprano ~440..510 Hz)
+        let sources = vec![
+            ("speaker_a_1.wav".into(), synth_speaker_clip(sr, 2.1, 120.0, &bass_harm, 0.24)),
+            ("speaker_a_2.wav".into(), synth_speaker_clip(sr, 2.2, 130.0, &bass_harm, 0.24)),
+            ("speaker_a_3.wav".into(), synth_speaker_clip(sr, 2.0, 138.0, &bass_harm, 0.24)),
+            ("speaker_a_4.wav".into(), synth_speaker_clip(sr, 2.3, 145.0, &bass_harm, 0.24)),
+            ("speaker_b_1.wav".into(), synth_speaker_clip(sr, 2.1, 440.0, &soprano_harm, 0.24)),
+            ("speaker_b_2.wav".into(), synth_speaker_clip(sr, 2.0, 475.0, &soprano_harm, 0.24)),
+            ("speaker_b_3.wav".into(), synth_speaker_clip(sr, 2.2, 510.0, &soprano_harm, 0.24)),
+        ];
+
+        let cfg_dom = CurationConfig {
+            min_speaker_similarity: 0.78,
+            deduplicate_slices: false,
+            target_speaker_cluster: None,
+            ..Default::default()
+        };
+        let (acc_0, rep_0) = curate_speaker_slices(&sources, &cfg_dom).unwrap();
+        assert!(
+            rep_0.speaker_clusters.len() >= 2,
+            "expected >=2 discovered speaker clusters, got {:?}",
+            rep_0.speaker_clusters
+        );
+        assert_eq!(rep_0.selected_cluster_id, 0);
+        assert!(
+            acc_0.iter().all(|(m, _)| m.source_label.starts_with("speaker_a_")),
+            "dominant cluster #0 should retain Speaker A: {:?}",
+            acc_0.iter().map(|(m, _)| &m.source_label).collect::<Vec<_>>()
+        );
+
+        let cfg_second = CurationConfig {
+            target_speaker_cluster: Some(1),
+            ..cfg_dom
+        };
+        let (acc_1, rep_1) = curate_speaker_slices(&sources, &cfg_second).unwrap();
+        assert_eq!(rep_1.selected_cluster_id, 1);
+        assert!(rep_1.speaker_clusters[1].selected);
+        assert!(!rep_1.speaker_clusters[0].selected);
+        assert!(
+            !acc_1.is_empty() && acc_1.iter().all(|(m, _)| m.source_label.starts_with("speaker_b_")),
+            "cluster #1 should retain Speaker B: {:?}",
+            acc_1.iter().map(|(m, _)| &m.source_label).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn red_team_out_of_range_speaker_cluster_falls_back_to_dominant_with_warning() {
+        let sr = 48_000;
+        let harm = [(1.0, 1.0), (2.0, 0.5), (3.0, 0.25)];
+        let sources = vec![
+            ("solo_1.wav".into(), synth_speaker_clip(sr, 2.0, 220.0, &harm, 0.24)),
+            ("solo_2.wav".into(), synth_speaker_clip(sr, 2.1, 235.0, &harm, 0.24)),
+        ];
+        let cfg = CurationConfig {
+            target_speaker_cluster: Some(99),
+            deduplicate_slices: false,
+            ..Default::default()
+        };
+        let (accepted, report) = curate_speaker_slices(&sources, &cfg).unwrap();
+        assert_eq!(report.selected_cluster_id, 0);
+        assert!(!accepted.is_empty());
+        assert!(
+            report.warnings.iter().any(|w| w.contains("target_speaker_cluster #99")),
+            "expected transparent fallback warning, got {:?}",
+            report.warnings
+        );
     }
 }

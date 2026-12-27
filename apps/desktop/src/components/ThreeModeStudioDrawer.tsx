@@ -4220,6 +4220,46 @@ export function ThreeModeStudioDrawer({
                     </span>
                   </div>
                 </div>
+                {curateOutcome.curation.speaker_clusters &&
+                  curateOutcome.curation.speaker_clusters.length >= 2 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "rgba(34,211,238,0.06)",
+                        border: "1px solid rgba(34,211,238,0.22)",
+                        fontSize: 10.5,
+                      }}
+                    >
+                      <span style={{ color: "#67e8f9", fontWeight: 600 }}>
+                        发现 {curateOutcome.curation.speaker_clusters.length} 个声纹簇（点击一键切换保留目标角色）：
+                      </span>
+                      {curateOutcome.curation.speaker_clusters.map((cl) => (
+                        <button
+                          key={cl.cluster_id}
+                          className={cl.selected ? "cta-cyan" : "tm-btn-ghost"}
+                          style={{ padding: "2px 8px", fontSize: 10 }}
+                          disabled={curateBusy}
+                          title={`代表来源: ${cl.representative_source} @ ${cl.representative_start_sec.toFixed(1)}s · 均值 SNR ${cl.mean_snr_db.toFixed(1)} dB · 簇内纯度 ${(cl.mean_intra_similarity * 100).toFixed(0)}%`}
+                          onClick={() => {
+                            const nextCfg = {
+                              ...curateCfg,
+                              target_speaker_cluster: cl.cluster_id,
+                            };
+                            setCurateCfg(nextCfg);
+                            void runCurateWithConfig(nextCfg);
+                          }}
+                        >
+                          #{cl.cluster_id} {cl.cluster_id === 0 ? "主说话人" : `说话人 ${cl.cluster_id + 1}`} ·{" "}
+                          {cl.slice_count}段 · {cl.total_duration_sec.toFixed(1)}s
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 <div className="meter-grid">
                   <div className="meter-box">
                     <div className="lbl">有效干声时长</div>

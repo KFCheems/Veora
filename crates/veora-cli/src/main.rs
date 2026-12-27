@@ -57,7 +57,7 @@ fn print_usage() {
 USAGE:
   veora direct (--song <audio> | --demo | --void) [OPTIONS]
   veora forge --input <vocal_or_song> --name <VoiceName> --output <voice.vvoice> [--separate]
-  veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [--separate] [--pre-dereverb|--dereverb] [--json] [OPTIONS]
+  veora curate --input <file_or_dir> [--input ...] --name <VoiceName> --output-dir <dir> [--separate] [--pre-dereverb|--dereverb] [--speaker-cluster <id>] [--json] [OPTIONS]
   veora curate-prune --manifest <curation_manifest.json> --exclude <slice.wav> [--exclude ...] [--json]
   veora hunt --prompt '<character + song request>' [--ref <15s_clip.wav>] [--online] [--json]
   veora vault (list | health [--no-sha256] | register --name <n> --model <p> | update --id <id> | remove --id <id>) [--json]
@@ -852,6 +852,9 @@ fn run_curate(args: &[String]) {
             cfg.dedup_similarity_threshold = v.clamp(0.85, 0.999);
         }
     }
+    if let Some(cid) = parse_arg(args, "--speaker-cluster").and_then(|s| s.parse::<usize>().ok()) {
+        cfg.target_speaker_cluster = Some(cid);
+    }
 
     if !as_json {
         println!(
@@ -898,6 +901,28 @@ fn run_curate(args: &[String]) {
         r.rejection_breakdown.off_speaker_outlier,
         r.rejection_breakdown.near_duplicate
     );
+    if r.speaker_clusters.len() > 1 {
+        let desc: Vec<String> = r
+            .speaker_clusters
+            .iter()
+            .map(|c| {
+                format!(
+                    "#{}({}{}段/{:.1}s/{})",
+                    c.cluster_id,
+                    if c.selected { "*" } else { "" },
+                    c.slice_count,
+                    c.total_duration_sec,
+                    c.representative_source
+                )
+            })
+            .collect();
+        println!(
+            "[Veora Curate] Discovered {} speaker clusters (selected #{}): {}",
+            r.speaker_clusters.len(),
+            r.selected_cluster_id,
+            desc.join(", ")
+        );
+    }
     if let Some(ref db) = outcome.pre_dereverb_backend {
         println!("  Pre-DeReverb: {db}");
     }

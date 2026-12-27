@@ -64,7 +64,7 @@ pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, Mus
 pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
 pub use purity::{
     curate_speaker_slices, CuratedSliceMeta, CurationConfig, CurationReport, RejectionBreakdown,
-    SliceRejectReason,
+    SliceRejectReason, SpeakerClusterSummary, MAX_DISCOVERED_SPEAKER_CLUSTERS,
 };
 pub use qc::{
     apply_local_dsp_patch, apply_local_dsp_patch_in_place, inspect_vocal_quality,

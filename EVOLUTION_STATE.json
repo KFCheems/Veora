@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 62,
+  "round_count": 63,
   "last_mode": "feature_evolution",
-  "next_mode": "feature_evolution",
-  "last_updated_utc": "2026-12-27T20:55:00Z",
+  "next_mode": "red_team_prune",
+  "last_updated_utc": "2026-12-27T21:15:00Z",
   "baseline": {
-    "workspace_tests_passed": 158,
+    "workspace_tests_passed": 160,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 745,
+    "desktop_vite_build_ms": 734,
     "duet_214s_stereo_ms": 820,
     "duet_214s_stereo_max_rss_kb": 288900,
     "archive_zip32_102mb_ms": 60,
@@ -90,6 +90,7 @@
     "R59: Mode 3 Autonomous One-Click Duet Pipeline (added AutonomousDuetRequest, AutonomousDuetOutcome, execute_autonomous_duet & execute_autonomous_duet_with_progress in veora-core::hunter chaining single-song separation -> dual-character L1/L2/L3 Voice Hunter Waterfall & auto/explicit transpose -> phrase-routed duet composition -> BS.1770-4 FLAC24/WAV24 master remix with unified progress streaming and StrictStudio fail-closed integrity; upgraded CLI `veora duet --song --char-a --char-b`, added Tauri `execute_autonomous_duet_cmd` IPC & Desktop Mode 3 Duet Studio one-click single-song toggle; 153/153 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 777ms)",
     "R60: Red-Team & Prune (fixed IEEE-754 f32::NAN.min/max=1.0 ratio trap in purity::is_near_duplicate requiring finite positive durations & finite mean_zcr + added red_team_is_near_duplicate_rejects_nan_durations_and_silent_slices test; hardened hunter::execute_autonomous_duet_with_progress against control-char/NUL injection in character names; verified 0 TODO/FIXME/unimplemented across Rust+Python, 154/154 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 736ms, and real-audio release benchmarks: 214s inspect-qc 390ms / 128.2 MB RSS, 214s duet 820ms / 288.9 MB RSS, 1637.6s 14-file raw curate with smart dedup 2.18s pruning 5 real duplicate chorus slices)",
     "R61: Mode 1/3 Reference Track Tone & Spectral Balance Matcher (added SpectralBandDelta, SpectralMatchReport, SPECTRAL_MATCH_BANDS_HZ, SPECTRAL_MATCH_MAX_GAIN_DB=4.0 & match_spectral_balance_in_place in veora-dsp::mixer using 4096-pt Hann STFT active-frame 1/3-octave smoothed 9-band profile, mean-centered 3-tap smoothed deltas clamped to ±4.0 dB & zero-extra-buffer in-place f64 RBJ minimum-phase LowShelf/Peak/HighShelf biquad mastering EQ before BS.1770-4 LUFS/4x True-Peak normalization; wired optional reference_match_path & reference_match_strength into MasterExportRequest/Result & VocalBackingRemixRequest/Result with backward-compatible serde defaults, CLI `veora master`/`veora remix --ref-tone --ref-strength`, and Desktop Mode 1 Remix UI; 156/156 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 733ms)",
-    "R62: Mode 1/3 Vocal Timing & Phrase Micro-Alignment (added PhraseTimingShift, PhraseAlignmentReport, PHRASE_MICRO_ALIGN_HARD_CAP_MS=40.0 & micro_align_vocal_phrases_in_place in veora-dsp::alignment combining direct GCC-PHAT with singer/pitch-invariant 1 kHz onset-envelope cross-correlation fallback across breath-bounded phrases, clamped to ±40 ms and applied via 35 ms Hann-ramped Catmull-Rom cubic Hermite interpolation using single-channel scratch RAM; wired optional timing_reference_vocal_path & timing_max_shift_ms into VocalBackingRemixRequest/Result with backward-compatible serde defaults, CLI `veora remix --align-ref-vocal --align-max-ms`, and Desktop Mode 1 Remix UI; 158/158 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 745ms)"
+    "R62: Mode 1/3 Vocal Timing & Phrase Micro-Alignment (added PhraseTimingShift, PhraseAlignmentReport, PHRASE_MICRO_ALIGN_HARD_CAP_MS=40.0 & micro_align_vocal_phrases_in_place in veora-dsp::alignment combining direct GCC-PHAT with singer/pitch-invariant 1 kHz onset-envelope cross-correlation fallback across breath-bounded phrases, clamped to ±40 ms and applied via 35 ms Hann-ramped Catmull-Rom cubic Hermite interpolation using single-channel scratch RAM; wired optional timing_reference_vocal_path & timing_max_shift_ms into VocalBackingRemixRequest/Result with backward-compatible serde defaults, CLI `veora remix --align-ref-vocal --align-max-ms`, and Desktop Mode 1 Remix UI; 158/158 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 745ms)",
+    "R63: Mode 2/3 Multi-Speaker Cluster Selector (added MAX_DISCOVERED_SPEAKER_CLUSTERS=4, SpeakerClusterSummary, CurationConfig::target_speaker_cluster, CuratedSliceMeta::speaker_cluster_id & CurationReport::{selected_cluster_id, speaker_clusters} with greedy medoid-peeling Top-K speaker discovery in veora-dsp::purity preserving dominant Cluster #0 default and safe fallback warning for out-of-range cluster IDs; wired CLI `veora curate --speaker-cluster <id>` + multi-cluster summary output and Desktop Mode 2 clickable cluster switcher chips calling runCurateWithConfig; 160/160 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 734ms)"
   ]
 }
