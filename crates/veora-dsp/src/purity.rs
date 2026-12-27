@@ -23,6 +23,7 @@ pub enum SliceRejectReason {
     LowVoicing,
     HardClipped,
     OffSpeakerOutlier,
+    NearDuplicate,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -32,6 +33,16 @@ pub struct RejectionBreakdown {
     pub low_voicing: usize,
     pub hard_clipped: usize,
     pub off_speaker_outlier: usize,
+    #[serde(default)]
+    pub near_duplicate: usize,
+}
+
+fn default_deduplicate_slices() -> bool {
+    true
+}
+
+fn default_dedup_similarity_threshold() -> f32 {
+    0.96
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +56,13 @@ pub struct CurationConfig {
     pub min_speaker_similarity: f32,
     pub separate_vocals: bool,
     pub dereverb_lead: bool,
+    /// When true, prune near-duplicate slices (e.g. repeated choruses or duplicate uploads)
+    /// while keeping the highest-purity/highest-SNR take.
+    #[serde(default = "default_deduplicate_slices")]
+    pub deduplicate_slices: bool,
+    /// Similarity threshold (`0.85..=0.999`) for near-duplicate slice pruning.
+    #[serde(default = "default_dedup_similarity_threshold")]
+    pub dedup_similarity_threshold: f32,
 }
 
 impl Default for CurationConfig {
@@ -58,6 +76,8 @@ impl Default for CurationConfig {
             min_speaker_similarity: 0.72,
             separate_vocals: false,
             dereverb_lead: false,
+            deduplicate_slices: default_deduplicate_slices(),
+            dedup_similarity_threshold: default_dedup_similarity_threshold(),
         }
     }
 }
@@ -295,6 +315,154 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
     dot.clamp(-1.0, 1.0)
 }
 
+const DEDUP_BINS: usize = 32;
+
+/// Compact, gain-invariant temporal fingerprint for near-duplicate vocal slice detection.
+/// Uses fixed stack arrays (`~260 bytes`) so deduplication adds negligible memory overhead.
+#[derive(Debug, Clone, Copy)]
+struct TemporalFingerprint {
+    rms_env: [f32; DEDUP_BINS],
+    zcr_env: [f32; DEDUP_BINS],
+    mean_zcr: f32,
+}
+
+fn build_temporal_fingerprint(slice: &AudioBuffer) -> TemporalFingerprint {
+    let mut rms_env = [0.0_f32; DEDUP_BINS];
+    let mut zcr_env = [0.0_f32; DEDUP_BINS];
+    let frames = slice.num_frames();
+    let ch_count = slice.channels.len();
+    if frames == 0 || ch_count == 0 {
+        return TemporalFingerprint {
+            rms_env,
+            zcr_env,
+            mean_zcr: 0.0,
+        };
+    }
+    let inv_ch = 1.0_f32 / ch_count as f32;
+    let mut zcr_sum = 0.0_f32;
+
+    for b in 0..DEDUP_BINS {
+        let start = (b * frames) / DEDUP_BINS;
+        let end = ((b + 1) * frames) / DEDUP_BINS;
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        let mut sum_sq = 0.0_f64;
+        let mut prev = 0.0_f32;
+        let mut has_prev = false;
+        let mut crossings = 0usize;
+        for i in start..end {
+            let mut m = 0.0_f32;
+            for ch in &slice.channels {
+                let v = ch[i];
+                if v.is_finite() {
+                    m += v;
+                }
+            }
+            m *= inv_ch;
+            sum_sq += (m as f64) * (m as f64);
+            if has_prev && ((prev >= 0.0 && m < 0.0) || (prev < 0.0 && m >= 0.0)) {
+                crossings += 1;
+            }
+            prev = m;
+            has_prev = true;
+        }
+        rms_env[b] = (sum_sq / len as f64).sqrt() as f32;
+        let z = if len > 1 {
+            crossings as f32 / (len - 1) as f32
+        } else {
+            0.0
+        };
+        zcr_env[b] = z;
+        zcr_sum += z;
+    }
+
+    let mean_zcr = zcr_sum / DEDUP_BINS as f32;
+    let normalize = |arr: &mut [f32; DEDUP_BINS]| {
+        let norm = arr.iter().map(|&v| v * v).sum::<f32>().sqrt();
+        if norm > 1.0e-6 {
+            for v in arr.iter_mut() {
+                *v /= norm;
+            }
+        }
+    };
+    normalize(&mut rms_env);
+    normalize(&mut zcr_env);
+
+    TemporalFingerprint {
+        rms_env,
+        zcr_env,
+        mean_zcr,
+    }
+}
+
+/// Shift-tolerant (`-1, 0, +1` bin) cosine similarity between two temporal envelopes.
+fn shift_tolerant_cosine(a: &[f32; DEDUP_BINS], b: &[f32; DEDUP_BINS]) -> f32 {
+    let mut best = -1.0_f32;
+    for shift in -1isize..=1isize {
+        let (a_start, b_start, len) = if shift < 0 {
+            let s = (-shift) as usize;
+            (0usize, s, DEDUP_BINS - s)
+        } else {
+            let s = shift as usize;
+            (s, 0usize, DEDUP_BINS - s)
+        };
+        let mut dot = 0.0_f32;
+        let mut na = 0.0_f32;
+        let mut nb = 0.0_f32;
+        for k in 0..len {
+            let va = a[a_start + k];
+            let vb = b[b_start + k];
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        let denom = (na * nb).sqrt();
+        if denom > 1.0e-6 {
+            best = best.max((dot / denom).clamp(-1.0, 1.0));
+        }
+    }
+    best
+}
+
+fn is_near_duplicate(
+    a_dur: f32,
+    a_emb: &[f32],
+    a_tf: &TemporalFingerprint,
+    b_dur: f32,
+    b_emb: &[f32],
+    b_tf: &TemporalFingerprint,
+    threshold: f32,
+) -> bool {
+    let thresh = if threshold.is_finite() {
+        threshold.clamp(0.85, 0.999)
+    } else {
+        default_dedup_similarity_threshold()
+    };
+    let max_dur = a_dur.max(b_dur);
+    if !max_dur.is_finite() || max_dur <= 1.0e-6 {
+        return false;
+    }
+    let dur_ratio = a_dur.min(b_dur) / max_dur;
+    if dur_ratio < 0.88 {
+        return false;
+    }
+    if a_tf.mean_zcr > 1.0e-4 && b_tf.mean_zcr > 1.0e-4 {
+        let zcr_ratio = a_tf.mean_zcr.min(b_tf.mean_zcr) / a_tf.mean_zcr.max(b_tf.mean_zcr);
+        if zcr_ratio < 0.97 {
+            return false;
+        }
+    }
+    if cosine_sim(a_emb, b_emb) < thresh {
+        return false;
+    }
+    if shift_tolerant_cosine(&a_tf.rms_env, &b_tf.rms_env) < thresh {
+        return false;
+    }
+    shift_tolerant_cosine(&a_tf.zcr_env, &b_tf.zcr_env) >= thresh
+}
+
 /// Curate one or more raw audio inputs into purified single-speaker vocal slices.
 pub fn curate_speaker_slices(
     sources: &[(String, AudioBuffer)],
@@ -322,6 +490,7 @@ pub fn curate_speaker_slices(
         meta: CuratedSliceMeta,
         buffer: Option<AudioBuffer>,
         embedding: Option<Vec<f32>>,
+        temporal_fp: Option<TemporalFingerprint>,
     }
 
     struct SourceCurationBatch {
@@ -381,6 +550,7 @@ pub fn curate_speaker_slices(
                     },
                     buffer: None,
                     embedding: None,
+                    temporal_fp: None,
                 });
                 continue;
             }
@@ -419,9 +589,15 @@ pub fn curate_speaker_slices(
                     },
                     buffer: None,
                     embedding: None,
+                    temporal_fp: None,
                 });
             } else {
                 let emb = build_speaker_embedding(&slice_buf);
+                let temporal_fp = if cfg.deduplicate_slices {
+                    Some(build_temporal_fingerprint(&slice_buf))
+                } else {
+                    None
+                };
                 local_candidates.push(Candidate {
                     meta: CuratedSliceMeta {
                         id: 0,
@@ -438,6 +614,7 @@ pub fn curate_speaker_slices(
                     },
                     buffer: Some(slice_buf),
                     embedding: Some(emb),
+                    temporal_fp,
                 });
             }
         }
@@ -500,6 +677,7 @@ pub fn curate_speaker_slices(
         breakdown.low_voicing += batch.breakdown.low_voicing;
         breakdown.hard_clipped += batch.breakdown.hard_clipped;
         breakdown.off_speaker_outlier += batch.breakdown.off_speaker_outlier;
+        breakdown.near_duplicate += batch.breakdown.near_duplicate;
         candidates.extend(batch.candidates);
     }
 
@@ -574,6 +752,62 @@ pub fn curate_speaker_slices(
                 candidates[i].meta.reject_reason = Some(SliceRejectReason::OffSpeakerOutlier);
                 candidates[i].buffer = None;
                 breakdown.off_speaker_outlier += 1;
+            }
+        }
+    }
+
+    // 4. Optional near-duplicate slice pruning (keeps highest speaker purity & SNR take).
+    if cfg.deduplicate_slices {
+        let mut accepted_order: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                if c.meta.accepted && c.embedding.is_some() && c.temporal_fp.is_some() {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if accepted_order.len() >= 2 {
+            accepted_order.sort_by(|&a, &b| {
+                let ma = &candidates[a].meta;
+                let mb = &candidates[b].meta;
+                mb.speaker_similarity
+                    .total_cmp(&ma.speaker_similarity)
+                    .then_with(|| mb.snr_db.total_cmp(&ma.snr_db))
+                    .then_with(|| mb.duration_sec.total_cmp(&ma.duration_sec))
+                    .then_with(|| a.cmp(&b))
+            });
+
+            let mut kept: Vec<usize> = Vec::with_capacity(accepted_order.len());
+            for idx in accepted_order {
+                let dup = {
+                    let cand = &candidates[idx];
+                    let cand_emb = cand.embedding.as_ref().unwrap();
+                    let cand_tf = cand.temporal_fp.as_ref().unwrap();
+                    kept.iter().any(|&k| {
+                        let ref_c = &candidates[k];
+                        is_near_duplicate(
+                            cand.meta.duration_sec,
+                            cand_emb,
+                            cand_tf,
+                            ref_c.meta.duration_sec,
+                            ref_c.embedding.as_ref().unwrap(),
+                            ref_c.temporal_fp.as_ref().unwrap(),
+                            cfg.dedup_similarity_threshold,
+                        )
+                    })
+                };
+                if dup {
+                    candidates[idx].meta.accepted = false;
+                    candidates[idx].meta.reject_reason = Some(SliceRejectReason::NearDuplicate);
+                    candidates[idx].buffer = None;
+                    breakdown.near_duplicate += 1;
+                } else {
+                    kept.push(idx);
+                }
             }
         }
     }
@@ -719,6 +953,89 @@ mod tests {
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0].0.source_label, "clean.wav");
         assert_eq!(report.rejection_breakdown.hard_clipped, 1);
+        assert!(report.mean_snr_db.is_finite());
+        assert!(report.mean_speaker_similarity.is_finite());
+    }
+
+    fn synth_phrase_clip(sr: u32, sec: f32, f0_start: f32, f0_end: f32, env_hz: f32, amp: f32) -> AudioBuffer {
+        let n = (sr as f32 * sec) as usize;
+        let mut phase = 0.0_f32;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let frac = t / sec.max(1e-6);
+                let f0 = f0_start + (f0_end - f0_start) * frac;
+                phase += 2.0 * PI * f0 / sr as f32;
+                let env = 0.55 + 0.45 * (2.0 * PI * env_hz * t).sin();
+                amp * env * (0.60 * phase.sin() + 0.30 * (2.0 * phase).sin() + 0.15 * (3.0 * phase).sin())
+            })
+            .collect();
+        AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap()
+    }
+
+    #[test]
+    fn near_duplicate_pruner_drops_repeated_chorus_and_keeps_distinct_phrases() {
+        let sr = 48_000u32;
+        let chorus_a = synth_phrase_clip(sr, 2.4, 330.0, 440.0, 1.5, 0.28);
+        // Same repeated chorus re-uploaded with -3 dB gain shift
+        let chorus_b = synth_phrase_clip(sr, 2.4, 330.0, 440.0, 1.5, 0.20);
+        // Distinct verse phrase by the same speaker (different melody & syllable rhythm)
+        let verse = synth_phrase_clip(sr, 2.4, 392.0, 293.66, 3.2, 0.26);
+
+        let sources = vec![
+            ("chorus_take1.wav".into(), chorus_a),
+            ("chorus_take2.wav".into(), chorus_b),
+            ("verse_take1.wav".into(), verse),
+        ];
+
+        let cfg = CurationConfig {
+            min_speaker_similarity: 0.70,
+            deduplicate_slices: true,
+            dedup_similarity_threshold: 0.96,
+            ..Default::default()
+        };
+        let (accepted, report) = curate_speaker_slices(&sources, &cfg).unwrap();
+        assert_eq!(
+            accepted.len(),
+            2,
+            "expected 1 chorus + 1 verse after deduplication, got {:?}",
+            report.slices
+        );
+        assert_eq!(report.rejection_breakdown.near_duplicate, 1);
+        assert!(accepted.iter().any(|(m, _)| m.source_label == "verse_take1.wav"));
+
+        // Disabling deduplication retains all 3 takes.
+        let no_dedup_cfg = CurationConfig {
+            deduplicate_slices: false,
+            ..cfg
+        };
+        let (all_kept, no_dedup_report) = curate_speaker_slices(&sources, &no_dedup_cfg).unwrap();
+        assert_eq!(all_kept.len(), 3);
+        assert_eq!(no_dedup_report.rejection_breakdown.near_duplicate, 0);
+    }
+
+    #[test]
+    fn near_duplicate_pruner_sanitizes_nan_threshold_and_keeps_distinct_pitches() {
+        let sr = 48_000u32;
+        let harm = [(1.0, 0.6), (2.0, 0.3), (3.0, 0.15)];
+        let note_a = synth_speaker_clip(sr, 2.2, 330.0, &harm, 0.26);
+        let note_b = synth_speaker_clip(sr, 2.2, 440.0, &harm, 0.26);
+        let note_a_dup = synth_speaker_clip(sr, 2.2, 330.0, &harm, 0.22);
+
+        let sources = vec![
+            ("e4.wav".into(), note_a),
+            ("a4.wav".into(), note_b),
+            ("e4_dup.wav".into(), note_a_dup),
+        ];
+        let cfg = CurationConfig {
+            min_speaker_similarity: 0.65,
+            deduplicate_slices: true,
+            dedup_similarity_threshold: f32::NAN,
+            ..Default::default()
+        };
+        let (accepted, report) = curate_speaker_slices(&sources, &cfg).unwrap();
+        assert_eq!(accepted.len(), 2, "distinct pitches E4/A4 must both survive, dup pruned");
+        assert_eq!(report.rejection_breakdown.near_duplicate, 1);
         assert!(report.mean_snr_db.is_finite());
         assert!(report.mean_speaker_similarity.is_finite());
     }

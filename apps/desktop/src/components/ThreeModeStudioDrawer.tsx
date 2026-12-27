@@ -215,6 +215,8 @@ export function ThreeModeStudioDrawer({
     min_speaker_similarity: 0.72,
     separate_vocals: false,
     dereverb_lead: false,
+    deduplicate_slices: true,
+    dedup_similarity_threshold: 0.96,
   });
   const [curateBusy, setCurateBusy] = useState(false);
   const [curateOutcome, setCurateOutcome] = useState<DatasetCurationOutcome | null>(null);
@@ -4098,6 +4100,16 @@ export function ThreeModeStudioDrawer({
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   <input
                     type="checkbox"
+                    checked={curateCfg.deduplicate_slices ?? true}
+                    onChange={(e) =>
+                      setCurateCfg({ ...curateCfg, deduplicate_slices: e.target.checked })
+                    }
+                  />
+                  智能去重 (防副歌过拟合)
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <input
+                    type="checkbox"
                     checked={forgeVvoice}
                     onChange={(e) => setForgeVvoice(e.target.checked)}
                   />
@@ -4180,7 +4192,8 @@ export function ThreeModeStudioDrawer({
                   {curateOutcome.curation.rejection_breakdown.low_snr} · 无人声{" "}
                   {curateOutcome.curation.rejection_breakdown.low_voicing} · 削波{" "}
                   {curateOutcome.curation.rejection_breakdown.hard_clipped} · 杂音/旁白说话人{" "}
-                  {curateOutcome.curation.rejection_breakdown.off_speaker_outlier}
+                  {curateOutcome.curation.rejection_breakdown.off_speaker_outlier} · 重复切片{" "}
+                  {curateOutcome.curation.rejection_breakdown.near_duplicate ?? 0}
                 </div>
 
                 {curateOutcome.readiness && (

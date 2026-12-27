@@ -567,7 +567,8 @@ export type SliceRejectReason =
   | "low_snr"
   | "low_voicing"
   | "hard_clipped"
-  | "off_speaker_outlier";
+  | "off_speaker_outlier"
+  | "near_duplicate";
 
 export interface RejectionBreakdown {
   too_short: number;
@@ -575,6 +576,7 @@ export interface RejectionBreakdown {
   low_voicing: number;
   hard_clipped: number;
   off_speaker_outlier: number;
+  near_duplicate?: number;
 }
 
 export interface CurationConfig {
@@ -586,6 +588,8 @@ export interface CurationConfig {
   min_speaker_similarity: number;
   separate_vocals: boolean;
   dereverb_lead: boolean;
+  deduplicate_slices?: boolean;
+  dedup_similarity_threshold?: number;
 }
 
 export interface CuratedSliceMeta {

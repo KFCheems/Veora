@@ -780,6 +780,7 @@ fn run_curate(args: &[String]) {
     let mut cfg = CurationConfig {
         separate_vocals: args.iter().any(|a| a == "--separate"),
         dereverb_lead: args.iter().any(|a| a == "--dereverb" || a == "--pre-dereverb"),
+        deduplicate_slices: !args.iter().any(|a| a == "--no-dedup"),
         ..Default::default()
     };
     if let Some(v) = parse_arg(args, "--min-sim").and_then(|s| s.parse().ok()) {
@@ -787,6 +788,11 @@ fn run_curate(args: &[String]) {
     }
     if let Some(v) = parse_arg(args, "--min-snr").and_then(|s| s.parse().ok()) {
         cfg.min_snr_db = v;
+    }
+    if let Some(v) = parse_arg(args, "--dedup-threshold").and_then(|s| s.parse::<f32>().ok()) {
+        if v.is_finite() {
+            cfg.dedup_similarity_threshold = v.clamp(0.85, 0.999);
+        }
     }
 
     if !as_json {
@@ -819,7 +825,7 @@ fn run_curate(args: &[String]) {
     }
     let r = &outcome.curation;
     println!(
-        "[Veora Curate] Done: {} files ({:.1}s) -> {} accepted slices ({:.1}s, mean SNR {:.1} dB, mean speaker sim {:.2}) | {} rejected (short={}, snr={}, voiced={}, clip={}, off_speaker={})",
+        "[Veora Curate] Done: {} files ({:.1}s) -> {} accepted slices ({:.1}s, mean SNR {:.1} dB, mean speaker sim {:.2}) | {} rejected (short={}, snr={}, voiced={}, clip={}, off_speaker={}, dup={})",
         r.total_input_files,
         r.total_input_sec,
         r.accepted_slices,
@@ -831,7 +837,8 @@ fn run_curate(args: &[String]) {
         r.rejection_breakdown.low_snr,
         r.rejection_breakdown.low_voicing,
         r.rejection_breakdown.hard_clipped,
-        r.rejection_breakdown.off_speaker_outlier
+        r.rejection_breakdown.off_speaker_outlier,
+        r.rejection_breakdown.near_duplicate
     );
     if let Some(ref db) = outcome.pre_dereverb_backend {
         println!("  Pre-DeReverb: {db}");

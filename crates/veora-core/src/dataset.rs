@@ -222,6 +222,9 @@ pub fn evaluate_dataset_readiness(
         if !tuned.min_slice_sec.is_finite() {
             tuned.min_slice_sec = defaults.min_slice_sec;
         }
+        if !tuned.dedup_similarity_threshold.is_finite() {
+            tuned.dedup_similarity_threshold = defaults.dedup_similarity_threshold;
+        }
         let mut changed = false;
         if snr < 16.0 || report.rejection_breakdown.low_snr > report.accepted_slices {
             if !tuned.dereverb_lead {
@@ -1318,6 +1321,7 @@ mod tests {
         let cfg = CurationConfig {
             dereverb_lead: true,
             min_speaker_similarity: 0.70,
+            deduplicate_slices: false,
             ..Default::default()
         };
         let outcome = curate_dataset_files_with_node(
