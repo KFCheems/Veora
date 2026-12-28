@@ -9,16 +9,16 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    batch_auto_patch_vocal_buffer_with_node, build_stem_audition_window_from_paths,
-    build_waveform_peaks, build_waveform_pitch_overlay, cancel_neural_train,
-    clear_local_onnx_session_pool, curate_dataset_files_with_node, diagnose_neural_node,
-    download_community_rvc_model, encode_wav_window_pcm16_b64,
+    batch_auto_patch_vocal_buffer_with_node, build_ab_audition_window_from_paths,
+    build_stem_audition_window_from_paths, build_waveform_peaks, build_waveform_pitch_overlay,
+    cancel_neural_train, clear_local_onnx_session_pool, curate_dataset_files_with_node,
+    diagnose_neural_node, download_community_rvc_model, encode_wav_window_pcm16_b64,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
-    execute_duet_cover_file,
-    export_cover_archive_bundle, hunt_voice_waterfall, local_onnx_session_pool_stats,
-    poll_neural_train, probe_local_onnx, probe_neural_node,
+    execute_duet_cover_file, export_cover_archive_bundle, hunt_voice_waterfall,
+    local_onnx_session_pool_stats, poll_neural_train, probe_local_onnx, probe_neural_node,
     prune_curated_dataset_slices, register_trained_voice_to_vault, render_music_video,
-    submit_neural_train, surgical_patch_vocal_buffer_with_node, AutonomousCoverOutcome,
+    submit_neural_train, surgical_patch_vocal_buffer_with_node, AbAuditionWindowBundle,
+    AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult,
     BatchCoverQueueItem, BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
     CharacterAssetCard, CharacterAssetVault, CommunityDownloadOutcome, CommunityDownloadRequest,
@@ -807,6 +807,28 @@ pub async fn read_audio_window_wav_b64(
             end_sec,
             pad_sec.unwrap_or(1.0),
         ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_ab_audition_window_bundle(
+    a_path: String,
+    b_path: String,
+    start_sec: f32,
+    end_sec: f32,
+    pad_sec: Option<f32>,
+) -> Result<AbAuditionWindowBundle, String> {
+    tokio::task::spawn_blocking(move || {
+        build_ab_audition_window_from_paths(
+            std::path::Path::new(&a_path),
+            std::path::Path::new(&b_path),
+            start_sec,
+            end_sec,
+            pad_sec.unwrap_or(1.0),
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

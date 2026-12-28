@@ -113,6 +113,7 @@ pub fn run() {
             commands::get_audio_waveform_peaks,
             commands::get_audio_pitch_overlay,
             commands::read_audio_window_wav_b64,
+            commands::read_ab_audition_window_bundle,
             commands::read_multi_stem_audition_window,
             commands::patch_vocal_window,
             commands::quick_patch_vocal_window,

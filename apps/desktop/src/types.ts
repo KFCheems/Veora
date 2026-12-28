@@ -987,6 +987,19 @@ export interface StemAuditionWindow {
   vocal_wav_b64: string | null;
   backing_wav_b64: string | null;
   master_peaks: WaveformPeaks | null;
+  master_lufs?: number | null;
+  vocal_lufs?: number | null;
+  backing_lufs?: number | null;
+}
+
+export interface AbAuditionWindowBundle {
+  start_sec: number;
+  end_sec: number;
+  a_wav_b64: string;
+  b_wav_b64: string;
+  a_lufs: number;
+  b_lufs: number;
+  match_gain_b_db: number;
 }
 
 export type AutonomousStageStatus =

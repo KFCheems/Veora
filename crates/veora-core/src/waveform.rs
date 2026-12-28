@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use veora_dsp::{decode_audio_file, extract_f0_yin_fft, AudioBuffer};
+use veora_dsp::{decode_audio_file, extract_f0_yin_fft, AudioBuffer, RealtimeLoudnessTracker};
 
 use crate::local_onnx::{extract_f0_rmvpe_local_onnx, probe_local_onnx, LocalOnnxConfig};
 use crate::types::WaveformPeaks;
@@ -35,6 +35,29 @@ pub struct StemAuditionWindow {
     pub vocal_wav_b64: Option<String>,
     pub backing_wav_b64: Option<String>,
     pub master_peaks: Option<WaveformPeaks>,
+    /// Verified BS.1770-4 loudness (LUFS) of the sliced Master audition window.
+    #[serde(default)]
+    pub master_lufs: Option<f32>,
+    /// Verified BS.1770-4 loudness (LUFS) of the sliced Vocal audition window.
+    #[serde(default)]
+    pub vocal_lufs: Option<f32>,
+    /// Verified BS.1770-4 loudness (LUFS) of the sliced Backing audition window.
+    #[serde(default)]
+    pub backing_lufs: Option<f32>,
+}
+
+/// Synchronized A/B audition window with verified BS.1770-4 loudness telemetry and
+/// gain compensation (`match_gain_b_db`) to eliminate loudness bias during blind A/B listening.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbAuditionWindowBundle {
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub a_wav_b64: String,
+    pub b_wav_b64: String,
+    pub a_lufs: f32,
+    pub b_lufs: f32,
+    /// Gain (dB, clamped to `[-12.0, +12.0]`) to apply to B so B matches A's perceived loudness.
+    pub match_gain_b_db: f32,
 }
 
 /// Build compact min/max peak pyramid bins for 60fps high-DPI Canvas waveform rendering.
@@ -225,6 +248,87 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+fn compute_window_frame_bounds(
+    buffer: &AudioBuffer,
+    start_sec: f32,
+    end_sec: f32,
+    pad_sec: f32,
+) -> (f32, f32, usize, usize) {
+    let total = buffer.num_frames();
+    let sr = buffer.sample_rate.max(1);
+    if total == 0 || buffer.num_channels() == 0 {
+        return (0.0, 0.0, 0, 0);
+    }
+
+    let dur = total as f32 / sr as f32;
+    let s_clean = if start_sec.is_finite() { start_sec } else { 0.0 };
+    let e_clean = if end_sec.is_finite() { end_sec } else { s_clean + 1.0 };
+    let p_clean = if pad_sec.is_finite() { pad_sec.clamp(0.0, 5.0) } else { 1.0 };
+
+    let win_start = (s_clean - p_clean).clamp(0.0, dur);
+    let win_end = (e_clean.max(s_clean + 0.1) + p_clean).clamp(win_start, (win_start + 20.0).min(dur));
+
+    let f_start = (win_start * sr as f32).floor() as usize;
+    let f_end = ((win_end * sr as f32).ceil() as usize).min(total);
+    (win_start, win_end, f_start, f_end)
+}
+
+/// Measure BS.1770-4 loudness (LUFS) of a frame range `[f_start, f_end)` in zero extra audio copies.
+/// Falls back to short-window RMS loudness if the slice is shorter than one 400 ms BS.1770 block.
+/// Returns `-70.0` for silence or empty ranges.
+fn measure_window_lufs(buffer: &AudioBuffer, f_start: usize, f_end: usize) -> f32 {
+    let frames = f_end.saturating_sub(f_start);
+    if frames == 0 || buffer.num_channels() == 0 {
+        return -70.0;
+    }
+    let left = &buffer.channels[0];
+    let right = if buffer.num_channels() > 1 {
+        &buffer.channels[1]
+    } else {
+        left
+    };
+
+    let mut tracker = RealtimeLoudnessTracker::new(buffer.sample_rate.max(1));
+    let mut sum_sq = 0.0_f64;
+    for i in f_start..f_end {
+        let l = if left[i].is_finite() { left[i] } else { 0.0 };
+        let r = if right[i].is_finite() { right[i] } else { 0.0 };
+        tracker.process_stereo_sample(l, r);
+        sum_sq += (l as f64) * (l as f64) + (r as f64) * (r as f64);
+    }
+
+    let integrated = tracker.integrated_lufs();
+    if integrated.is_finite() && integrated > -69.5 {
+        return integrated;
+    }
+    let momentary = tracker.momentary_lufs();
+    if momentary.is_finite() && momentary > -69.5 {
+        return momentary;
+    }
+    let mean_sq = sum_sq / frames as f64;
+    if mean_sq > 1e-12 {
+        let est = (10.0 * mean_sq.log10() - 0.691) as f32;
+        if est.is_finite() && est > -70.0 {
+            return est;
+        }
+    }
+    -70.0
+}
+
+/// Compute safe loudness-match gain (in dB) to bring `target_lufs` to `reference_lufs`.
+/// Returns `0.0` when either signal is silent (`<= -69.0 LUFS`) or non-finite, and clamps
+/// compensation to `[-12.0, +12.0]` dB to prevent extreme noise boosts.
+pub fn compute_lufs_match_gain_db(reference_lufs: f32, target_lufs: f32) -> f32 {
+    if !reference_lufs.is_finite()
+        || !target_lufs.is_finite()
+        || reference_lufs <= -69.0
+        || target_lufs <= -69.0
+    {
+        return 0.0;
+    }
+    (reference_lufs - target_lufs).clamp(-12.0, 12.0)
+}
+
 /// Slice `[start_sec - pad_sec, end_sec + pad_sec]` (capped at 20 s max for instant IPC) into a
 /// compact 16-bit PCM WAV encoded as Base64 for zero-latency Web Audio API A/B blind audition.
 pub fn encode_wav_window_pcm16_b64(
@@ -240,16 +344,7 @@ pub fn encode_wav_window_pcm16_b64(
         return String::new();
     }
 
-    let dur = total as f32 / sr as f32;
-    let s_clean = if start_sec.is_finite() { start_sec } else { 0.0 };
-    let e_clean = if end_sec.is_finite() { end_sec } else { s_clean + 1.0 };
-    let p_clean = if pad_sec.is_finite() { pad_sec.clamp(0.0, 5.0) } else { 1.0 };
-
-    let win_start = (s_clean - p_clean).clamp(0.0, dur);
-    let win_end = (e_clean.max(s_clean + 0.1) + p_clean).clamp(win_start, (win_start + 20.0).min(dur));
-
-    let f_start = (win_start * sr as f32).floor() as usize;
-    let f_end = ((win_end * sr as f32).ceil() as usize).min(total);
+    let (_, _, f_start, f_end) = compute_window_frame_bounds(buffer, start_sec, end_sec, pad_sec);
     let frames = f_end.saturating_sub(f_start);
     if frames == 0 {
         return String::new();
@@ -284,6 +379,68 @@ pub fn encode_wav_window_pcm16_b64(
     encode_base64(&wav)
 }
 
+/// Build a synchronized A/B audition window bundle with BS.1770-4 LUFS measurements and
+/// clamped loudness-matching gain (`match_gain_b_db`) for bias-free blind A/B evaluation.
+pub fn build_ab_audition_window(
+    a: &AudioBuffer,
+    b: &AudioBuffer,
+    start_sec: f32,
+    end_sec: f32,
+    pad_sec: f32,
+) -> AbAuditionWindowBundle {
+    let (win_start_a, win_end_a, fa_start, fa_end) =
+        compute_window_frame_bounds(a, start_sec, end_sec, pad_sec);
+    let (_, _, fb_start, fb_end) = compute_window_frame_bounds(b, start_sec, end_sec, pad_sec);
+    let a_lufs = measure_window_lufs(a, fa_start, fa_end);
+    let b_lufs = measure_window_lufs(b, fb_start, fb_end);
+    let match_gain_b_db = compute_lufs_match_gain_db(a_lufs, b_lufs);
+
+    AbAuditionWindowBundle {
+        start_sec: win_start_a,
+        end_sec: win_end_a,
+        a_wav_b64: encode_wav_window_pcm16_b64(a, start_sec, end_sec, pad_sec),
+        b_wav_b64: encode_wav_window_pcm16_b64(b, start_sec, end_sec, pad_sec),
+        a_lufs,
+        b_lufs,
+        match_gain_b_db,
+    }
+}
+
+/// Memory-bounded sequential A/B audition loader: decodes, slices, measures BS.1770-4 LUFS,
+/// and drops track A before decoding track B so peak RAM stays bounded to one track at a time.
+pub fn build_ab_audition_window_from_paths(
+    a_path: &Path,
+    b_path: &Path,
+    start_sec: f32,
+    end_sec: f32,
+    pad_sec: f32,
+) -> Result<AbAuditionWindowBundle, CoreError> {
+    let (win_start, win_end, a_wav_b64, a_lufs) = {
+        let a_buf = decode_audio_file(a_path)?;
+        let (ws, we, fa_s, fa_e) = compute_window_frame_bounds(&a_buf, start_sec, end_sec, pad_sec);
+        let lufs = measure_window_lufs(&a_buf, fa_s, fa_e);
+        let b64 = encode_wav_window_pcm16_b64(&a_buf, start_sec, end_sec, pad_sec);
+        (ws, we, b64, lufs)
+    };
+    let (b_wav_b64, b_lufs) = {
+        let b_buf = decode_audio_file(b_path)?;
+        let (_, _, fb_s, fb_e) = compute_window_frame_bounds(&b_buf, start_sec, end_sec, pad_sec);
+        let lufs = measure_window_lufs(&b_buf, fb_s, fb_e);
+        let b64 = encode_wav_window_pcm16_b64(&b_buf, start_sec, end_sec, pad_sec);
+        (b64, lufs)
+    };
+
+    Ok(AbAuditionWindowBundle {
+        start_sec: win_start,
+        end_sec: win_end,
+        a_wav_b64,
+        b_wav_b64,
+        a_lufs,
+        b_lufs,
+        match_gain_b_db: compute_lufs_match_gain_db(a_lufs, b_lufs),
+    })
+}
+
 /// Build a synchronized `[start_sec, start_sec + window_sec]` (capped at 20 s) PCM16 Base64
 /// audition bundle across Master, Converted Vocal, and Backing stems so Web Audio API can start
 /// all available stems phase-locked on the same clock and crossfade solo gain instantaneously.
@@ -314,23 +471,36 @@ pub fn build_stem_audition_window(
     };
     let e_clean = (s_clean + win_len).min(total_duration_sec);
 
-    let slice_opt = |buf: Option<&AudioBuffer>| -> Option<String> {
-        let b = buf?;
+    let slice_opt = |buf: Option<&AudioBuffer>| -> (Option<String>, Option<f32>) {
+        let Some(b) = buf else {
+            return (None, None);
+        };
         let s = encode_wav_window_pcm16_b64(b, s_clean, e_clean, 0.0);
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            return (None, None);
+        }
+        let (_, _, f_start, f_end) = compute_window_frame_bounds(b, s_clean, e_clean, 0.0);
+        let lufs = measure_window_lufs(b, f_start, f_end);
+        (Some(s), Some(lufs))
     };
 
     let peaks_src = master.or(vocal).or(backing);
     let master_peaks = peaks_src.map(|b| build_waveform_peaks(b, num_bins.clamp(64, 512)));
+    let (master_wav_b64, master_lufs) = slice_opt(master);
+    let (vocal_wav_b64, vocal_lufs) = slice_opt(vocal);
+    let (backing_wav_b64, backing_lufs) = slice_opt(backing);
 
     StemAuditionWindow {
         start_sec: s_clean,
         end_sec: e_clean,
         total_duration_sec,
-        master_wav_b64: slice_opt(master),
-        vocal_wav_b64: slice_opt(vocal),
-        backing_wav_b64: slice_opt(backing),
+        master_wav_b64,
+        vocal_wav_b64,
+        backing_wav_b64,
         master_peaks,
+        master_lufs,
+        vocal_lufs,
+        backing_lufs,
     }
 }
 
@@ -356,9 +526,9 @@ pub fn build_stem_audition_window_from_paths(
     let mut e_clean: Option<f32> = None;
     let mut master_peaks: Option<WaveformPeaks> = None;
 
-    let mut process_stem = |path_opt: Option<&Path>| -> Result<Option<String>, CoreError> {
+    let mut process_stem = |path_opt: Option<&Path>| -> Result<(Option<String>, Option<f32>), CoreError> {
         let Some(p) = path_opt.filter(|p| p.is_file()) else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let buf = decode_audio_file(p)?;
         let dur = buf.duration_seconds() as f32;
@@ -377,13 +547,19 @@ pub fn build_stem_audition_window_from_paths(
             master_peaks = Some(build_waveform_peaks(&buf, bins));
         }
         let b64 = encode_wav_window_pcm16_b64(&buf, s, e, 0.0);
+        let lufs = if b64.is_empty() {
+            None
+        } else {
+            let (_, _, f_start, f_end) = compute_window_frame_bounds(&buf, s, e, 0.0);
+            Some(measure_window_lufs(&buf, f_start, f_end))
+        };
         // `buf` drops immediately here before the next stem is decoded.
-        Ok(if b64.is_empty() { None } else { Some(b64) })
+        Ok((if b64.is_empty() { None } else { Some(b64) }, lufs))
     };
 
-    let master_wav_b64 = process_stem(master_path)?;
-    let vocal_wav_b64 = process_stem(vocal_path)?;
-    let backing_wav_b64 = process_stem(backing_path)?;
+    let (master_wav_b64, master_lufs) = process_stem(master_path)?;
+    let (vocal_wav_b64, vocal_lufs) = process_stem(vocal_path)?;
+    let (backing_wav_b64, backing_lufs) = process_stem(backing_path)?;
 
     Ok(StemAuditionWindow {
         start_sec: s_clean.unwrap_or(0.0),
@@ -393,6 +569,9 @@ pub fn build_stem_audition_window_from_paths(
         vocal_wav_b64,
         backing_wav_b64,
         master_peaks,
+        master_lufs,
+        vocal_lufs,
+        backing_lufs,
     })
 }
 
@@ -579,5 +758,50 @@ mod tests {
         assert_eq!(coarse.num_bins, 32);
         assert!(coarse.min_max[0] <= -0.34, "min={}", coarse.min_max[0]);
         assert!(coarse.min_max[1] >= 0.39, "max={}", coarse.min_max[1]);
+    }
+
+    #[test]
+    fn ab_audition_window_computes_lufs_match_gain_accurately() {
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2;
+        let ch_a: Vec<f32> = (0..frames)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / sr as f32)).sin())
+            .collect();
+        let ch_b: Vec<f32> = ch_a.iter().map(|&s| s * 0.5).collect(); // -6.02 dB quieter
+        let buf_a = AudioBuffer::from_planar(sr, vec![ch_a.clone(), ch_a]).unwrap();
+        let buf_b = AudioBuffer::from_planar(sr, vec![ch_b.clone(), ch_b]).unwrap();
+
+        let bundle = build_ab_audition_window(&buf_a, &buf_b, 0.2, 1.5, 0.1);
+        assert!(bundle.a_wav_b64.starts_with("UklGR"));
+        assert!(bundle.b_wav_b64.starts_with("UklGR"));
+        assert!(bundle.a_lufs > bundle.b_lufs + 5.5, "a={} b={}", bundle.a_lufs, bundle.b_lufs);
+        assert!(
+            (bundle.match_gain_b_db - 6.02).abs() < 0.35,
+            "expected ~+6.02 dB match gain, got {}",
+            bundle.match_gain_b_db
+        );
+
+        let stem = build_stem_audition_window(Some(&buf_a), Some(&buf_b), None, 0.0, 2.0, 64);
+        assert!(stem.master_lufs.is_some());
+        assert!(stem.vocal_lufs.is_some());
+        assert!(stem.backing_lufs.is_none());
+        assert!(stem.master_lufs.unwrap() > stem.vocal_lufs.unwrap() + 5.5);
+    }
+
+    #[test]
+    fn red_team_lufs_match_gain_clamps_extremes_and_ignores_silence() {
+        assert_eq!(compute_lufs_match_gain_db(-70.0, -14.0), 0.0);
+        assert_eq!(compute_lufs_match_gain_db(-14.0, -70.0), 0.0);
+        assert_eq!(compute_lufs_match_gain_db(f32::NAN, -14.0), 0.0);
+        assert_eq!(compute_lufs_match_gain_db(-14.0, f32::INFINITY), 0.0);
+        assert_eq!(compute_lufs_match_gain_db(-6.0, -40.0), 12.0);
+        assert_eq!(compute_lufs_match_gain_db(-40.0, -6.0), -12.0);
+
+        let silent = AudioBuffer::from_planar(48_000, vec![vec![0.0; 24_000]]).unwrap();
+        let noisy = AudioBuffer::from_planar(48_000, vec![vec![f32::NAN; 24_000]]).unwrap();
+        let bundle = build_ab_audition_window(&silent, &noisy, 0.0, 0.5, 0.0);
+        assert_eq!(bundle.a_lufs, -70.0);
+        assert_eq!(bundle.b_lufs, -70.0);
+        assert_eq!(bundle.match_gain_b_db, 0.0);
     }
 }

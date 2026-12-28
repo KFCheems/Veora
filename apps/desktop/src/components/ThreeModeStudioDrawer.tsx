@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 
 import type {
+  AbAuditionWindowBundle,
   AutonomousProgressEvent,
   CharacterAssetCard,
   CommunityDownloadOutcome,
@@ -40,6 +41,7 @@ import type {
   NeuralNodeStatus,
   NeuralTrainJobStatus,
   QuickPatchOutcome,
+  SpectralMatchReport,
   StemAuditionWindow,
   SurgicalPatchRequest,
   BatchAutoPatchResult,
@@ -180,6 +182,9 @@ export function ThreeModeStudioDrawer({
     b: AudioBuffer | null;
     backing?: AudioBuffer | null;
     backingKey?: string;
+    aLufs?: number;
+    bLufs?: number;
+    matchGainBDb?: number;
     startedAt: number;
     offset: number;
   }>({
@@ -194,6 +199,8 @@ export function ThreeModeStudioDrawer({
   const [abBlind, setAbBlind] = useState(false);
   const [abBlindSwap, setAbBlindSwap] = useState(false);
   const [abRevealed, setAbRevealed] = useState(false);
+  const [abLufsMatched, setAbLufsMatched] = useState(true);
+  const [abLufsInfo, setAbLufsInfo] = useState<{ aLufs: number; bLufs: number; matchGainBDb: number } | null>(null);
   const [abLoading, setAbLoading] = useState(false);
   const [patchReq, setPatchReq] = useState<SurgicalPatchRequest>({
     start_sec: 0,
@@ -263,6 +270,7 @@ export function ThreeModeStudioDrawer({
   const [stemLoading, setStemLoading] = useState(false);
   const [stemPlaying, setStemPlaying] = useState(false);
   const [activeStem, setActiveStem] = useState<"master" | "vocal" | "backing">("master");
+  const [stemLufsMatched, setStemLufsMatched] = useState(true);
   const stemCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stemNodesRef = useRef<{
     master?: { src: AudioBufferSourceNode; gain: GainNode };
@@ -570,6 +578,8 @@ export function ThreeModeStudioDrawer({
           target_lufs_override: null,
           true_peak_ceiling_override: null,
           target_sample_rate: null,
+          reference_match_path: remixRefTonePath.trim() ? remixRefTonePath.trim() : null,
+          reference_match_strength: remixRefToneStrength,
         },
       });
       setMasterExportResult(res);
@@ -610,6 +620,143 @@ export function ThreeModeStudioDrawer({
     } finally {
       setArchiveBusy(false);
     }
+  };
+
+  const computeLufsMatchGainDb = (refLufs?: number | null, targetLufs?: number | null): number => {
+    if (
+      refLufs == null ||
+      targetLufs == null ||
+      !Number.isFinite(refLufs) ||
+      !Number.isFinite(targetLufs) ||
+      refLufs <= -69.0 ||
+      targetLufs <= -69.0
+    ) {
+      return 0;
+    }
+    return Math.max(-12, Math.min(12, refLufs - targetLufs));
+  };
+
+  const formatFreqHz = (hz: number): string =>
+    hz >= 1000 ? `${hz % 1000 === 0 ? hz / 1000 : (hz / 1000).toFixed(1)}k` : `${Math.round(hz)}`;
+
+  const renderSpectralDiffHud = (report: SpectralMatchReport) => {
+    if (!report.bands || report.bands.length === 0) return null;
+    const maxScaleDb = 4.0;
+    return (
+      <div
+        style={{
+          border: "1px solid rgba(56, 232, 255, 0.22)",
+          borderRadius: 6,
+          padding: "6px 8px",
+          background: "rgba(6, 14, 24, 0.72)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 5,
+        }}
+      >
+        <div
+          className="mono"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 6,
+            fontSize: 10,
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <span style={{ color: "#8be9ff", fontWeight: 600 }}>
+            参考频谱均衡校正 HUD · 9-Band (±4 dB 限幅)
+          </span>
+          <span>
+            强度 {Math.round(report.strength * 100)}% · 峰值{" "}
+            {report.max_boost_db >= 0 ? `+${report.max_boost_db.toFixed(1)}` : report.max_boost_db.toFixed(1)} /{" "}
+            {report.max_cut_db.toFixed(1)} dB · RMS Δ {report.rms_delta_db.toFixed(1)} dB
+          </span>
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: `repeat(${report.bands.length}, minmax(0, 1fr))`,
+            gap: 4,
+            alignItems: "center",
+          }}
+        >
+          {report.bands.map((b, idx) => {
+            const db = Number.isFinite(b.applied_gain_db) ? Math.max(-maxScaleDb, Math.min(maxScaleDb, b.applied_gain_db)) : 0;
+            const pct = Math.min(100, (Math.abs(db) / maxScaleDb) * 100);
+            const isBoost = db >= 0;
+            return (
+              <div
+                key={`${b.center_hz}-${idx}`}
+                title={`${Math.round(b.center_hz)} Hz: ${db >= 0 ? "+" : ""}${db.toFixed(2)} dB`}
+                style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}
+              >
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 9,
+                    color: Math.abs(db) < 0.08 ? "var(--ink-muted)" : isBoost ? "#7dffb0" : "#fbbf24",
+                  }}
+                >
+                  {db >= 0 ? `+${db.toFixed(1)}` : db.toFixed(1)}
+                </span>
+                <div
+                  style={{
+                    position: "relative",
+                    width: "100%",
+                    height: 36,
+                    borderRadius: 3,
+                    background: "rgba(255, 255, 255, 0.04)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      right: 0,
+                      top: "50%",
+                      height: 1,
+                      background: "rgba(255, 255, 255, 0.16)",
+                    }}
+                  />
+                  {isBoost ? (
+                    <div
+                      style={{
+                        position: "absolute",
+                        left: "18%",
+                        right: "18%",
+                        bottom: "50%",
+                        height: `${(pct * 0.5).toFixed(1)}%`,
+                        borderRadius: "2px 2px 0 0",
+                        background: "linear-gradient(180deg, #38e8ff, #7dffb0)",
+                      }}
+                    />
+                  ) : (
+                    <div
+                      style={{
+                        position: "absolute",
+                        left: "18%",
+                        right: "18%",
+                        top: "50%",
+                        height: `${(pct * 0.5).toFixed(1)}%`,
+                        borderRadius: "0 0 2px 2px",
+                        background: "linear-gradient(180deg, #fbbf24, #f97316)",
+                      }}
+                    />
+                  )}
+                </div>
+                <span className="mono" style={{ fontSize: 9, color: "var(--ink-muted)" }}>
+                  {formatFreqHz(b.center_hz)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   const renderMasterExportStrip = (
@@ -673,6 +820,32 @@ export function ThreeModeStudioDrawer({
           </button>
         )}
       </div>
+      <div className="tm-row" style={{ gap: 6, flexWrap: "wrap", fontSize: 10.5 }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, flex: 1, minWidth: 180 }}>
+          参考音色
+          <input
+            className="veora-input"
+            style={{ flex: 1, fontSize: 10, padding: "2px 6px" }}
+            value={remixRefTonePath}
+            onChange={(e) => setRemixRefTonePath(e.target.value)}
+            placeholder="参考母带路径（可选，导出后展示 9-Band 频谱差值 HUD）"
+          />
+        </label>
+        {remixRefTonePath.trim() && (
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            匹配强度 <span className="mono">{Math.round(remixRefToneStrength * 100)}%</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={remixRefToneStrength}
+              onChange={(e) => setRemixRefToneStrength(Number(e.target.value))}
+              style={{ width: 62 }}
+            />
+          </label>
+        )}
+      </div>
       {masterExportResult && (
         <div
           className="mono"
@@ -699,6 +872,7 @@ export function ThreeModeStudioDrawer({
           </span>
         </div>
       )}
+      {masterExportResult?.spectral_match && renderSpectralDiffHud(masterExportResult.spectral_match)}
       {archiveResult && (
         <div
           className="mono"
@@ -1160,18 +1334,34 @@ export function ThreeModeStudioDrawer({
     ctx.strokeRect(wx0 + 0.5, 0.5, Math.max(2, wx1 - wx0) - 1, cssH - 1);
   }, [stemWin]);
 
-  const applyStemSoloGain = useCallback((stem: "master" | "vocal" | "backing") => {
-    setActiveStem(stem);
-    const ctx = audioCtxRef.current;
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    for (const k of ["master", "vocal", "backing"] as const) {
-      const node = stemNodesRef.current[k];
-      if (node) {
-        node.gain.gain.setTargetAtTime(k === stem ? 1.0 : 0.0, now, 0.01);
+  const computeStemTargetGain = useCallback(
+    (stem: "master" | "vocal" | "backing", win: StemAuditionWindow | null, matched: boolean): number => {
+      if (!matched || !win || stem === "master") return 1.0;
+      const refLufs = win.master_lufs;
+      const targetLufs = stem === "vocal" ? win.vocal_lufs : win.backing_lufs;
+      const compDb = computeLufsMatchGainDb(refLufs, targetLufs);
+      return Math.pow(10, compDb / 20);
+    },
+    []
+  );
+
+  const applyStemSoloGain = useCallback(
+    (stem: "master" | "vocal" | "backing", matchedOverride?: boolean) => {
+      setActiveStem(stem);
+      const ctx = audioCtxRef.current;
+      if (!ctx) return;
+      const matched = matchedOverride ?? stemLufsMatched;
+      const now = ctx.currentTime;
+      for (const k of ["master", "vocal", "backing"] as const) {
+        const node = stemNodesRef.current[k];
+        if (node) {
+          const targetGain = k === stem ? computeStemTargetGain(k, stemWin, matched) : 0.0;
+          node.gain.gain.setTargetAtTime(targetGain, now, 0.01);
+        }
       }
-    }
-  }, []);
+    },
+    [computeStemTargetGain, stemLufsMatched, stemWin]
+  );
 
   const loadAndPlayStemsAt = async (
     startSec: number,
@@ -1229,7 +1419,8 @@ export function ThreeModeStudioDrawer({
           const src = ctx.createBufferSource();
           const gain = ctx.createGain();
           src.buffer = buf;
-          gain.gain.setValueAtTime(k === initialStem ? 1.0 : 0.0, startAt);
+          const initialGain = k === initialStem ? computeStemTargetGain(k, win, stemLufsMatched) : 0.0;
+          gain.gain.setValueAtTime(initialGain, startAt);
           src.connect(gain);
           gain.connect(ctx.destination);
           src.start(startAt);
@@ -1449,44 +1640,44 @@ export function ThreeModeStudioDrawer({
           historyIdx > 0 && patchHistory[historyIdx - 1]
             ? patchHistory[historyIdx - 1].path
             : vocalPath;
-        const tasks: Promise<string>[] = [];
         const needAB = !abBuffersRef.current.a || !abBuffersRef.current.b;
-        if (needAB) {
-          tasks.push(
-            invoke<string>("read_audio_window_wav_b64", {
-              audioPath: compareBeforePath,
-              startSec: patchReq.start_sec,
-              endSec: patchReq.end_sec,
-              padSec: 1.0,
-            }),
-            invoke<string>("read_audio_window_wav_b64", {
-              audioPath: patchedOutPath,
-              startSec: patchReq.start_sec,
-              endSec: patchReq.end_sec,
-              padSec: 1.0,
-            })
-          );
-        }
         const needBackingFetch =
           needsBacking && (!abBuffersRef.current.backing || abBuffersRef.current.backingKey !== backingKey);
-        if (needBackingFetch) {
-          tasks.push(
-            invoke<string>("read_audio_window_wav_b64", {
-              audioPath: mode1BackingPath.trim(),
-              startSec: patchReq.start_sec,
-              endSec: patchReq.end_sec,
-              padSec: 1.0,
-            })
-          );
+
+        const [abBundle, backingB64] = await Promise.all([
+          needAB
+            ? invoke<AbAuditionWindowBundle>("read_ab_audition_window_bundle", {
+                aPath: compareBeforePath,
+                bPath: patchedOutPath,
+                startSec: patchReq.start_sec,
+                endSec: patchReq.end_sec,
+                padSec: 1.0,
+              })
+            : Promise.resolve(null),
+          needBackingFetch
+            ? invoke<string>("read_audio_window_wav_b64", {
+                audioPath: mode1BackingPath.trim(),
+                startSec: patchReq.start_sec,
+                endSec: patchReq.end_sec,
+                padSec: 1.0,
+              })
+            : Promise.resolve(null),
+        ]);
+
+        if (abBundle) {
+          abBuffersRef.current.a = await decodeB64Wav(ctx, abBundle.a_wav_b64);
+          abBuffersRef.current.b = await decodeB64Wav(ctx, abBundle.b_wav_b64);
+          abBuffersRef.current.aLufs = abBundle.a_lufs;
+          abBuffersRef.current.bLufs = abBundle.b_lufs;
+          abBuffersRef.current.matchGainBDb = abBundle.match_gain_b_db;
+          setAbLufsInfo({
+            aLufs: abBundle.a_lufs,
+            bLufs: abBundle.b_lufs,
+            matchGainBDb: abBundle.match_gain_b_db,
+          });
         }
-        const results = await Promise.all(tasks);
-        let idx = 0;
-        if (needAB) {
-          abBuffersRef.current.a = await decodeB64Wav(ctx, results[idx++]);
-          abBuffersRef.current.b = await decodeB64Wav(ctx, results[idx++]);
-        }
-        if (needBackingFetch) {
-          abBuffersRef.current.backing = await decodeB64Wav(ctx, results[idx++]);
+        if (backingB64) {
+          abBuffersRef.current.backing = await decodeB64Wav(ctx, backingB64);
           abBuffersRef.current.backingKey = backingKey;
         }
       } catch (e) {
@@ -1513,7 +1704,8 @@ export function ThreeModeStudioDrawer({
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const vGain = ctx.createGain();
-    vGain.gain.setValueAtTime(Math.pow(10, remixVocalGainDb / 20), startAt);
+    const lufsCompDb = abLufsMatched && realSide === "b" ? (abBuffersRef.current.matchGainBDb ?? 0) : 0;
+    vGain.gain.setValueAtTime(Math.pow(10, (remixVocalGainDb + lufsCompDb) / 20), startAt);
     src.connect(vGain);
     vGain.connect(ctx.destination);
 
@@ -3816,6 +4008,17 @@ export function ThreeModeStudioDrawer({
                         />
                         盲听 X/Y
                       </label>
+                      <label
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                        title="按 BS.1770-4 积分响度自动对齐 A/B 试听电平（±12 dB 安全限幅），避免响度错觉误判音质"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={abLufsMatched}
+                          onChange={(e) => setAbLufsMatched(e.target.checked)}
+                        />
+                        响度对齐 (LUFS)
+                      </label>
                       {mode1BackingPath.trim() && (
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <input
@@ -3825,6 +4028,19 @@ export function ThreeModeStudioDrawer({
                           />
                           叠合伴奏试听
                         </label>
+                      )}
+                      {abLufsInfo && (!abBlind || abRevealed) && (
+                        <span className="mono" style={{ fontSize: 10, color: "#8be9ff" }}>
+                          A {abLufsInfo.aLufs.toFixed(1)} / B {abLufsInfo.bLufs.toFixed(1)} LUFS
+                          {abLufsMatched
+                            ? ` (B补偿 ${abLufsInfo.matchGainBDb >= 0 ? "+" : ""}${abLufsInfo.matchGainBDb.toFixed(1)} dB)`
+                            : ""}
+                        </span>
+                      )}
+                      {abLufsInfo && abBlind && !abRevealed && abLufsMatched && (
+                        <span className="mono" style={{ fontSize: 10, color: "#8be9ff" }}>
+                          LUFS 已对齐
+                        </span>
                       )}
                       {abBlind && !abRevealed && (
                         <button onClick={() => setAbRevealed(true)}>揭晓</button>
@@ -4037,14 +4253,17 @@ export function ThreeModeStudioDrawer({
                         </button>
                       </div>
                       {remixResult && (
-                        <div className="mono" style={{ fontSize: 10, color: remixResult.qc.compliant ? "#7dffb0" : "#fbbf24" }}>
-                          已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP
-                          {remixResult.harmony_report ? ` · 和声 ${remixResult.harmony_report.detected_scale} (${remixResult.harmony_report.harmony_gain_db >= 0 ? "+" : ""}${remixResult.harmony_report.harmony_gain_db.toFixed(1)} dB)` : ""}
-                          {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
-                          {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
-                          {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
-                          {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
-                        </div>
+                        <>
+                          <div className="mono" style={{ fontSize: 10, color: remixResult.qc.compliant ? "#7dffb0" : "#fbbf24" }}>
+                            已重混：{remixResult.qc.after_lufs.toFixed(1)} LUFS / {remixResult.qc.after_true_peak_dbtp.toFixed(2)} dBTP
+                            {remixResult.harmony_report ? ` · 和声 ${remixResult.harmony_report.detected_scale} (${remixResult.harmony_report.harmony_gain_db >= 0 ? "+" : ""}${remixResult.harmony_report.harmony_gain_db.toFixed(1)} dB)` : ""}
+                            {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
+                            {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
+                            {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
+                            {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
+                          </div>
+                          {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}
+                        </>
                       )}
                     </>
                   )}
@@ -5093,26 +5312,44 @@ export function ThreeModeStudioDrawer({
                         <button
                           className={activeStem === "master" ? "cta-amber" : ""}
                           onClick={() => applyStemSoloGain("master")}
+                          title={stemWin?.master_lufs != null ? `窗口响度 ${stemWin.master_lufs.toFixed(1)} LUFS` : undefined}
                         >
-                          母带 Master
+                          母带 Master{stemWin?.master_lufs != null ? ` (${stemWin.master_lufs.toFixed(1)})` : ""}
                         </button>
                       )}
                       {autoOutcome.converted_vocal_path && (
                         <button
                           className={activeStem === "vocal" ? "cta-amber" : ""}
                           onClick={() => applyStemSoloGain("vocal")}
+                          title={stemWin?.vocal_lufs != null ? `窗口响度 ${stemWin.vocal_lufs.toFixed(1)} LUFS` : undefined}
                         >
-                          翻唱干声 Vocal
+                          翻唱干声 Vocal{stemWin?.vocal_lufs != null ? ` (${stemWin.vocal_lufs.toFixed(1)})` : ""}
                         </button>
                       )}
                       {autoOutcome.backing_stem_path && (
                         <button
                           className={activeStem === "backing" ? "cta-amber" : ""}
                           onClick={() => applyStemSoloGain("backing")}
+                          title={stemWin?.backing_lufs != null ? `窗口响度 ${stemWin.backing_lufs.toFixed(1)} LUFS` : undefined}
                         >
-                          原曲伴奏 Backing
+                          原曲伴奏 Backing{stemWin?.backing_lufs != null ? ` (${stemWin.backing_lufs.toFixed(1)})` : ""}
                         </button>
                       )}
+                      <label
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, marginLeft: 4 }}
+                        title="切换母带/干声/伴奏独奏时自动按 BS.1770-4 对齐响度，消除音量跳变错觉"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={stemLufsMatched}
+                          onChange={(e) => {
+                            const on = e.target.checked;
+                            setStemLufsMatched(on);
+                            applyStemSoloGain(activeStem, on);
+                          }}
+                        />
+                        响度对齐 (LUFS)
+                      </label>
                     </div>
                   </div>
                 )}
