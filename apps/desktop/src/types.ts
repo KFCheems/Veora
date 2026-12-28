@@ -1180,6 +1180,16 @@ export interface PhraseAlignmentReport {
   phrases: PhraseTimingShift[];
 }
 
+export interface VocalSpaceFxReport {
+  stereo_doubler: number;
+  delay_throw: number;
+  delay_time_ms: number;
+  delay_feedback: number;
+  side_rms_db: number;
+  delay_ducked_frames_pct: number;
+  max_delay_duck_db: number;
+}
+
 export interface VocalBackingRemixResult {
   output_path: string;
   format: ExportBitDepth;
@@ -1197,6 +1207,7 @@ export interface VocalBackingRemixResult {
   expression_report?: VocalExpressionReport | null;
   spectral_match?: SpectralMatchReport | null;
   timing_alignment?: PhraseAlignmentReport | null;
+  space_fx_report?: VocalSpaceFxReport | null;
   qc: MasteringQcReport;
 }
 

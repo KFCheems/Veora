@@ -1625,6 +1625,299 @@ fn default_timing_align_max_ms() -> f32 {
     PHRASE_MICRO_ALIGN_DEFAULT_MAX_SHIFT_MS
 }
 
+fn default_space_delay_time_ms() -> f32 {
+    260.0
+}
+
+fn default_space_delay_feedback() -> f32 {
+    0.35
+}
+
+/// Pure-Rust studio vocal stereo micro-doubler & sidechain-ducked ping-pong delay throw parameters.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct VocalSpaceFxParams {
+    /// `0.0..=1.0` band-limited (220 Hz–7.5 kHz) Haas + opposite-phase LFO micro-chorus stereo doubler (`0.0` = bypass).
+    #[serde(default)]
+    pub stereo_doubler: f32,
+    /// `0.0..=1.0` sidechain-ducked warm bandpass (320 Hz–4.2 kHz) ping-pong delay throw (`0.0` = bypass).
+    #[serde(default)]
+    pub delay_throw: f32,
+    /// Ping-pong delay primary tap time in ms (`80.0..=800.0`, default `260.0`; right tap is `0.5 * T`).
+    #[serde(default = "default_space_delay_time_ms")]
+    pub delay_time_ms: f32,
+    /// Cross-coupled ping-pong feedback ratio (`0.0..=0.72`, default `0.35`, hard-capped for unconditional stability).
+    #[serde(default = "default_space_delay_feedback")]
+    pub delay_feedback: f32,
+}
+
+impl Default for VocalSpaceFxParams {
+    fn default() -> Self {
+        Self {
+            stereo_doubler: 0.0,
+            delay_throw: 0.0,
+            delay_time_ms: default_space_delay_time_ms(),
+            delay_feedback: default_space_delay_feedback(),
+        }
+    }
+}
+
+impl VocalSpaceFxParams {
+    pub fn sanitized(self) -> Self {
+        Self {
+            stereo_doubler: if self.stereo_doubler.is_finite() {
+                self.stereo_doubler.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            delay_throw: if self.delay_throw.is_finite() {
+                self.delay_throw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            delay_time_ms: if self.delay_time_ms.is_finite() {
+                self.delay_time_ms.clamp(80.0, 800.0)
+            } else {
+                default_space_delay_time_ms()
+            },
+            delay_feedback: if self.delay_feedback.is_finite() {
+                self.delay_feedback.clamp(0.0, 0.72)
+            } else {
+                default_space_delay_feedback()
+            },
+        }
+    }
+
+    #[inline]
+    pub fn is_active(self) -> bool {
+        let clean = self.sanitized();
+        clean.stereo_doubler >= 1e-3 || clean.delay_throw >= 1e-3
+    }
+}
+
+/// Verified telemetry returned by [`apply_vocal_space_fx_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalSpaceFxReport {
+    pub stereo_doubler: f32,
+    pub delay_throw: f32,
+    pub delay_time_ms: f32,
+    pub delay_feedback: f32,
+    pub side_rms_db: f32,
+    pub delay_ducked_frames_pct: f32,
+    pub max_delay_duck_db: f32,
+}
+
+/// Streaming in-place studio vocal stereo micro-doubler and sidechain-ducked ping-pong delay throw
+/// (pure Rust, bounded ring buffers, NaN/Inf safe, bit-exact zero-allocation bypass when inactive).
+///
+/// - **Stereo Micro-Doubler**: Band-limits a mono sum to `220 Hz–7.5 kHz` (keeping sub/bass mono-tight),
+///   then taps two fractional-interpolated Haas delays (`L = 11 ms`, `R = 19 ms`) modulated in opposite
+///   phase (`±0.45 ms @ 0.55 Hz`) and injects stereo side width (`+L / -R` decorrelation) cleanly.
+/// - **Ducking Ping-Pong Delay Throw**: Feeds a warm bandpass (`320 Hz–4.2 kHz`) send into a cross-coupled
+///   `L = T` / `R = 0.5 * T` ping-pong loop (`feedback <= 0.72`), dynamically ducked up to `-14 dB` by the
+///   dry vocal RMS envelope (`12 ms` attack / `160 ms` release) so sung lyrics stay crystal clear while
+///   phrase endings bloom smoothly across the stereo field.
+pub fn apply_vocal_space_fx_in_place(
+    vocal: &mut AudioBuffer,
+    params: VocalSpaceFxParams,
+) -> VocalSpaceFxReport {
+    let clean = params.sanitized();
+    let frames = vocal.num_frames();
+    if frames == 0 || vocal.num_channels() == 0 || !clean.is_active() {
+        return VocalSpaceFxReport {
+            stereo_doubler: clean.stereo_doubler,
+            delay_throw: clean.delay_throw,
+            delay_time_ms: clean.delay_time_ms,
+            delay_feedback: clean.delay_feedback,
+            side_rms_db: -120.0,
+            delay_ducked_frames_pct: 0.0,
+            max_delay_duck_db: 0.0,
+        };
+    }
+
+    // Ensure at least stereo L/R so stereo micro-doubler and ping-pong delay produce true stereo spread.
+    if vocal.num_channels() == 1 {
+        let ch0 = vocal.channels[0].clone();
+        vocal.channels.push(ch0);
+    }
+
+    let sr = vocal.sample_rate.max(8_000) as f64;
+    let use_doubler = clean.stereo_doubler >= 1e-3;
+    let use_delay = clean.delay_throw >= 1e-3;
+
+    // Micro-doubler state (bounded ~30 ms ring buffer, ~11 KB @ 48 kHz).
+    let dbl_len = if use_doubler {
+        ((sr * 0.032).ceil() as usize).max(64)
+    } else {
+        1
+    };
+    let mut dbl_ring = vec![0.0_f64; dbl_len];
+    let mut dbl_w = 0usize;
+    let dbl_hp_alpha = 1.0 - (-2.0 * PI * 220.0 / sr).exp();
+    let dbl_lp_alpha = 1.0 - (-2.0 * PI * 7500.0 / sr).exp();
+    let mut dbl_hp_lp = 0.0_f64;
+    let mut dbl_lp = 0.0_f64;
+    let lfo_inc = 2.0 * PI * 0.55 / sr;
+    let mut lfo_phase = 0.0_f64;
+    let dbl_base_l = sr * 0.011;
+    let dbl_base_r = sr * 0.019;
+    let dbl_mod_depth = sr * 0.00045;
+    let dbl_gain = 0.28 * clean.stereo_doubler as f64;
+
+    // Ping-pong delay state (bounded <= 800 ms ring buffers).
+    let tap_l_samples = ((sr * (clean.delay_time_ms as f64 / 1000.0)).round() as usize).max(16);
+    let tap_r_samples = (tap_l_samples / 2).max(8);
+    let dly_len = if use_delay { tap_l_samples + 8 } else { 1 };
+    let mut dly_ring_l = vec![0.0_f64; dly_len];
+    let mut dly_ring_r = vec![0.0_f64; dly_len];
+    let mut dly_w = 0usize;
+    let dly_hp_alpha = 1.0 - (-2.0 * PI * 320.0 / sr).exp();
+    let dly_lp_alpha = 1.0 - (-2.0 * PI * 4200.0 / sr).exp();
+    let mut dly_in_hp_lp = 0.0_f64;
+    let mut dly_in_lp = 0.0_f64;
+    let mut dly_fb_lp_l = 0.0_f64;
+    let mut dly_fb_lp_r = 0.0_f64;
+    let dly_fb = clean.delay_feedback as f64;
+    let dly_wet_gain = 0.42 * clean.delay_throw as f64;
+
+    // Sidechain vocal RMS envelope ducker for ping-pong delay.
+    let env_alpha = 1.0 - (-1.0 / (sr * 0.015)).exp();
+    let duck_att_alpha = 1.0 - (-1.0 / (sr * 0.012)).exp();
+    let duck_rel_alpha = 1.0 - (-1.0 / (sr * 0.160)).exp();
+    let duck_thresh_lin = db_to_linear(-28.0) as f64;
+    let min_duck_gain = db_to_linear(-14.0) as f64;
+    let mut vocal_env_sq = 0.0_f64;
+    let mut duck_gain = 1.0_f64;
+    let mut min_duck_seen = 1.0_f64;
+    let mut ducked_frames = 0usize;
+    let mut side_energy_acc = 0.0_f64;
+
+    let (ch_l, ch_r) = {
+        let (left_slice, right_slice) = vocal.channels.split_at_mut(1);
+        (&mut left_slice[0], &mut right_slice[0])
+    };
+
+    for i in 0..frames {
+        let dry_l = if ch_l[i].is_finite() { ch_l[i] as f64 } else { 0.0 };
+        let dry_r = if ch_r[i].is_finite() { ch_r[i] as f64 } else { 0.0 };
+        let mono = 0.5 * (dry_l + dry_r);
+
+        let mut wet_l = 0.0_f64;
+        let mut wet_r = 0.0_f64;
+
+        if use_doubler {
+            dbl_hp_lp += (mono - dbl_hp_lp) * dbl_hp_alpha;
+            let hp = mono - dbl_hp_lp;
+            dbl_lp += (hp - dbl_lp) * dbl_lp_alpha;
+            dbl_ring[dbl_w] = dbl_lp;
+
+            let lfo = lfo_phase.sin();
+            lfo_phase += lfo_inc;
+            if lfo_phase >= 2.0 * PI {
+                lfo_phase -= 2.0 * PI;
+            }
+
+            let delay_l = (dbl_base_l + dbl_mod_depth * lfo).clamp(1.0, (dbl_len - 2) as f64);
+            let delay_r = (dbl_base_r - dbl_mod_depth * lfo).clamp(1.0, (dbl_len - 2) as f64);
+
+            let read_frac = |ring: &[f64], w: usize, d: f64| -> f64 {
+                let len = ring.len();
+                let d_int = d.floor() as usize;
+                let frac = d - d_int as f64;
+                let idx0 = (w + len - d_int) % len;
+                let idx1 = (w + len - d_int - 1) % len;
+                ring[idx0] * (1.0 - frac) + ring[idx1] * frac
+            };
+
+            let tap_l = read_frac(&dbl_ring, dbl_w, delay_l);
+            let tap_r = read_frac(&dbl_ring, dbl_w, delay_r);
+            wet_l += tap_l * dbl_gain;
+            wet_r -= tap_r * dbl_gain;
+            dbl_w = (dbl_w + 1) % dbl_len;
+        }
+
+        if use_delay {
+            vocal_env_sq += (mono * mono - vocal_env_sq) * env_alpha;
+            let rms = vocal_env_sq.sqrt();
+            let target_duck = if rms > duck_thresh_lin {
+                ducked_frames += 1;
+                let excess = ((rms / duck_thresh_lin).min(8.0) - 1.0) / 7.0;
+                1.0 - excess * (1.0 - min_duck_gain)
+            } else {
+                1.0
+            };
+            let coeff = if target_duck < duck_gain {
+                duck_att_alpha
+            } else {
+                duck_rel_alpha
+            };
+            duck_gain += (target_duck - duck_gain) * coeff;
+            if duck_gain < min_duck_seen {
+                min_duck_seen = duck_gain;
+            }
+
+            dly_in_hp_lp += (mono - dly_in_hp_lp) * dly_hp_alpha;
+            let send_hp = mono - dly_in_hp_lp;
+            dly_in_lp += (send_hp - dly_in_lp) * dly_lp_alpha;
+
+            let r_idx_l = (dly_w + dly_len - tap_l_samples) % dly_len;
+            let r_idx_r = (dly_w + dly_len - tap_r_samples) % dly_len;
+            let out_l = dly_ring_l[r_idx_l];
+            let out_r = dly_ring_r[r_idx_r];
+
+            dly_fb_lp_l += (out_l - dly_fb_lp_l) * dly_lp_alpha;
+            dly_fb_lp_r += (out_r - dly_fb_lp_r) * dly_lp_alpha;
+            dly_ring_l[dly_w] = dly_in_lp + dly_fb_lp_r * dly_fb;
+            dly_ring_r[dly_w] = dly_fb_lp_l * dly_fb;
+            dly_w = (dly_w + 1) % dly_len;
+
+            let scaled_wet = dly_wet_gain * duck_gain;
+            wet_l += out_l * scaled_wet;
+            wet_r += out_r * scaled_wet;
+        }
+
+        let soft_clip = |v: f64| -> f32 {
+            if !v.is_finite() {
+                return 0.0;
+            }
+            if v.abs() > 0.95 {
+                let sign = v.signum();
+                (sign * (0.95 + 0.05 * ((v.abs() - 0.95) / 0.05).tanh())) as f32
+            } else {
+                v as f32
+            }
+        };
+
+        let out_l = soft_clip(dry_l + wet_l);
+        let out_r = soft_clip(dry_r + wet_r);
+        ch_l[i] = out_l;
+        ch_r[i] = out_r;
+        let side = 0.5 * (out_l as f64 - out_r as f64);
+        side_energy_acc += side * side;
+    }
+
+    let side_rms = (side_energy_acc / frames.max(1) as f64).sqrt() as f32;
+    let side_rms_db = crate::linear_to_db(side_rms);
+    let max_delay_duck_db = if use_delay && min_duck_seen < 0.999 {
+        crate::linear_to_db(min_duck_seen as f32)
+    } else {
+        0.0
+    };
+
+    VocalSpaceFxReport {
+        stereo_doubler: clean.stereo_doubler,
+        delay_throw: clean.delay_throw,
+        delay_time_ms: clean.delay_time_ms,
+        delay_feedback: clean.delay_feedback,
+        side_rms_db,
+        delay_ducked_frames_pct: if use_delay {
+            (ducked_frames as f32 / frames.max(1) as f32) * 100.0
+        } else {
+            0.0
+        },
+        max_delay_duck_db,
+    }
+}
+
 /// Request to remix a surgically patched vocal stem with its original backing track and export a
 /// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1687,6 +1980,18 @@ pub struct VocalBackingRemixRequest {
     /// Maximum per-phrase timing shift in ms (`0.0..=40.0`, default `40.0`).
     #[serde(default = "default_timing_align_max_ms")]
     pub timing_max_shift_ms: f32,
+    /// Band-limited Haas + LFO micro-chorus stereo doubler intensity (`0.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub stereo_doubler: f32,
+    /// Sidechain-ducked warm ping-pong delay throw intensity (`0.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub delay_throw: f32,
+    /// Ping-pong delay primary tap time in ms (`80.0..=800.0`, default `260.0`).
+    #[serde(default = "default_space_delay_time_ms")]
+    pub delay_time_ms: f32,
+    /// Ping-pong delay feedback ratio (`0.0..=0.72`, default `0.35`).
+    #[serde(default = "default_space_delay_feedback")]
+    pub delay_feedback: f32,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -1714,6 +2019,8 @@ pub struct VocalBackingRemixResult {
     pub spectral_match: Option<SpectralMatchReport>,
     #[serde(default)]
     pub timing_alignment: Option<PhraseAlignmentReport>,
+    #[serde(default)]
+    pub space_fx_report: Option<VocalSpaceFxReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -1860,7 +2167,8 @@ pub fn remix_vocal_with_backing_file(
     let comp_info = configure_mix_rack_expression(&mut params, expr_params);
     let expression_report = apply_vocal_expression_in_place(&mut vocal_stereo, expr_params, Some(comp_info));
 
-    // Generate optional studio harmony stem (or zero-allocation empty buffer when Off).
+    // Generate optional studio harmony stem (or zero-allocation empty buffer when Off)
+    // before vocal space FX so YIN-FFT pitch tracking operates on the clean dry vocal.
     let (harmony_buf, harmony_report) = if req.harmony_mode.is_enabled() {
         let (buf, report) = generate_studio_harmony_stem(
             &vocal_stereo,
@@ -1877,6 +2185,18 @@ pub fn remix_vocal_with_backing_file(
             },
             None,
         )
+    };
+    let space_params = VocalSpaceFxParams {
+        stereo_doubler: req.stereo_doubler,
+        delay_throw: req.delay_throw,
+        delay_time_ms: req.delay_time_ms,
+        delay_feedback: req.delay_feedback,
+    }
+    .sanitized();
+    let space_fx_report = if space_params.is_active() {
+        Some(apply_vocal_space_fx_in_place(&mut vocal_stereo, space_params))
+    } else {
+        None
     };
     let (mut mixed, _) = render_master_offline(
         &backing_stereo,
@@ -1925,6 +2245,7 @@ pub fn remix_vocal_with_backing_file(
         expression_report: Some(expression_report),
         spectral_match,
         timing_alignment,
+        space_fx_report,
         qc,
     })
 }
@@ -2397,6 +2718,10 @@ mod tests {
             reference_match_strength: 0.65,
             timing_reference_vocal_path: None,
             timing_max_shift_ms: 40.0,
+            stereo_doubler: 0.0,
+            delay_throw: 0.0,
+            delay_time_ms: 260.0,
+            delay_feedback: 0.35,
         })
         .unwrap();
 
@@ -2454,6 +2779,10 @@ mod tests {
             reference_match_strength: f32::INFINITY,
             timing_reference_vocal_path: None,
             timing_max_shift_ms: f32::NAN,
+            stereo_doubler: f32::NAN,
+            delay_throw: f32::INFINITY,
+            delay_time_ms: f32::NEG_INFINITY,
+            delay_feedback: f32::NAN,
         })
         .unwrap();
 
@@ -2570,6 +2899,10 @@ mod tests {
             reference_match_strength: 0.65,
             timing_reference_vocal_path: None,
             timing_max_shift_ms: 40.0,
+            stereo_doubler: 0.0,
+            delay_throw: 0.0,
+            delay_time_ms: 260.0,
+            delay_feedback: 0.35,
         })
         .unwrap();
 
@@ -2701,6 +3034,10 @@ mod tests {
             reference_match_strength: 0.65,
             timing_reference_vocal_path: None,
             timing_max_shift_ms: 40.0,
+            stereo_doubler: 0.0,
+            delay_throw: 0.0,
+            delay_time_ms: 260.0,
+            delay_feedback: 0.35,
         })
         .unwrap();
 
@@ -2931,5 +3268,83 @@ mod tests {
         assert_eq!(rep_nan.strength, 0.0);
         assert_eq!(rep_nan.max_boost_db, 0.0);
         assert!(target.channels.iter().all(|c| c.iter().all(|s| s.is_finite())));
+    }
+
+    #[test]
+    fn vocal_space_fx_creates_stereo_doubler_width_and_ducks_ping_pong_delay_tail() {
+        let sr = 48_000u32;
+        let frames = (sr as usize) * 2; // 2.0s: 0.0-0.6s vocal phrase, 0.6-2.0s silence for delay tail bloom
+        let phrase_end = (sr as usize * 6) / 10;
+        let mut mono = vec![0.0_f32; frames];
+        for (i, s) in mono.iter_mut().take(phrase_end).enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.35 * (2.0 * std::f32::consts::PI * 520.0 * t).sin();
+        }
+
+        // 1) Bit-exact zero-allocation bypass when both effects are 0.0
+        let mut bypass_buf = AudioBuffer::from_planar(sr, vec![mono.clone(), mono.clone()]).unwrap();
+        let rep_off = apply_vocal_space_fx_in_place(&mut bypass_buf, VocalSpaceFxParams::default());
+        assert_eq!(rep_off.stereo_doubler, 0.0);
+        assert_eq!(rep_off.delay_throw, 0.0);
+        assert_eq!(bypass_buf.channels[0], mono);
+        assert_eq!(bypass_buf.channels[1], mono);
+
+        // 2) Active micro-doubler + ducked ping-pong delay throw
+        let mut fx_buf = AudioBuffer::from_planar(sr, vec![mono.clone(), mono.clone()]).unwrap();
+        let rep = apply_vocal_space_fx_in_place(
+            &mut fx_buf,
+            VocalSpaceFxParams {
+                stereo_doubler: 0.75,
+                delay_throw: 0.85,
+                delay_time_ms: 240.0,
+                delay_feedback: 0.45,
+            },
+        );
+        assert!(fx_buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite() && s.abs() <= 1.0)));
+        assert!(rep.side_rms_db > -45.0, "expected audible stereo width, got {} dB", rep.side_rms_db);
+        assert!(
+            rep.delay_ducked_frames_pct > 20.0 && rep.max_delay_duck_db < -4.0,
+            "expected vocal sidechain ducking, got {:?}",
+            rep
+        );
+
+        // Delay tail must bloom into the silent region after 0.6s with distinct L/R ping-pong energy.
+        let tail_start = (sr as usize * 7) / 10;
+        let tail_end = (sr as usize * 15) / 10;
+        let tail_l_energy: f32 = fx_buf.channels[0][tail_start..tail_end].iter().map(|s| s * s).sum();
+        let tail_r_energy: f32 = fx_buf.channels[1][tail_start..tail_end].iter().map(|s| s * s).sum();
+        let tail_lr_diff: f32 = fx_buf.channels[0][tail_start..tail_end]
+            .iter()
+            .zip(fx_buf.channels[1][tail_start..tail_end].iter())
+            .map(|(l, r)| (l - r).abs())
+            .sum();
+        assert!(tail_l_energy > 1e-2 && tail_r_energy > 1e-2, "expected audible L/R ping-pong tail");
+        assert!(tail_lr_diff > 1.0, "expected distinct L/R ping-pong stereo bounces");
+    }
+
+    #[test]
+    fn red_team_vocal_space_fx_sanitizes_nan_inf_feedback_and_mono_input() {
+        let sr = 48_000u32;
+        let mut mono_buf = AudioBuffer::from_planar(sr, vec![vec![0.3_f32; 24_000]]).unwrap();
+        mono_buf.channels[0][100] = f32::NAN;
+        mono_buf.channels[0][200] = f32::INFINITY;
+        mono_buf.channels[0][300] = f32::NEG_INFINITY;
+
+        // Extreme / non-finite feedback & delay time must stay strictly bounded and finite.
+        let rep = apply_vocal_space_fx_in_place(
+            &mut mono_buf,
+            VocalSpaceFxParams {
+                stereo_doubler: 99.0,
+                delay_throw: 5.0,
+                delay_time_ms: f32::NAN,
+                delay_feedback: 9.9,
+            },
+        );
+        assert_eq!(mono_buf.num_channels(), 2, "mono input should promote cleanly to stereo");
+        assert!((rep.stereo_doubler - 1.0).abs() < 1e-5);
+        assert!((rep.delay_throw - 1.0).abs() < 1e-5);
+        assert!((rep.delay_time_ms - 260.0).abs() < 1e-5);
+        assert!((rep.delay_feedback - 0.72).abs() < 1e-5);
+        assert!(mono_buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite() && s.abs() <= 1.0)));
     }
 }

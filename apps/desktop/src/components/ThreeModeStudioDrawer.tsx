@@ -174,6 +174,9 @@ export function ThreeModeStudioDrawer({
   const [remixPresenceDb, setRemixPresenceDb] = useState(0);
   const [remixPlosiveGuard, setRemixPlosiveGuard] = useState(0);
   const [remixDeesserAmount, setRemixDeesserAmount] = useState(0.35);
+  const [remixStereoDoubler, setRemixStereoDoubler] = useState(0);
+  const [remixDelayThrow, setRemixDelayThrow] = useState(0);
+  const [remixDelayMs, setRemixDelayMs] = useState(260);
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -1831,6 +1834,10 @@ export function ThreeModeStudioDrawer({
           reference_match_strength: remixRefToneStrength,
           timing_reference_vocal_path: remixAlignRefVocalPath.trim() ? remixAlignRefVocalPath.trim() : null,
           timing_max_shift_ms: 40.0,
+          stereo_doubler: remixStereoDoubler,
+          delay_throw: remixDelayThrow,
+          delay_time_ms: remixDelayMs,
+          delay_feedback: 0.35,
         },
       });
       setRemixResult(res);
@@ -4408,6 +4415,44 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 52 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="220 Hz–7.5 kHz 限带 Haas + 反相微调制立体声人声加倍（0% 关闭）">
+                          微加倍 <span className="mono">{Math.round(remixStereoDoubler * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixStereoDoubler}
+                            onChange={(e) => setRemixStereoDoubler(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="人声包络侧链闪避乒乓延迟尾音（演唱时自动闪避最高 -14 dB，句尾立体声自然绽放）">
+                          延迟尾音 <span className="mono">{Math.round(remixDelayThrow * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixDelayThrow}
+                            onChange={(e) => setRemixDelayThrow(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
+                        {remixDelayThrow > 0.01 && (
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="乒乓延迟主拍时长 (80–800 ms，右声道自动半拍回弹)">
+                            延迟 <span className="mono">{remixDelayMs}ms</span>
+                            <input
+                              type="range"
+                              min={80}
+                              max={640}
+                              step={20}
+                              value={remixDelayMs}
+                              onChange={(e) => setRemixDelayMs(Number(e.target.value))}
+                              style={{ width: 52 }}
+                            />
+                          </label>
+                        )}
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4454,6 +4499,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
                             {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
+                            {remixResult.space_fx_report ? ` · 空间微加倍 ${Math.round(remixResult.space_fx_report.stereo_doubler * 100)}% / 闪避延迟 ${Math.round(remixResult.space_fx_report.delay_throw * 100)}% (${Math.round(remixResult.space_fx_report.delay_time_ms)}ms)` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
                           {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}

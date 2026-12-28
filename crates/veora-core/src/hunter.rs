@@ -3959,6 +3959,10 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 reference_match_strength: 0.65,
                 timing_reference_vocal_path: None,
                 timing_max_shift_ms: 40.0,
+                stereo_doubler: 0.0,
+                delay_throw: 0.0,
+                delay_time_ms: 260.0,
+                delay_feedback: 0.35,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {

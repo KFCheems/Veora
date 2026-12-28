@@ -2417,6 +2417,18 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let timing_max_shift_ms = parse_arg(args, "--align-max-ms")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(40.0);
+    let stereo_doubler = parse_arg(args, "--doubler")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let delay_throw = parse_arg(args, "--delay-throw")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let delay_time_ms = parse_arg(args, "--delay-ms")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(260.0);
+    let delay_feedback = parse_arg(args, "--delay-feedback")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.35);
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2443,6 +2455,10 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         reference_match_strength,
         timing_reference_vocal_path,
         timing_max_shift_ms,
+        stereo_doubler,
+        delay_throw,
+        delay_time_ms,
+        delay_feedback,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2483,8 +2499,21 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let space_desc = res
+            .space_fx_report
+            .as_ref()
+            .map(|s| {
+                format!(
+                    " / space dbl {:.0}% + delay {:.0}% ({:.0} ms, duck {:.1} dB)",
+                    s.stereo_doubler * 100.0,
+                    s.delay_throw * 100.0,
+                    s.delay_time_ms,
+                    s.max_delay_duck_db
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2496,6 +2525,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             harmony_desc,
             tone_desc,
             align_desc,
+            space_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant
