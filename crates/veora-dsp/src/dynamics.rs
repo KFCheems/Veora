@@ -442,6 +442,7 @@ pub struct SidechainPocketDucker {
     bell_l: Bq,
     bell_r: Bq,
     update_countdown: usize,
+    last_mid_only: bool,
     gr_db: f32,
 }
 
@@ -456,6 +457,7 @@ impl SidechainPocketDucker {
             bell_l: Bq::default(),
             bell_r: Bq::default(),
             update_countdown: 0,
+            last_mid_only: true,
             gr_db: 0.0,
         }
     }
@@ -465,6 +467,7 @@ impl SidechainPocketDucker {
         self.bell_l.reset();
         self.bell_r.reset();
         self.update_countdown = 0;
+        self.last_mid_only = true;
         self.gr_db = 0.0;
     }
 
@@ -513,9 +516,10 @@ impl SidechainPocketDucker {
         let cut_db = -drive * depth;
         self.gr_db = cut_db;
 
-        // Recompute peaking biquad every 32 samples (~0.66 ms @ 48 kHz) for negligible CPU cost & zero zipper.
-        if self.update_countdown == 0 {
+        // Recompute peaking biquad every 32 samples (~0.66 ms @ 48 kHz) or immediately if `mid_only` toggles.
+        if self.update_countdown == 0 || params.mid_only != self.last_mid_only {
             self.update_countdown = 32;
+            self.last_mid_only = params.mid_only;
             self.bell_l
                 .set_peaking(self.sample_rate, freq_hz as f64, 0.85, cut_db as f64);
             if !params.mid_only {
@@ -529,17 +533,17 @@ impl SidechainPocketDucker {
             self.update_countdown -= 1;
         }
 
+        let bl = if backing_l.is_finite() { *backing_l as f64 } else { 0.0 };
+        let br = if backing_r.is_finite() { *backing_r as f64 } else { 0.0 };
         if params.mid_only {
-            let bl = if backing_l.is_finite() { *backing_l as f64 } else { 0.0 };
-            let br = if backing_r.is_finite() { *backing_r as f64 } else { 0.0 };
             let mid = 0.5 * (bl + br);
             let side = 0.5 * (bl - br);
             let mid_out = self.bell_l.process(mid);
             *backing_l = (mid_out + side) as f32;
             *backing_r = (mid_out - side) as f32;
         } else {
-            *backing_l = self.bell_l.process(*backing_l as f64) as f32;
-            *backing_r = self.bell_r.process(*backing_r as f64) as f32;
+            *backing_l = self.bell_l.process(bl) as f32;
+            *backing_r = self.bell_r.process(br) as f32;
         }
     }
 }
@@ -623,5 +627,22 @@ mod tests {
         ducker.process_stereo(0.5, &mut l, &mut r, &nan_depth);
         assert_eq!(ducker.gain_reduction_db(), 0.0);
         assert!(l.is_finite() && r.is_finite());
+
+        // Switching mid_only true -> false mid-countdown with NaN/Inf backing samples must not mute R or poison biquad state.
+        let mut ducker_sw = SidechainPocketDucker::new(48_000);
+        let p_mid = PocketDuckerParams::default();
+        let p_lr = PocketDuckerParams { mid_only: false, ..p_mid };
+        let mut ml = 0.25_f32;
+        let mut mr = 0.25_f32;
+        ducker_sw.process_stereo(0.4, &mut ml, &mut mr, &p_mid);
+        let mut bad_l = f32::NAN;
+        let mut bad_r = f32::INFINITY;
+        ducker_sw.process_stereo(0.4, &mut bad_l, &mut bad_r, &p_lr);
+        assert!(bad_l.is_finite() && bad_r.is_finite());
+        let mut clean_l = 0.25_f32;
+        let mut clean_r = 0.25_f32;
+        ducker_sw.process_stereo(0.4, &mut clean_l, &mut clean_r, &p_lr);
+        assert!(clean_l.is_finite() && clean_r.is_finite());
+        assert!(clean_r.abs() > 0.05, "bell_r must not have stale zero coeffs after mid_only toggle: {clean_r}");
     }
 }

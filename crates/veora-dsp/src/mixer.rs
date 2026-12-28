@@ -2363,7 +2363,7 @@ pub fn remix_vocal_with_backing_file(
         spectral_match,
         timing_alignment,
         space_fx_report,
-        mid_side_pocket: req.mid_side_pocket,
+        mid_side_pocket: req.mid_side_pocket && params.pocket_ducker.enabled,
         pocket_depth_db,
         qc,
     })

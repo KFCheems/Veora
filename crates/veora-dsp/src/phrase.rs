@@ -514,8 +514,16 @@ pub fn estimate_tempo_bpm(audio: &AudioBuffer) -> TempoEstimate {
             continue;
         }
         let ac1 = ac_val.max(0.0);
-        let ac2 = autocorr_at(lag * 2).max(0.0);
-        let ac3 = autocorr_at(lag * 3).max(0.0);
+        let ac2 = ac_table
+            .get(lag * 2)
+            .copied()
+            .unwrap_or_else(|| autocorr_at(lag * 2))
+            .max(0.0);
+        let ac3 = ac_table
+            .get(lag * 3)
+            .copied()
+            .unwrap_or_else(|| autocorr_at(lag * 3))
+            .max(0.0);
         let oct_dist = (bpm / 118.0).log2();
         let prior = (-0.5 * (oct_dist / 0.65).powi(2)).exp();
         let score = (ac1 + 0.45 * ac2 + 0.20 * ac3) * (0.72 + 0.28 * prior);
@@ -610,6 +618,9 @@ mod tests {
 
         let tiny = AudioBuffer::zeros(48_000, 1, 1024).unwrap();
         assert_eq!(estimate_tempo_bpm(&tiny).bpm, 0.0);
+
+        let dc = AudioBuffer::from_planar(48_000, vec![vec![0.25_f32; 48_000 * 4]]).unwrap();
+        assert_eq!(estimate_tempo_bpm(&dc).bpm, 0.0);
 
         let mut nan_poisoned = synth_click_track(48_000, 6.0, 128.0);
         nan_poisoned.channels[0][500] = f32::NAN;
