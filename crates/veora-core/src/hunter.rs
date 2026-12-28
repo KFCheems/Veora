@@ -3337,6 +3337,8 @@ pub struct DuetSegment {
     pub rms_db: f32,
     pub energy_rank: f32,
     pub is_chorus: bool,
+    #[serde(default)]
+    pub lyric_text: Option<String>,
 }
 
 /// Full phrase-level routing plan computed from a guide vocal stem.
@@ -3378,6 +3380,9 @@ pub struct DuetCoverRequest {
     pub master_preset: Option<LoudnessPreset>,
     #[serde(default)]
     pub master_format: Option<ExportBitDepth>,
+    /// Optional `.lrc` / `.srt` lyric file guiding phrase boundaries and `[A]`/`[B]`/`[合]` roles.
+    #[serde(default)]
+    pub lyrics_path: Option<String>,
 }
 
 fn default_duet_chorus_rank() -> f32 {
@@ -3521,6 +3526,198 @@ pub fn plan_duet_phrases(
             rms_db: (rms_db * 10.0).round() / 10.0,
             energy_rank: (rank * 1000.0).round() / 1000.0,
             is_chorus,
+            lyric_text: None,
+        });
+    }
+
+    DuetPhrasePlan {
+        total_duration_sec: (total_duration_sec * 1000.0).round() / 1000.0,
+        mode,
+        chorus_threshold_rank: threshold,
+        lead_a_sec: (lead_a_sec * 1000.0).round() / 1000.0,
+        lead_b_sec: (lead_b_sec * 1000.0).round() / 1000.0,
+        both_duet_sec: (both_duet_sec * 1000.0).round() / 1000.0,
+        segments,
+    }
+}
+
+/// Build a `DuetPhrasePlan` directly from parsed LRC/SRT lyric lines.
+/// Explicit speaker tags (`[A]`/`[B]`/`[合]`/`[All]`) take precedence over `DuetRoutingMode`;
+/// untagged lines follow `mode` and energy-ranked chorus detection on lyric sentence boundaries.
+pub fn plan_duet_phrases_from_lyrics(
+    vocal: &AudioBuffer,
+    lyrics: &crate::lyrics::ParsedLyrics,
+    mode: DuetRoutingMode,
+    chorus_rank_threshold: f32,
+) -> DuetPhrasePlan {
+    let sr = vocal.sample_rate.max(1);
+    let n = vocal.num_frames();
+    let total_duration_sec = n as f64 / sr as f64;
+    let threshold = if chorus_rank_threshold.is_finite() {
+        chorus_rank_threshold.clamp(0.0, 1.0)
+    } else {
+        0.70
+    };
+
+    if n == 0 || lyrics.lines.is_empty() {
+        return plan_duet_phrases(vocal, mode, threshold);
+    }
+
+    let mono = sanitized_mono_downmix(vocal);
+    let compute_rms_db = |start_s: f64, end_s: f64| -> f32 {
+        let s_idx = ((start_s.max(0.0) * sr as f64).round() as usize).min(n);
+        let e_idx = ((end_s.max(0.0) * sr as f64).round() as usize).min(n);
+        if e_idx <= s_idx {
+            return -90.0;
+        }
+        let mut sq = 0.0_f64;
+        for &v in &mono[s_idx..e_idx] {
+            sq += (v as f64) * (v as f64);
+        }
+        let rms = (sq / (e_idx - s_idx) as f64).sqrt();
+        if rms <= 1e-6 {
+            -90.0
+        } else {
+            (20.0 * rms.log10()) as f32
+        }
+    };
+
+    // Collect clipped lyric windows inside [0, total_duration_sec] and fill leading/trailing spans.
+    struct RawSpan {
+        start_sec: f64,
+        end_sec: f64,
+        speaker_tag: Option<crate::lyrics::LyricSpeakerTag>,
+        lyric_text: Option<String>,
+        rms_db: f32,
+    }
+
+    let mut spans: Vec<RawSpan> = Vec::with_capacity(lyrics.lines.len() + 2);
+    let mut cursor = 0.0_f64;
+    for line in &lyrics.lines {
+        let s = line.start_sec.clamp(0.0, total_duration_sec);
+        let e = line.end_sec.clamp(0.0, total_duration_sec);
+        if e <= s + 0.02 {
+            continue;
+        }
+        if s > cursor + 0.05 {
+            spans.push(RawSpan {
+                start_sec: cursor,
+                end_sec: s,
+                speaker_tag: None,
+                lyric_text: None,
+                rms_db: compute_rms_db(cursor, s),
+            });
+        }
+        let clipped_start = s.max(cursor);
+        if e > clipped_start + 0.02 {
+            spans.push(RawSpan {
+                start_sec: clipped_start,
+                end_sec: e,
+                speaker_tag: line.speaker_tag,
+                lyric_text: Some(line.text.clone()),
+                rms_db: compute_rms_db(clipped_start, e),
+            });
+            cursor = e;
+        }
+    }
+    if total_duration_sec > cursor + 0.05 {
+        spans.push(RawSpan {
+            start_sec: cursor,
+            end_sec: total_duration_sec,
+            speaker_tag: None,
+            lyric_text: None,
+            rms_db: compute_rms_db(cursor, total_duration_sec),
+        });
+    }
+
+    if spans.is_empty() {
+        return plan_duet_phrases(vocal, mode, threshold);
+    }
+
+    // Rank lyric spans by RMS energy for chorus detection.
+    let mut rms_sorted: Vec<f32> = spans
+        .iter()
+        .filter(|s| s.lyric_text.is_some())
+        .map(|s| s.rms_db)
+        .collect();
+    rms_sorted.sort_by(|a, b| a.total_cmp(b));
+    let min_rms = rms_sorted.first().copied().unwrap_or(-60.0);
+    let max_rms = rms_sorted.last().copied().unwrap_or(-12.0);
+    let span_rms = (max_rms - min_rms).max(1e-3);
+
+    let mut segments = Vec::with_capacity(spans.len());
+    let mut lead_a_sec = 0.0_f64;
+    let mut lead_b_sec = 0.0_f64;
+    let mut both_duet_sec = 0.0_f64;
+    let mut alt_cursor = 0usize;
+
+    for (idx, sp) in spans.into_iter().enumerate() {
+        let rank = if sp.lyric_text.is_some() {
+            ((sp.rms_db - min_rms) / span_rms).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let is_chorus = sp.speaker_tag == Some(crate::lyrics::LyricSpeakerTag::BothDuet)
+            || (sp.speaker_tag.is_none() && sp.lyric_text.is_some() && rank >= threshold);
+
+        let role = if let Some(tag) = sp.speaker_tag {
+            match tag {
+                crate::lyrics::LyricSpeakerTag::LeadA => DuetVoiceRole::LeadA,
+                crate::lyrics::LyricSpeakerTag::LeadB => DuetVoiceRole::LeadB,
+                crate::lyrics::LyricSpeakerTag::BothDuet => DuetVoiceRole::BothDuet,
+            }
+        } else if sp.lyric_text.is_none() {
+            DuetVoiceRole::LeadA
+        } else {
+            match mode {
+                DuetRoutingMode::StrictAlternate => {
+                    let r = if alt_cursor % 2 == 0 {
+                        DuetVoiceRole::LeadA
+                    } else {
+                        DuetVoiceRole::LeadB
+                    };
+                    alt_cursor += 1;
+                    r
+                }
+                DuetRoutingMode::ChorusBoth => {
+                    if is_chorus {
+                        DuetVoiceRole::BothDuet
+                    } else {
+                        DuetVoiceRole::LeadA
+                    }
+                }
+                DuetRoutingMode::AlternatingPhrases => {
+                    if is_chorus {
+                        DuetVoiceRole::BothDuet
+                    } else {
+                        let r = if alt_cursor % 2 == 0 {
+                            DuetVoiceRole::LeadA
+                        } else {
+                            DuetVoiceRole::LeadB
+                        };
+                        alt_cursor += 1;
+                        r
+                    }
+                }
+            }
+        };
+
+        let dur = (sp.end_sec - sp.start_sec).max(0.0);
+        match role {
+            DuetVoiceRole::LeadA => lead_a_sec += dur,
+            DuetVoiceRole::LeadB => lead_b_sec += dur,
+            DuetVoiceRole::BothDuet => both_duet_sec += dur,
+        }
+
+        segments.push(DuetSegment {
+            index: idx,
+            start_sec: (sp.start_sec * 1000.0).round() / 1000.0,
+            end_sec: (sp.end_sec * 1000.0).round() / 1000.0,
+            role,
+            rms_db: (sp.rms_db * 10.0).round() / 10.0,
+            energy_rank: (rank * 1000.0).round() / 1000.0,
+            is_chorus,
+            lyric_text: sp.lyric_text,
         });
     }
 
@@ -3685,7 +3882,30 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
         ));
     }
 
-    let plan = plan_duet_phrases(&lead_a, req.mode, req.chorus_rank_threshold);
+    let plan = if let Some(ref lyr_path) = req.lyrics_path {
+        let trimmed = lyr_path.trim();
+        if !trimmed.is_empty() {
+            match crate::lyrics::parse_lyrics_file(Path::new(trimmed), Some(dur_a)) {
+                Ok(parsed) => plan_duet_phrases_from_lyrics(
+                    &lead_a,
+                    &parsed,
+                    req.mode,
+                    req.chorus_rank_threshold,
+                ),
+                Err(e) => {
+                    warnings.push(format!(
+                        "Failed to parse lyrics '{}': {e}; fell back to acoustic phrase segmentation.",
+                        trimmed
+                    ));
+                    plan_duet_phrases(&lead_a, req.mode, req.chorus_rank_threshold)
+                }
+            }
+        } else {
+            plan_duet_phrases(&lead_a, req.mode, req.chorus_rank_threshold)
+        }
+    } else {
+        plan_duet_phrases(&lead_a, req.mode, req.chorus_rank_threshold)
+    };
     let duet_buf = compose_duet_vocal_buffer(
         &lead_a,
         &lead_b,
@@ -3791,6 +4011,9 @@ pub struct AutonomousDuetRequest {
     pub master_format: Option<ExportBitDepth>,
     #[serde(default)]
     pub allow_online_lookup: bool,
+    /// Optional `.lrc` / `.srt` lyric file guiding duet phrase boundaries and `[A]`/`[B]`/`[合]` roles.
+    #[serde(default)]
+    pub lyrics_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4001,6 +4224,7 @@ where
         crossfade_ms: req.crossfade_ms,
         master_preset: Some(req.master_preset.unwrap_or(LoudnessPreset::Spotify)),
         master_format: Some(req.master_format.unwrap_or(ExportBitDepth::Flac24)),
+        lyrics_path: req.lyrics_path.clone(),
     })?;
 
     let mut warnings = Vec::new();
@@ -5641,6 +5865,7 @@ exit /b 0\r\n",
                 master_preset: Some(LoudnessPreset::Spotify),
                 master_format: Some(ExportBitDepth::Flac24),
                 allow_online_lookup: false,
+                lyrics_path: None,
             },
             &tmp,
             |ev| progress_vals.push(ev.progress),
@@ -5686,6 +5911,7 @@ exit /b 0\r\n",
                 master_preset: None,
                 master_format: None,
                 allow_online_lookup: false,
+                lyrics_path: None,
             },
             &tmp,
         );
@@ -5716,11 +5942,44 @@ exit /b 0\r\n",
                 master_preset: None,
                 master_format: None,
                 allow_online_lookup: false,
+                lyrics_path: None,
             },
             &tmp,
         );
         assert!(strict_err.is_err(), "StrictStudio with offline node must fail closed");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn duet_phrase_router_from_lyrics_honors_speaker_tags_and_attaches_text() {
+        let sr = INTERNAL_SAMPLE_RATE;
+        let n = sr as usize * 10;
+        let buf_a = AudioBuffer::from_planar(sr, vec![vec![0.25_f32; n]]).unwrap();
+        let lrc = "\
+[00:01.00][A] 第一句由A唱
+[00:04.00][B] 第二句由B唱
+[00:07.00][合] 第三句副歌合唱
+";
+        let parsed = crate::lyrics::parse_lyrics_text(lrc, Some(10.0)).unwrap();
+        let plan = plan_duet_phrases_from_lyrics(
+            &buf_a,
+            &parsed,
+            DuetRoutingMode::AlternatingPhrases,
+            0.70,
+        );
+        let tagged: Vec<&DuetSegment> = plan
+            .segments
+            .iter()
+            .filter(|s| s.lyric_text.is_some())
+            .collect();
+        assert_eq!(tagged.len(), 3);
+        assert_eq!(tagged[0].role, DuetVoiceRole::LeadA);
+        assert_eq!(tagged[0].lyric_text.as_deref(), Some("第一句由A唱"));
+        assert_eq!(tagged[1].role, DuetVoiceRole::LeadB);
+        assert_eq!(tagged[1].lyric_text.as_deref(), Some("第二句由B唱"));
+        assert_eq!(tagged[2].role, DuetVoiceRole::BothDuet);
+        assert!(tagged[2].is_chorus);
+        assert_eq!(tagged[2].lyric_text.as_deref(), Some("第三句副歌合唱"));
     }
 }

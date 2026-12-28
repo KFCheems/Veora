@@ -31,7 +31,9 @@ import type {
   FallbackPolicy,
   HuntTier,
   LoudnessPreset,
+  LyricLine,
   MasterExportResult,
+  ParsedLyrics,
   StudioHarmonyMode,
   StudioSessionSnapshot,
   VocalBackingRemixResult,
@@ -120,6 +122,35 @@ function fmtSec(sec: number): string {
   return `${String(m).padStart(2, "0")}:${s.toFixed(2).padStart(5, "0")}`;
 }
 
+function findLyricForWindow(
+  lyrics: ParsedLyrics | null,
+  startSec: number,
+  endSec: number
+): LyricLine | null {
+  if (!lyrics || lyrics.lines.length === 0) return null;
+  let best: LyricLine | null = null;
+  let bestOv = 0;
+  for (const line of lyrics.lines) {
+    const ov = Math.max(0, Math.min(endSec, line.end_sec) - Math.max(startSec, line.start_sec));
+    if (ov > bestOv) {
+      bestOv = ov;
+      best = line;
+    }
+  }
+  if (best) return best;
+  const mid = 0.5 * (startSec + endSec);
+  let nearest: LyricLine | null = null;
+  let nearestDist = 1.5;
+  for (const line of lyrics.lines) {
+    const dist = mid < line.start_sec ? line.start_sec - mid : mid > line.end_sec ? mid - line.end_sec : 0;
+    if (dist <= nearestDist) {
+      nearestDist = dist;
+      nearest = line;
+    }
+  }
+  return nearest;
+}
+
 export function ThreeModeStudioDrawer({
   initialTab = "qc_patch",
   hasActiveScene,
@@ -151,6 +182,9 @@ export function ThreeModeStudioDrawer({
   const [capsulePath, setCapsulePath] = useState("");
   const [qcBusy, setQcBusy] = useState(false);
   const [qcReport, setQcReport] = useState<VocalQualityReport | null>(null);
+  const [mode1LyricsPath, setMode1LyricsPath] = useState("");
+  const [mode1Lyrics, setMode1Lyrics] = useState<ParsedLyrics | null>(null);
+  const [duetLyricsPath, setDuetLyricsPath] = useState("");
   const [selectedDefectId, setSelectedDefectId] = useState<number | null>(null);
   const [patchBusy, setPatchBusy] = useState(false);
   const [patchResult, setPatchResult] = useState<SurgicalPatchResult | null>(null);
@@ -3755,13 +3789,137 @@ export function ThreeModeStudioDrawer({
                           </span>
                         )}
                         <span className="mono">{fmtSec(patchReq.start_sec)} – {fmtSec(patchReq.end_sec)}</span>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          style={{ padding: "2px 7px", fontSize: 10 }}
+                          onClick={async () => {
+                            try {
+                              const picked = await open({
+                                multiple: false,
+                                filters: [{ name: "Lyrics", extensions: ["lrc", "srt", "txt"] }],
+                              });
+                              if (typeof picked === "string" && picked.trim()) {
+                                const parsed = await invoke<ParsedLyrics>("parse_lyrics_input", {
+                                  path: picked,
+                                  rawText: null,
+                                  durationHintSec: qcReport.duration_sec,
+                                });
+                                setMode1LyricsPath(picked);
+                                setMode1Lyrics(parsed);
+                                onToast(`已载入 ${parsed.lines.length} 句歌词 (${parsed.format.toUpperCase()})`);
+                              }
+                            } catch (err) {
+                              onToast(`歌词解析失败：${String(err)}`, true);
+                            }
+                          }}
+                        >
+                          {mode1Lyrics ? `歌词 ${mode1Lyrics.lines.length} 句` : "+ 载入 .lrc/.srt 歌词"}
+                        </button>
+                        {mode1Lyrics && (
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            style={{ padding: "2px 6px", fontSize: 10 }}
+                            onClick={() => {
+                              setMode1LyricsPath("");
+                              setMode1Lyrics(null);
+                            }}
+                          >
+                            清除歌词
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
 
+                  {mode1Lyrics && mode1Lyrics.lines.length > 0 && (
+                    <div
+                      style={{
+                        maxHeight: 132,
+                        overflowY: "auto",
+                        border: "1px solid rgba(148,163,184,0.18)",
+                        borderRadius: 6,
+                        padding: "4px 6px",
+                        marginBottom: 8,
+                        background: "rgba(15,23,42,0.45)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                      }}
+                    >
+                      <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)", display: "flex", justifyContent: "space-between" }}>
+                        <span>歌词乐句定位（点击任意一句直接框选精修窗口）</span>
+                        <span>{mode1LyricsPath.split(/[\\/]/).pop()}</span>
+                      </div>
+                      {mode1Lyrics.lines.map((line) => {
+                        const defectCount = qcReport.defects.filter(
+                          (d) => d.end_sec >= line.start_sec && d.start_sec <= line.end_sec
+                        ).length;
+                        const isActive =
+                          Math.abs(patchReq.start_sec - line.start_sec) < 0.05 &&
+                          Math.abs(patchReq.end_sec - line.end_sec) < 0.05;
+                        return (
+                          <button
+                            key={line.index}
+                            type="button"
+                            onClick={() => {
+                              setPatchReq((prev) => ({
+                                ...prev,
+                                start_sec: Number(line.start_sec.toFixed(2)),
+                                end_sec: Number(Math.max(line.end_sec, line.start_sec + 0.25).toFixed(2)),
+                              }));
+                            }}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              textAlign: "left",
+                              padding: "3px 6px",
+                              borderRadius: 4,
+                              border: isActive
+                                ? "1px solid rgba(56,189,248,0.65)"
+                                : "1px solid transparent",
+                              background: isActive
+                                ? "rgba(56,189,248,0.15)"
+                                : defectCount > 0
+                                ? "rgba(239,68,68,0.10)"
+                                : "transparent",
+                              color: "var(--ink-primary)",
+                              cursor: "pointer",
+                              fontSize: 11,
+                            }}
+                          >
+                            <span style={{ display: "flex", alignItems: "center", gap: 6, overflow: "hidden" }}>
+                              <span className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)", flexShrink: 0 }}>
+                                {fmtSec(line.start_sec)}
+                              </span>
+                              {line.speaker_tag && (
+                                <span className="tm-badge" style={{ fontSize: 9, padding: "1px 4px" }}>
+                                  {line.speaker_tag === "lead_a" ? "A" : line.speaker_tag === "lead_b" ? "B" : "合"}
+                                </span>
+                              )}
+                              <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                {line.text}
+                              </span>
+                            </span>
+                            {defectCount > 0 && (
+                              <span className="tm-badge danger" style={{ fontSize: 9.5, flexShrink: 0 }}>
+                                {defectCount} 缺陷
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {qcReport.defects.length > 0 ? (
                     <div className="tm-list">
-                      {qcReport.defects.map((d) => (
+                      {qcReport.defects.map((d) => {
+                        const matchedLyric = findLyricForWindow(mode1Lyrics, d.start_sec, d.end_sec);
+                        return (
                         <div
                           key={d.id}
                           className={`tm-list-item ${selectedDefectId === d.id ? "selected" : ""}`}
@@ -3769,11 +3927,16 @@ export function ThreeModeStudioDrawer({
                           style={{ cursor: "pointer" }}
                         >
                           <div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                               <span className="tm-badge danger">{DEFECT_LABEL[d.kind]}</span>
                               <span className="mono" style={{ fontSize: 11 }}>
                                 {fmtSec(d.start_sec)} → {fmtSec(d.end_sec)}
                               </span>
+                              {matchedLyric && (
+                                <span style={{ fontSize: 11, color: "#7dd3fc" }}>
+                                  「{matchedLyric.text}」
+                                </span>
+                              )}
                             </div>
                             <div style={{ fontSize: 11, color: "var(--ink-secondary)", marginTop: 3 }}>
                               {d.summary}
@@ -3783,7 +3946,8 @@ export function ThreeModeStudioDrawer({
                             sev {(d.severity * 100).toFixed(0)}%
                           </span>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div style={{ fontSize: 11.5, color: "#7dffb0" }}>
@@ -5727,6 +5891,27 @@ export function ThreeModeStudioDrawer({
                   </div>
                 </>
               )}
+              <div className="tm-row" style={{ gap: 6 }}>
+                <input
+                  className="tm-input"
+                  value={duetLyricsPath}
+                  onChange={(e) => setDuetLyricsPath(e.target.value)}
+                  placeholder="可选 .lrc/.srt 歌词路径（支持 [A]/[B]/[合] 按句直指分配角色）"
+                />
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={async () => {
+                    const picked = await open({
+                      multiple: false,
+                      filters: [{ name: "Lyrics", extensions: ["lrc", "srt", "txt"] }],
+                    });
+                    if (typeof picked === "string") setDuetLyricsPath(picked);
+                  }}
+                >
+                  选歌词
+                </button>
+              </div>
               <div className="tm-row" style={{ gap: 8, flexWrap: "wrap" }}>
                 <select
                   className="tm-input"
@@ -5771,6 +5956,7 @@ export function ThreeModeStudioDrawer({
                           master_preset: "spotify",
                           master_format: "flac24",
                           allow_online_lookup: allowOnline,
+                          lyrics_path: duetLyricsPath.trim() || null,
                         };
                         const res = await invoke<AutonomousDuetOutcome>(
                           "execute_autonomous_duet_cmd",
@@ -5793,6 +5979,7 @@ export function ThreeModeStudioDrawer({
                           duet_pan_width: duetPanWidth,
                           master_preset: "spotify",
                           master_format: "flac24",
+                          lyrics_path: duetLyricsPath.trim() || null,
                         };
                         const res = await invoke<DuetCoverOutcome>("execute_duet_cover_cmd", { request: req });
                         setDuetOutcome(res);
@@ -5836,7 +6023,7 @@ export function ThreeModeStudioDrawer({
                       return (
                         <div
                           key={seg.index}
-                          title={`#${seg.index + 1} ${seg.start_sec.toFixed(1)}s–${seg.end_sec.toFixed(1)}s · ${seg.role}`}
+                          title={`#${seg.index + 1} ${seg.start_sec.toFixed(1)}s–${seg.end_sec.toFixed(1)}s · ${seg.role}${seg.lyric_text ? ` · 「${seg.lyric_text}」` : ""}`}
                           style={{ width: `${Math.max(widthPct, 0.5)}%`, background: bg }}
                         />
                       );

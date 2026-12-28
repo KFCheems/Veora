@@ -16,6 +16,7 @@ pub mod fixtures;
 pub mod hunter;
 pub mod live_vc;
 pub mod local_onnx;
+pub mod lyrics;
 pub mod models;
 pub mod neural_bridge;
 pub mod patch;
@@ -47,8 +48,8 @@ pub use hunter::{
     download_community_rvc_model, download_public_sourcing_audio, execute_autonomous_cover,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
     execute_autonomous_duet, execute_autonomous_duet_with_progress, execute_duet_cover_file,
-    hunt_voice_waterfall, parse_cover_intent, plan_duet_phrases, AutonomousDuetOutcome,
-    AutonomousDuetRequest,
+    hunt_voice_waterfall, parse_cover_intent, plan_duet_phrases, plan_duet_phrases_from_lyrics,
+    AutonomousDuetOutcome, AutonomousDuetRequest,
     recommend_transpose_semitones, validate_hf_repo_id, AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, AutonomousStageStatus, AutonomousStepReport,
     BatchCoverQueueItem, BatchCoverQueueItemResult, BatchCoverQueueOutcome, BatchCoverQueueRequest,
@@ -75,6 +76,10 @@ pub use local_onnx::{
     LocalOnnxBweResult, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result,
     LocalOnnxRvcRequest, LocalOnnxRvcResult, LocalOnnxStatus, OnnxSessionKey, OnnxSessionPool,
     OnnxSessionPoolStats, RvcChunkWindow, RvcFeatureIndex,
+};
+pub use lyrics::{
+    annotate_defects_with_lyrics, parse_lyrics_file, parse_lyrics_text, AnnotatedDefect,
+    LyricFormat, LyricLine, LyricSpeakerTag, ParsedLyrics, MAX_LYRICS_FILE_BYTES, MAX_LYRIC_LINES,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

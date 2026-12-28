@@ -1325,6 +1325,25 @@ export type DuetRoutingMode =
   | "strict_alternate"
   | "chorus_both";
 
+export type LyricFormat = "lrc" | "srt";
+export type LyricSpeakerTag = "lead_a" | "lead_b" | "both_duet";
+
+export interface LyricLine {
+  index: number;
+  start_sec: number;
+  end_sec: number;
+  text: string;
+  speaker_tag?: LyricSpeakerTag | null;
+}
+
+export interface ParsedLyrics {
+  format: LyricFormat;
+  offset_ms: number;
+  duration_sec: number;
+  has_speaker_tags: boolean;
+  lines: LyricLine[];
+}
+
 export interface DuetSegment {
   index: number;
   start_sec: number;
@@ -1333,6 +1352,7 @@ export interface DuetSegment {
   rms_db: number;
   energy_rank: number;
   is_chorus: boolean;
+  lyric_text?: string | null;
 }
 
 export interface DuetPhrasePlan {
@@ -1357,6 +1377,7 @@ export interface DuetCoverRequest {
   crossfade_ms?: number;
   master_preset?: LoudnessPreset | null;
   master_format?: ExportBitDepth | null;
+  lyrics_path?: string | null;
 }
 
 export interface DuetCoverOutcome {
@@ -1418,6 +1439,7 @@ export interface AutonomousDuetRequest {
   master_preset?: LoudnessPreset | null;
   master_format?: ExportBitDepth | null;
   allow_online_lookup?: boolean;
+  lyrics_path?: string | null;
 }
 
 export interface AutonomousDuetOutcome {

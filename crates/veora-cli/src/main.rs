@@ -260,6 +260,7 @@ fn run_duet(args: &[String]) {
         _ => ExportBitDepth::Flac24,
     });
     let as_json = args.iter().any(|a| a == "--json");
+    let lyrics_path = parse_arg(args, "--lyrics");
 
     if let (Some(song_audio_path), Some(character_a), Some(character_b)) = (
         parse_arg(args, "--song"),
@@ -285,6 +286,7 @@ fn run_duet(args: &[String]) {
             master_preset,
             master_format,
             allow_online_lookup: args.iter().any(|a| a == "--online"),
+            lyrics_path: lyrics_path.clone(),
         };
         let outcome = veora_core::execute_autonomous_duet(&req, &data_dir).unwrap_or_else(|e| {
             eprintln!("Autonomous duet cover failed: {e}");
@@ -340,6 +342,7 @@ fn run_duet(args: &[String]) {
         crossfade_ms,
         master_preset,
         master_format,
+        lyrics_path,
     };
     let outcome = execute_duet_cover_file(&req).unwrap_or_else(|e| {
         eprintln!("Duet cover failed: {e}");
@@ -589,17 +592,41 @@ fn run_inspect_qc(args: &[String]) {
             std::process::exit(1);
         });
     let as_json = args.iter().any(|a| a == "--json");
+    let lyrics_path = parse_arg(args, "--lyrics");
 
     let audio = decode_audio_file(Path::new(&vocal_path)).unwrap_or_else(|e| {
         eprintln!("Failed to decode {}: {e}", vocal_path);
         std::process::exit(1);
     });
     let report = inspect_vocal_quality(&audio);
+    let parsed_lyrics = lyrics_path.as_deref().map(|lp| {
+        veora_core::parse_lyrics_file(Path::new(lp), Some(report.duration_sec as f64))
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to parse lyrics {}: {e}", lp);
+                std::process::exit(1);
+            })
+    });
+    let annotated = parsed_lyrics
+        .as_ref()
+        .map(|lyr| veora_core::annotate_defects_with_lyrics(&report.defects, lyr));
+
     if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).expect("serialize qc report")
-        );
+        if let (Some(ref lyr), Some(ref ann)) = (parsed_lyrics, annotated) {
+            let payload = serde_json::json!({
+                "report": report,
+                "lyrics": lyr,
+                "annotated_defects": ann,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).expect("serialize qc+lyrics report")
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).expect("serialize qc report")
+            );
+        }
         return;
     }
 
@@ -619,9 +646,15 @@ fn run_inspect_qc(args: &[String]) {
         report.defect_counts.sibilance_spikes,
         report.defect_counts.voicing_dropouts
     );
-    for d in report.defects.iter().take(20) {
+    for (idx, d) in report.defects.iter().take(20).enumerate() {
+        let lyric_tag = annotated
+            .as_ref()
+            .and_then(|a| a.get(idx))
+            .and_then(|a| a.lyric_text.as_deref())
+            .map(|t| format!(" | lyric: \"{}\"", t))
+            .unwrap_or_default();
         println!(
-            "  #{:<2} [{:>6.2}s - {:>6.2}s] sev={:.2} {:?}: {} | suggest: pitch={:+.1}st deess={:.2} declip={:.2} gain={:+.1}dB",
+            "  #{:<2} [{:>6.2}s - {:>6.2}s] sev={:.2} {:?}: {} | suggest: pitch={:+.1}st deess={:.2} declip={:.2} gain={:+.1}dB{}",
             d.id,
             d.start_sec,
             d.end_sec,
@@ -631,7 +664,8 @@ fn run_inspect_qc(args: &[String]) {
             d.suggested_patch.pitch_shift_semitones,
             d.suggested_patch.deess_amount,
             d.suggested_patch.declip_strength,
-            d.suggested_patch.gain_db
+            d.suggested_patch.gain_db,
+            lyric_tag
         );
     }
     if report.defects.len() > 20 {

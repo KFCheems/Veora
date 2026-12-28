@@ -1559,6 +1559,26 @@ pub async fn execute_autonomous_duet_cmd(
 }
 
 #[tauri::command]
+pub async fn parse_lyrics_input(
+    path: Option<String>,
+    raw_text: Option<String>,
+    duration_hint_sec: Option<f64>,
+) -> Result<veora_core::ParsedLyrics, String> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            veora_core::parse_lyrics_file(std::path::Path::new(p), duration_hint_sec)
+                .map_err(|e| e.to_string())
+        } else if let Some(txt) = raw_text.as_deref().filter(|s| !s.trim().is_empty()) {
+            veora_core::parse_lyrics_text(txt, duration_hint_sec).map_err(|e| e.to_string())
+        } else {
+            Err("Provide either a lyrics file path (.lrc/.srt) or raw lyrics text".to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn export_master_with_preset(
     request: MasterExportRequest,
 ) -> Result<MasterExportResult, String> {
