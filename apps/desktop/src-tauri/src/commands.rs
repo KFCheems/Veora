@@ -11,7 +11,7 @@ use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, build_ab_audition_window_from_paths,
     build_stem_audition_window_from_paths, build_waveform_peaks, build_waveform_pitch_overlay,
-    cancel_neural_train, clear_local_onnx_session_pool, curate_dataset_files_with_node,
+    cancel_neural_train, clear_local_onnx_session_pool, curate_dataset_files_with_options,
     diagnose_neural_node, download_community_rvc_model, encode_wav_window_pcm16_b64,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
     execute_duet_cover_file, export_cover_archive_bundle, hunt_voice_waterfall,
@@ -1034,6 +1034,7 @@ pub async fn batch_auto_patch_vocal(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn curate_voice_dataset(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1042,8 +1043,10 @@ pub async fn curate_voice_dataset(
     voice_name: String,
     config: Option<CurationConfig>,
     forge_vvoice: bool,
+    auto_bwe: Option<bool>,
 ) -> Result<DatasetCurationOutcome, String> {
     let data_dir = state.orch.data_dir.clone();
+    let enable_auto_bwe = auto_bwe.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
         let file_count = input_paths.len();
@@ -1060,13 +1063,14 @@ pub async fn curate_voice_dataset(
         );
         let paths: Vec<PathBuf> = input_paths.into_iter().map(PathBuf::from).collect();
         let cfg = config.unwrap_or_default();
-        let res = curate_dataset_files_with_node(
+        let res = curate_dataset_files_with_options(
             &paths,
             std::path::Path::new(&output_dir),
             &voice_name,
             &cfg,
             forge_vvoice,
             Some(&data_dir),
+            enable_auto_bwe,
         )
         .map_err(|e| e.to_string());
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1364,6 +1368,10 @@ pub struct ConfigureLocalOnnxPayload {
     pub session_pool_max_mb: Option<u64>,
     #[serde(default)]
     pub prefer_fp16: Option<bool>,
+    #[serde(default)]
+    pub bwe_model_path: Option<String>,
+    #[serde(default)]
+    pub bwe_sample_rate: Option<u32>,
     pub execution_provider: LocalOnnxExecutionProvider,
 }
 
@@ -1392,6 +1400,10 @@ fn apply_local_onnx_payload(
         .map(|v| v.min(16_384))
         .unwrap_or(base.session_pool_max_mb);
     let prefer_fp16 = payload.prefer_fp16.unwrap_or(base.prefer_fp16);
+    let bwe_sample_rate = payload
+        .bwe_sample_rate
+        .map(|sr| sr.clamp(16_000, 96_000))
+        .unwrap_or(base.bwe_sample_rate);
     LocalOnnxConfig {
         enabled: payload.enabled,
         ort_dylib_path: normalize_opt_path(payload.ort_dylib_path),
@@ -1403,6 +1415,8 @@ fn apply_local_onnx_payload(
         rvc_index_rate,
         session_pool_max_mb,
         prefer_fp16,
+        bwe_model_path: normalize_opt_path(payload.bwe_model_path),
+        bwe_sample_rate,
         execution_provider: payload.execution_provider,
         ..base
     }

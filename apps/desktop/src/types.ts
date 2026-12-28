@@ -718,6 +718,8 @@ export interface DatasetCurationOutcome {
   exported_slice_paths: string[];
   vvoice_capsule_path: string | null;
   pre_dereverb_backend?: string | null;
+  bandwidth_extension_backend?: string | null;
+  bandwidth_extended_slices?: number;
   readiness?: DatasetReadinessReport | null;
   coverage?: DatasetCoverageReport | null;
   streaming_ingest?: DatasetStreamingIngestSummary | null;
@@ -1239,6 +1241,9 @@ export interface LocalOnnxStatus {
   rvc_index_rate?: number;
   session_pool_max_mb?: number;
   prefer_fp16?: boolean;
+  bwe_model_ready?: boolean;
+  bwe_model_path?: string | null;
+  bwe_sample_rate?: number;
   session_pool?: OnnxSessionPoolStats;
   warnings: string[];
 }
@@ -1254,6 +1259,8 @@ export interface ConfigureLocalOnnxPayload {
   rvc_index_rate?: number;
   session_pool_max_mb?: number;
   prefer_fp16?: boolean;
+  bwe_model_path?: string | null;
+  bwe_sample_rate?: number;
   execution_provider: LocalOnnxExecutionProvider;
 }
 

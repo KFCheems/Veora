@@ -220,6 +220,7 @@ export function ThreeModeStudioDrawer({
   const [curateVoiceName, setCurateVoiceName] = useState("NewVoice");
   const [curateOutDir, setCurateOutDir] = useState("");
   const [forgeVvoice, setForgeVvoice] = useState(true);
+  const [curateAutoBwe, setCurateAutoBwe] = useState(false);
   const [curateCfg, setCurateCfg] = useState<CurationConfig>({
     min_slice_sec: 1.5,
     max_slice_sec: 8.0,
@@ -344,6 +345,8 @@ export function ThreeModeStudioDrawer({
     rvc_index_rate: 0.5,
     session_pool_max_mb: 2048,
     prefer_fp16: true,
+    bwe_model_path: null,
+    bwe_sample_rate: 48000,
     execution_provider: "auto",
   });
 
@@ -974,6 +977,8 @@ export function ThreeModeStudioDrawer({
           rvc_index_rate: s.rvc_index_rate ?? 0.5,
           session_pool_max_mb: s.session_pool_max_mb ?? 2048,
           prefer_fp16: s.prefer_fp16 ?? true,
+          bwe_model_path: s.bwe_model_path ?? null,
+          bwe_sample_rate: s.bwe_sample_rate ?? 48000,
           execution_provider: s.execution_provider,
         });
       })
@@ -987,7 +992,8 @@ export function ThreeModeStudioDrawer({
       | "rmvpe_model_path"
       | "contentvec_model_path"
       | "rvc_model_path"
-      | "rvc_index_path",
+      | "rvc_index_path"
+      | "bwe_model_path",
   ) => {
     try {
       const selected = await open({
@@ -2217,6 +2223,7 @@ export function ThreeModeStudioDrawer({
         voiceName: curateVoiceName.trim() || "VoiceStar",
         config: activeCfg,
         forgeVvoice,
+        autoBwe: curateAutoBwe,
       });
       setCurateOutcome(res);
       const gateTag = res.readiness ? ` · 炼丹就绪度 ${res.readiness.score}/100` : "";
@@ -3274,6 +3281,24 @@ export function ThreeModeStudioDrawer({
                   style={{ width: 68 }}
                 />
               </label>
+            </div>
+
+            <div className="tm-row" style={{ gap: 6 }}>
+              <input
+                type="text"
+                placeholder="可选 BWE 神经带宽扩展权重 (Apollo / FlashSR .onnx，修复 16kHz 截断高频)"
+                value={onnxForm.bwe_model_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, bwe_model_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("bwe_model_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选 BWE 模型
+              </button>
             </div>
 
             <div className="tm-row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -4420,6 +4445,17 @@ export function ThreeModeStudioDrawer({
                   />
                   顺带蒸馏 .vvoice 试听胶囊
                 </label>
+                <label
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  title="仅对频谱上限低于 16.5 kHz 的有损/假无损切片调用 Local ONNX Apollo/FlashSR 重建 48 kHz 高频空气感"
+                >
+                  <input
+                    type="checkbox"
+                    checked={curateAutoBwe}
+                    onChange={(e) => setCurateAutoBwe(e.target.checked)}
+                  />
+                  自动高频带宽扩展 (ONNX BWE)
+                </label>
               </div>
 
               <button className="cta-cyan" onClick={runCurate} disabled={curateBusy}>
@@ -4717,6 +4753,20 @@ export function ThreeModeStudioDrawer({
                               }}
                             >
                               建议带宽扩展
+                            </span>
+                          )}
+                          {(curateOutcome.bandwidth_extended_slices ?? 0) > 0 && (
+                            <span
+                              style={{
+                                color: "#7dffb0",
+                                border: "1px solid rgba(125,255,176,0.35)",
+                                borderRadius: 3,
+                                padding: "0 4px",
+                                fontSize: 9.5,
+                              }}
+                            >
+                              已神经修复 {curateOutcome.bandwidth_extended_slices} 段 (
+                              {curateOutcome.bandwidth_extension_backend ?? "local-onnx:bwe"})
                             </span>
                           )}
                         </div>

@@ -71,6 +71,18 @@ fn default_prefer_fp16() -> bool {
     true
 }
 
+fn default_bwe_sample_rate() -> u32 {
+    48_000
+}
+
+fn default_bwe_chunk_secs() -> f32 {
+    10.0
+}
+
+fn default_bwe_overlap_secs() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalOnnxExecutionProvider {
@@ -164,6 +176,19 @@ pub struct LocalOnnxConfig {
     /// Enable FP16/memory-pattern execution optimizations on GPU/NPU EPs when supported (default: true).
     #[serde(default = "default_prefer_fp16")]
     pub prefer_fp16: bool,
+    /// Optional local Apollo / FlashSR `.onnx` neural bandwidth-extension checkpoint for restoring
+    /// high-frequency air/harmonics (16–24 kHz) on lossy or narrowband vocal sources.
+    #[serde(default)]
+    pub bwe_model_path: Option<String>,
+    /// Target working sample rate for the local BWE `.onnx` model (default: 48000 Hz).
+    #[serde(default = "default_bwe_sample_rate")]
+    pub bwe_sample_rate: u32,
+    /// Sliding-window chunk duration in seconds for local ONNX BWE inference (default: 10.0s).
+    #[serde(default = "default_bwe_chunk_secs")]
+    pub bwe_chunk_secs: f32,
+    /// Hann crossfade overlap duration in seconds between adjacent BWE chunks (default: 1.0s).
+    #[serde(default = "default_bwe_overlap_secs")]
+    pub bwe_overlap_secs: f32,
 }
 
 impl Default for LocalOnnxConfig {
@@ -188,6 +213,10 @@ impl Default for LocalOnnxConfig {
             intra_threads: 0,
             session_pool_max_mb: default_session_pool_max_mb(),
             prefer_fp16: default_prefer_fp16(),
+            bwe_model_path: None,
+            bwe_sample_rate: default_bwe_sample_rate(),
+            bwe_chunk_secs: default_bwe_chunk_secs(),
+            bwe_overlap_secs: default_bwe_overlap_secs(),
         }
     }
 }
@@ -464,6 +493,12 @@ pub struct LocalOnnxStatus {
     #[serde(default = "default_prefer_fp16")]
     pub prefer_fp16: bool,
     #[serde(default)]
+    pub bwe_model_ready: bool,
+    #[serde(default)]
+    pub bwe_model_path: Option<String>,
+    #[serde(default = "default_bwe_sample_rate")]
+    pub bwe_sample_rate: u32,
+    #[serde(default)]
     pub session_pool: OnnxSessionPoolStats,
     pub warnings: Vec<String>,
 }
@@ -483,6 +518,10 @@ impl LocalOnnxStatus {
 
     pub fn can_run_rvc(&self) -> bool {
         self.can_run_contentvec() && self.rvc_model_ready
+    }
+
+    pub fn can_run_bwe(&self) -> bool {
+        self.compiled_in && self.enabled && self.ort_dylib_exists && self.bwe_model_ready
     }
 
     pub fn can_run_rvc_with_override(&self, override_model_path: Option<&str>) -> bool {
@@ -538,6 +577,17 @@ pub struct LocalOnnxRvcResult {
     pub backend: String,
     pub contentvec_frames: usize,
     pub rvc_frames: usize,
+}
+
+/// Output from local ONNX neural bandwidth extension (Apollo / FlashSR ONNX).
+#[derive(Debug, Clone)]
+pub struct LocalOnnxBweResult {
+    pub audio: AudioBuffer,
+    pub elapsed_ms: u64,
+    pub backend: String,
+    pub chunks_processed: usize,
+    pub input_cutoff_hz: f32,
+    pub output_cutoff_hz: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -650,6 +700,12 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         .map(Path::new)
         .map(non_empty_file_exists)
         .unwrap_or(false);
+    let bwe_ready = cfg
+        .bwe_model_path
+        .as_deref()
+        .map(Path::new)
+        .map(non_empty_file_exists)
+        .unwrap_or(false);
     let rvc_index_rate = if cfg.rvc_index_rate.is_finite() {
         cfg.rvc_index_rate.clamp(0.0, 1.0)
     } else {
@@ -694,6 +750,12 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
                 .to_string(),
         );
     }
+    if cfg.bwe_model_path.is_some() && !bwe_ready {
+        warnings.push(
+            "Configured bandwidth-extension (Apollo / FlashSR) `.onnx` checkpoint does not exist or is empty."
+                .to_string(),
+        );
+    }
 
     let session_pool_max_mb = cfg.session_pool_max_mb.min(16_384);
     let mut session_pool = local_onnx_session_pool_stats();
@@ -721,6 +783,9 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         rvc_index_rate,
         session_pool_max_mb,
         prefer_fp16: cfg.prefer_fp16,
+        bwe_model_ready: bwe_ready,
+        bwe_model_path: cfg.bwe_model_path.clone(),
+        bwe_sample_rate: cfg.bwe_sample_rate.clamp(16_000, 96_000),
         session_pool,
         warnings,
     }
@@ -1630,6 +1695,30 @@ fn deterministic_rvc_rnd_tensor(channels: usize, frames: usize) -> Vec<f32> {
     out
 }
 
+/// Sanitize a waveform slice for BWE ONNX inference, replacing non-finite samples with `0.0`
+/// and clamping extreme spikes to `[-1.5, 1.5]` so neural activations never diverge to NaN.
+pub fn prepare_bwe_chunk_input(channel: &[f32], start: usize, end: usize) -> Vec<f32> {
+    let clamped_start = start.min(channel.len());
+    let clamped_end = end.min(channel.len()).max(clamped_start);
+    let mut out = Vec::with_capacity(clamped_end - clamped_start);
+    for &s in &channel[clamped_start..clamped_end] {
+        out.push(if s.is_finite() { s.clamp(-1.5, 1.5) } else { 0.0 });
+    }
+    out
+}
+
+/// Reconcile a neural BWE model's raw output slice to `target_len`, sanitizing NaN/Inf and
+/// safely trimming or zero-padding minor STFT frame-rounding discrepancies.
+pub fn reconcile_bwe_chunk_output(raw_out: &[f32], target_len: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; target_len];
+    let copy_len = raw_out.len().min(target_len);
+    for i in 0..copy_len {
+        let s = raw_out[i];
+        out[i] = if s.is_finite() { s.clamp(-1.5, 1.5) } else { 0.0 };
+    }
+    out
+}
+
 // ============================================================================
 // Real ONNX Runtime 2.0 Execution (`--features local-onnx`)
 // ============================================================================
@@ -2375,12 +2464,240 @@ mod runtime {
             rvc_frames: total_rvc_frames,
         })
     }
+
+    /// Run pure-Rust chunked Hann overlap-add neural bandwidth extension (Apollo / FlashSR ONNX)
+    /// to restore high-frequency air and harmonics (16–24 kHz) on lossy or narrowband vocal audio.
+    ///
+    /// Supports both 2D `[1, T]` (FlashSR-style mono) and 3D `[1, C, T]` (Apollo-style mono/stereo)
+    /// waveform ONNX graphs while reusing the global LRU `SESSION_POOL`.
+    pub fn enhance_bandwidth_local_onnx(
+        input: &AudioBuffer,
+        cfg: &LocalOnnxConfig,
+    ) -> Result<LocalOnnxBweResult, CoreError> {
+        let t0 = Instant::now();
+        if !cfg.enabled {
+            return Err(CoreError::Other(
+                "local ONNX backend is disabled; enable via `veora onnx configure --enable`"
+                    .to_string(),
+            ));
+        }
+        let model_path = cfg.bwe_model_path.as_deref().ok_or_else(|| {
+            CoreError::ModelNotFound("local_onnx.bwe_model_path is not configured".to_string())
+        })?;
+        if input.num_frames() == 0 {
+            return Err(CoreError::Other(
+                "cannot run bandwidth extension on empty audio buffer".to_string(),
+            ));
+        }
+
+        let input_cutoff_hz = veora_dsp::estimate_effective_bandwidth_hz(input);
+        let env = get_or_init_ort_env(cfg)?;
+        let (session_arc, ep_label) = acquire_cached_session(&env, Path::new(model_path), cfg)?;
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX BWE session mutex poisoned".to_string()))?;
+
+        // Inspect input rank and optional fixed channel / time dims.
+        let mut input_rank = 3usize;
+        let mut expected_model_channels: Option<usize> = None;
+        let mut fixed_chunk_samples: Option<usize> = None;
+        if let Some(first_input) = session.inputs().first() {
+            if let ValueType::Tensor { shape, .. } = first_input.dtype() {
+                input_rank = shape.len();
+                if shape.len() == 3 {
+                    if shape[1] > 0 {
+                        expected_model_channels = Some(shape[1] as usize);
+                    }
+                    if shape[2] > 0 {
+                        fixed_chunk_samples = Some(shape[2] as usize);
+                    }
+                } else if shape.len() == 2 && shape[1] > 0 {
+                    fixed_chunk_samples = Some(shape[1] as usize);
+                }
+            }
+        }
+
+        let bwe_sr = cfg.bwe_sample_rate.clamp(16_000, 96_000);
+        let work_buf = if input.sample_rate != bwe_sr {
+            resample_buffer(input, bwe_sr)?
+        } else {
+            input.clone()
+        };
+        let total_frames = work_buf.num_frames();
+        let num_channels = work_buf.channels.len().max(1);
+
+        let chunk_secs = if cfg.bwe_chunk_secs.is_finite() {
+            cfg.bwe_chunk_secs.clamp(2.0, 30.0)
+        } else {
+            default_bwe_chunk_secs()
+        };
+        let overlap_secs = if cfg.bwe_overlap_secs.is_finite() {
+            cfg.bwe_overlap_secs.clamp(0.1, (chunk_secs * 0.25).max(0.1))
+        } else {
+            default_bwe_overlap_secs()
+        };
+        let chunk_samples = fixed_chunk_samples
+            .unwrap_or_else(|| ((chunk_secs * bwe_sr as f32).round() as usize).max(4096));
+        let overlap_samples = ((overlap_secs * bwe_sr as f32).round() as usize)
+            .min(chunk_samples / 4)
+            .max(256.min(chunk_samples / 4));
+
+        let windows = plan_rvc_chunk_windows(total_frames, chunk_samples, overlap_samples);
+        let mut out_channels: Vec<Vec<f32>> = vec![vec![0.0_f32; total_frames]; num_channels];
+        let mut weights: Vec<Vec<f32>> = vec![vec![0.0_f32; total_frames]; num_channels];
+        let mut chunks_processed = 0usize;
+
+        let is_stereo_model = input_rank == 3 && expected_model_channels == Some(2);
+        if is_stereo_model {
+            let stereo = work_buf.to_stereo();
+            out_channels = vec![vec![0.0_f32; total_frames]; 2];
+            weights = vec![vec![0.0_f32; total_frames]; 2];
+            for win in &windows {
+                let win_len = win.end_16k - win.start_16k;
+                let run_len = fixed_chunk_samples.unwrap_or(win_len);
+                let mut planar = vec![0.0_f32; 2 * run_len];
+                let ch_l = prepare_bwe_chunk_input(&stereo.channels[0], win.start_16k, win.end_16k);
+                let ch_r = prepare_bwe_chunk_input(&stereo.channels[1], win.start_16k, win.end_16k);
+                planar[..win_len].copy_from_slice(&ch_l);
+                planar[run_len..run_len + win_len].copy_from_slice(&ch_r);
+
+                let tensor = Tensor::from_array(([1usize, 2, run_len], planar))
+                    .map_err(|e| CoreError::Other(format!("ort BWE stereo input tensor failed: {e}")))?;
+                let outputs = session
+                    .run(ort::inputs![tensor])
+                    .map_err(|e| CoreError::Other(format!("ort BWE stereo inference failed: {e}")))?;
+                if outputs.len() == 0 {
+                    return Err(CoreError::Other("BWE ONNX model returned zero outputs".to_string()));
+                }
+                let (_, data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| CoreError::Other(format!("ort BWE output extract failed: {e}")))?;
+                if data.len() < 2 * win_len {
+                    return Err(CoreError::Other(format!(
+                        "BWE stereo ONNX output too short: got {}, expected >= {}",
+                        data.len(),
+                        2 * win_len
+                    )));
+                }
+                let stride = (data.len() / 2).max(win_len);
+                let out_l = reconcile_bwe_chunk_output(&data[..stride], win_len);
+                let out_r = reconcile_bwe_chunk_output(&data[stride..], win_len);
+                overlap_add_rvc_chunk(
+                    &mut out_channels[0],
+                    &mut weights[0],
+                    &out_l,
+                    win.start_16k,
+                    win.fade_in_16k,
+                    win.fade_out_16k,
+                );
+                overlap_add_rvc_chunk(
+                    &mut out_channels[1],
+                    &mut weights[1],
+                    &out_r,
+                    win.start_16k,
+                    win.fade_in_16k,
+                    win.fade_out_16k,
+                );
+                chunks_processed += 1;
+            }
+            normalize_overlap_add_in_place(&mut out_channels[0], &weights[0]);
+            normalize_overlap_add_in_place(&mut out_channels[1], &weights[1]);
+        } else {
+            for ch in 0..num_channels {
+                for win in &windows {
+                    let win_len = win.end_16k - win.start_16k;
+                    let run_len = fixed_chunk_samples.unwrap_or(win_len);
+                    let mut chunk_in = vec![0.0_f32; run_len];
+                    let clean =
+                        prepare_bwe_chunk_input(&work_buf.channels[ch], win.start_16k, win.end_16k);
+                    chunk_in[..win_len].copy_from_slice(&clean);
+
+                    let outputs = if input_rank == 2 {
+                        let tensor = Tensor::from_array(([1usize, run_len], chunk_in))
+                            .map_err(|e| CoreError::Other(format!("ort BWE 2D input tensor failed: {e}")))?;
+                        session
+                            .run(ort::inputs![tensor])
+                            .map_err(|e| CoreError::Other(format!("ort BWE 2D inference failed: {e}")))?
+                    } else {
+                        let tensor = Tensor::from_array(([1usize, 1, run_len], chunk_in))
+                            .map_err(|e| CoreError::Other(format!("ort BWE 3D input tensor failed: {e}")))?;
+                        session
+                            .run(ort::inputs![tensor])
+                            .map_err(|e| CoreError::Other(format!("ort BWE 3D inference failed: {e}")))?
+                    };
+                    if outputs.len() == 0 {
+                        return Err(CoreError::Other("BWE ONNX model returned zero outputs".to_string()));
+                    }
+                    let (_, data) = outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| CoreError::Other(format!("ort BWE output extract failed: {e}")))?;
+                    let chunk_out = reconcile_bwe_chunk_output(data, win_len);
+                    overlap_add_rvc_chunk(
+                        &mut out_channels[ch],
+                        &mut weights[ch],
+                        &chunk_out,
+                        win.start_16k,
+                        win.fade_in_16k,
+                        win.fade_out_16k,
+                    );
+                    chunks_processed += 1;
+                }
+                normalize_overlap_add_in_place(&mut out_channels[ch], &weights[ch]);
+            }
+        }
+
+        let mut enhanced = AudioBuffer {
+            sample_rate: bwe_sr,
+            channels: if is_stereo_model && input.channels.len() == 1 {
+                // Preserve mono input channel layout when a stereo BWE graph was used on mono vocals.
+                let mono: Vec<f32> = out_channels[0]
+                    .iter()
+                    .zip(out_channels[1].iter())
+                    .map(|(&l, &r)| 0.5 * (l + r))
+                    .collect();
+                vec![mono]
+            } else {
+                out_channels
+            },
+        };
+        if enhanced.sample_rate != veora_dsp::INTERNAL_SAMPLE_RATE {
+            enhanced = resample_buffer(&enhanced, veora_dsp::INTERNAL_SAMPLE_RATE)?;
+        }
+        let output_cutoff_hz = veora_dsp::estimate_effective_bandwidth_hz(&enhanced);
+
+        Ok(LocalOnnxBweResult {
+            audio: enhanced,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            backend: format!("local-onnx:bwe:{ep_label}"),
+            chunks_processed,
+            input_cutoff_hz,
+            output_cutoff_hz,
+        })
+    }
+
+    /// Decode an audio file, apply local ONNX neural bandwidth extension, and export 24-bit 48 kHz WAV.
+    pub fn enhance_wav_file_bandwidth_local_onnx(
+        input_path: &Path,
+        output_path: &Path,
+        cfg: &LocalOnnxConfig,
+    ) -> Result<LocalOnnxBweResult, CoreError> {
+        let buf = decode_audio_file(input_path)?;
+        let res = enhance_bandwidth_local_onnx(&buf, cfg)?;
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        export_wav(&res.audio, output_path, WavBitDepth::Int24, res.audio.sample_rate)?;
+        Ok(res)
+    }
 }
 
 #[cfg(feature = "local-onnx")]
 pub use runtime::{
-    convert_vocal_rvc_local_onnx, extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx,
-    separate_stems_local_onnx, separate_wav_file_local_onnx,
+    convert_vocal_rvc_local_onnx, enhance_bandwidth_local_onnx,
+    enhance_wav_file_bandwidth_local_onnx, extract_contentvec_local_onnx,
+    extract_f0_rmvpe_local_onnx, separate_stems_local_onnx, separate_wav_file_local_onnx,
 };
 
 #[cfg(not(feature = "local-onnx"))]
@@ -2437,6 +2754,29 @@ pub fn convert_vocal_rvc_local_onnx(
 ) -> Result<LocalOnnxRvcResult, CoreError> {
     Err(CoreError::Other(
         "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` or use a remote studio neural node."
+            .to_string(),
+    ))
+}
+
+#[cfg(not(feature = "local-onnx"))]
+pub fn enhance_bandwidth_local_onnx(
+    _input: &AudioBuffer,
+    _cfg: &LocalOnnxConfig,
+) -> Result<LocalOnnxBweResult, CoreError> {
+    Err(CoreError::Other(
+        "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` and configure an Apollo/FlashSR `.onnx` checkpoint for neural bandwidth extension."
+            .to_string(),
+    ))
+}
+
+#[cfg(not(feature = "local-onnx"))]
+pub fn enhance_wav_file_bandwidth_local_onnx(
+    _input_path: &Path,
+    _output_path: &Path,
+    _cfg: &LocalOnnxConfig,
+) -> Result<LocalOnnxBweResult, CoreError> {
+    Err(CoreError::Other(
+        "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` and configure an Apollo/FlashSR `.onnx` checkpoint for neural bandwidth extension."
             .to_string(),
     ))
 }
@@ -2924,5 +3264,69 @@ mod tests {
         assert_eq!(pool.stats().resident_sessions, 1);
         assert!(pool.lookup(&k1).is_none());
         assert!(pool.lookup(&k2).is_some());
+    }
+
+    #[test]
+    fn bwe_config_and_probe_fail_closed_honestly_and_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("veora_bwe_cfg_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_bwe = tmp.join("apollo_48k.onnx");
+        fs::write(&fake_bwe, b"onnx-placeholder").unwrap();
+
+        let cfg = LocalOnnxConfig {
+            enabled: true,
+            bwe_model_path: Some(fake_bwe.to_string_lossy().into_owned()),
+            bwe_sample_rate: 48_000,
+            bwe_chunk_secs: 8.0,
+            bwe_overlap_secs: 1.0,
+            ..Default::default()
+        };
+        cfg.save(&tmp).unwrap();
+        let loaded = LocalOnnxConfig::load(&tmp).unwrap();
+        assert_eq!(loaded.bwe_model_path, cfg.bwe_model_path);
+        assert_eq!(loaded.bwe_sample_rate, 48_000);
+        assert!((loaded.bwe_chunk_secs - 8.0).abs() < 1e-4);
+
+        let status = probe_local_onnx(&loaded);
+        assert!(status.bwe_model_ready);
+        assert_eq!(status.bwe_sample_rate, 48_000);
+
+        // Missing file must report bwe_model_ready = false with an explicit warning.
+        let mut broken = loaded.clone();
+        broken.bwe_model_path = Some(tmp.join("missing_apollo.onnx").to_string_lossy().into_owned());
+        let broken_status = probe_local_onnx(&broken);
+        assert!(!broken_status.bwe_model_ready);
+        assert!(!broken_status.can_run_bwe());
+        assert!(broken_status
+            .warnings
+            .iter()
+            .any(|w| w.contains("Apollo / FlashSR")));
+
+        // Calling enhance_bandwidth_local_onnx with an invalid/uncompiled backend must fail closed.
+        let dummy = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.1_f32; 1024]],
+        };
+        assert!(enhance_bandwidth_local_onnx(&dummy, &broken).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_team_bwe_chunk_prep_and_reconcile_sanitize_nan_and_mismatch_lengths() {
+        let poisoned = vec![0.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 9.0, -7.5];
+        let clean = prepare_bwe_chunk_input(&poisoned, 0, 100);
+        assert_eq!(clean.len(), poisoned.len());
+        assert!(clean.iter().all(|v| v.is_finite() && v.abs() <= 1.5));
+        assert_eq!(clean[1], 0.0);
+        assert_eq!(clean[2], 0.0);
+        assert_eq!(clean[4], 1.5);
+        assert_eq!(clean[5], -1.5);
+
+        // Short model output must be safely zero-padded; oversized output truncated & clamped.
+        let short_reconciled = reconcile_bwe_chunk_output(&[0.5, f32::NAN, 4.0], 5);
+        assert_eq!(short_reconciled, vec![0.5, 0.0, 1.5, 0.0, 0.0]);
+        let long_reconciled = reconcile_bwe_chunk_output(&[0.1, -0.2, 0.3, 0.4], 2);
+        assert_eq!(long_reconciled, vec![0.1, -0.2]);
     }
 }

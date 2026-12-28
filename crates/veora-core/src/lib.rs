@@ -35,9 +35,9 @@ pub use conductor::{apply_direction, sample_gesture_automation};
 pub use dag::PipelineOrchestrator;
 pub use dataset::{
     analyze_dataset_pitch_and_phoneme_coverage, curate_dataset_files,
-    curate_dataset_files_with_node, evaluate_dataset_readiness, prune_curated_dataset_slices,
-    DatasetCoverageReport, DatasetCurationOutcome, DatasetReadinessGrade, DatasetReadinessReport,
-    DatasetStreamingIngestSummary, PitchBandBucket,
+    curate_dataset_files_with_node, curate_dataset_files_with_options, evaluate_dataset_readiness,
+    prune_curated_dataset_slices, DatasetCoverageReport, DatasetCurationOutcome,
+    DatasetReadinessGrade, DatasetReadinessReport, DatasetStreamingIngestSummary, PitchBandBucket,
 };
 pub use db::StateDb;
 pub use director::SceneDirector;
@@ -66,14 +66,15 @@ pub use live_vc::{
 };
 pub use local_onnx::{
     clear_local_onnx_session_pool, compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx,
-    decode_rmvpe_salience, extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx,
-    local_onnx_session_pool_stats, normalize_overlap_add_in_place, overlap_add_rvc_chunk,
-    plan_rvc_chunk_windows, prepare_rvc_pitch_tensors, probe_local_onnx, quantize_rvc_f0_coarse,
-    resample_f0_contour_to_grid, resolve_ort_dylib_path, separate_stems_local_onnx,
-    separate_wav_file_local_onnx, upsample_contentvec_2x, LocalOnnxConfig,
-    LocalOnnxExecutionProvider, LocalOnnxF0Result, LocalOnnxRvcRequest, LocalOnnxRvcResult,
-    LocalOnnxStatus, OnnxSessionKey, OnnxSessionPool, OnnxSessionPoolStats, RvcChunkWindow,
-    RvcFeatureIndex,
+    decode_rmvpe_salience, enhance_bandwidth_local_onnx, enhance_wav_file_bandwidth_local_onnx,
+    extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx, local_onnx_session_pool_stats,
+    normalize_overlap_add_in_place, overlap_add_rvc_chunk, plan_rvc_chunk_windows,
+    prepare_bwe_chunk_input, prepare_rvc_pitch_tensors, probe_local_onnx, quantize_rvc_f0_coarse,
+    reconcile_bwe_chunk_output, resample_f0_contour_to_grid, resolve_ort_dylib_path,
+    separate_stems_local_onnx, separate_wav_file_local_onnx, upsample_contentvec_2x,
+    LocalOnnxBweResult, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result,
+    LocalOnnxRvcRequest, LocalOnnxRvcResult, LocalOnnxStatus, OnnxSessionKey, OnnxSessionPool,
+    OnnxSessionPoolStats, RvcChunkWindow, RvcFeatureIndex,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{

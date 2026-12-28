@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use veora_core::{
     batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, clear_local_onnx_session_pool,
-    curate_dataset_files_with_node, default_data_dir, diagnose_neural_node,
-    download_community_rvc_model, execute_autonomous_cover,
+    curate_dataset_files_with_options, default_data_dir, diagnose_neural_node,
+    download_community_rvc_model, enhance_wav_file_bandwidth_local_onnx, execute_autonomous_cover,
     execute_batch_cover_queue_with_progress, execute_duet_cover_file, export_cover_archive_bundle,
     hunt_voice_waterfall,
     local_onnx_session_pool_stats, native_simd_profile, poll_neural_train, probe_local_onnx,
@@ -855,23 +855,26 @@ fn run_curate(args: &[String]) {
     if let Some(cid) = parse_arg(args, "--speaker-cluster").and_then(|s| s.parse::<usize>().ok()) {
         cfg.target_speaker_cluster = Some(cid);
     }
+    let auto_bwe = args.iter().any(|a| a == "--auto-bwe");
 
     if !as_json {
         println!(
-            "[Veora Curate] Purifying {} input path(s) for '{}' -> {} (pre_dereverb={}) ...",
+            "[Veora Curate] Purifying {} input path(s) for '{}' -> {} (pre_dereverb={}, auto_bwe={}) ...",
             inputs.len(),
             name,
             output_dir.display(),
-            cfg.dereverb_lead
+            cfg.dereverb_lead,
+            auto_bwe
         );
     }
-    let outcome = curate_dataset_files_with_node(
+    let outcome = curate_dataset_files_with_options(
         &inputs,
         &output_dir,
         &name,
         &cfg,
         forge_vvoice,
         Some(&data_dir),
+        auto_bwe,
     )
     .unwrap_or_else(|e| {
         eprintln!("Dataset curation failed: {e}");
@@ -925,6 +928,16 @@ fn run_curate(args: &[String]) {
     }
     if let Some(ref db) = outcome.pre_dereverb_backend {
         println!("  Pre-DeReverb: {db}");
+    }
+    if outcome.bandwidth_extended_slices > 0 {
+        println!(
+            "  BWE:        {} slice(s) restored via {}",
+            outcome.bandwidth_extended_slices,
+            outcome
+                .bandwidth_extension_backend
+                .as_deref()
+                .unwrap_or("local-onnx:bwe")
+        );
     }
     if let Some(ref sc) = r.spectral_ceiling {
         println!(
@@ -1804,7 +1817,7 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             let mut out = format!(
-                "[Veora Local ONNX] compiled_in={} enabled={} ep={} fp16={} pool={}/{}MB (sessions={}, hits={}, misses={}, evictions={}) dylib={} (exists={}) separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={}",
+                "[Veora Local ONNX] compiled_in={} enabled={} ep={} fp16={} pool={}/{}MB (sessions={}, hits={}, misses={}, evictions={}) dylib={} (exists={}) separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} bwe_ready={}",
                 status.compiled_in,
                 status.enabled,
                 status.execution_provider.as_str(),
@@ -1820,7 +1833,8 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 status.separator_model_ready,
                 status.rmvpe_model_ready,
                 status.contentvec_model_ready,
-                status.rvc_model_ready
+                status.rvc_model_ready,
+                status.bwe_model_ready
             );
             for w in &status.warnings {
                 out.push_str(&format!("\n  [WARN] {w}"));
@@ -1846,6 +1860,33 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
             }
             if let Some(idx) = parse_arg(args, "--rvc-index") {
                 cfg.rvc_index_path = if idx.trim().is_empty() { None } else { Some(idx) };
+            }
+            if let Some(bwe) = parse_arg(args, "--bwe-model") {
+                cfg.bwe_model_path = if bwe.trim().is_empty() { None } else { Some(bwe) };
+            }
+            if let Some(sr_str) = parse_arg(args, "--bwe-sr") {
+                cfg.bwe_sample_rate = sr_str
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --bwe-sr '{sr_str}'"))?
+                    .clamp(16_000, 96_000);
+            }
+            if let Some(cs_str) = parse_arg(args, "--bwe-chunk-secs") {
+                let cs = cs_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --bwe-chunk-secs '{cs_str}'"))?;
+                if !cs.is_finite() {
+                    return Err(format!("invalid --bwe-chunk-secs '{cs_str}'"));
+                }
+                cfg.bwe_chunk_secs = cs.clamp(2.0, 30.0);
+            }
+            if let Some(ov_str) = parse_arg(args, "--bwe-overlap-secs") {
+                let ov = ov_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --bwe-overlap-secs '{ov_str}'"))?;
+                if !ov.is_finite() {
+                    return Err(format!("invalid --bwe-overlap-secs '{ov_str}'"));
+                }
+                cfg.bwe_overlap_secs = ov.clamp(0.1, (cfg.bwe_chunk_secs * 0.25).max(0.1));
             }
             if let Some(rate_str) = parse_arg(args, "--index-rate") {
                 let rate = rate_str
@@ -1915,7 +1956,7 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             Ok(format!(
-                "[Veora Local ONNX] Saved config -> enabled={} ep={} fp16={} pool_max_mb={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2}",
+                "[Veora Local ONNX] Saved config -> enabled={} ep={} fp16={} pool_max_mb={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2} bwe_ready={}",
                 status.enabled,
                 status.execution_provider.as_str(),
                 status.prefer_fp16,
@@ -1926,7 +1967,43 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 status.contentvec_model_ready,
                 status.rvc_model_ready,
                 status.rvc_index_ready,
-                status.rvc_index_rate
+                status.rvc_index_rate,
+                status.bwe_model_ready
+            ))
+        }
+        "bwe" => {
+            let input = parse_arg(args, "--input")
+                .ok_or_else(|| "missing --input <audio_path> for `veora onnx bwe`".to_string())?;
+            let output = parse_arg(args, "--output")
+                .ok_or_else(|| "missing --output <wav_path> for `veora onnx bwe`".to_string())?;
+            let cfg = LocalOnnxConfig::load(data_dir).map_err(|e| e.to_string())?;
+            let res = enhance_wav_file_bandwidth_local_onnx(
+                Path::new(&input),
+                Path::new(&output),
+                &cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            if as_json {
+                let payload = serde_json::json!({
+                    "output": output,
+                    "backend": res.backend,
+                    "elapsed_ms": res.elapsed_ms,
+                    "chunks_processed": res.chunks_processed,
+                    "input_cutoff_hz": res.input_cutoff_hz,
+                    "output_cutoff_hz": res.output_cutoff_hz,
+                    "sample_rate": res.audio.sample_rate,
+                });
+                return serde_json::to_string_pretty(&payload).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Local ONNX BWE] {} -> {} | backend={} | cutoff {:.1} kHz -> {:.1} kHz | {} chunk(s) in {} ms",
+                input,
+                output,
+                res.backend,
+                res.input_cutoff_hz / 1000.0,
+                res.output_cutoff_hz / 1000.0,
+                res.chunks_processed,
+                res.elapsed_ms
             ))
         }
         "clear-pool" => {
@@ -1941,7 +2018,7 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
             ))
         }
         other => Err(format!(
-            "Unknown onnx subcommand '{other}'. Expected: status | configure | clear-pool"
+            "Unknown onnx subcommand '{other}'. Expected: status | configure | bwe | clear-pool"
         )),
     }
 }
@@ -2512,9 +2589,16 @@ mod tests {
             min_speaker_similarity: 0.72,
             ..Default::default()
         };
-        let outcome =
-            curate_dataset_files_with_node(&[in_dir], &out_dir, "CliStar", &cfg, false, None)
-                .unwrap();
+        let outcome = curate_dataset_files_with_options(
+            &[in_dir],
+            &out_dir,
+            "CliStar",
+            &cfg,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(outcome.exported_slice_paths.len(), 3);
 
         let target = outcome.exported_slice_paths[0].clone();

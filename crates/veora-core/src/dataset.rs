@@ -13,10 +13,11 @@ use veora_dsp::{
     curate_speaker_slices, decode_audio_file, decode_audio_file_streaming_chunks, export_wav,
     extract_f0_yin_fft, resample_buffer, summarize_spectral_ceiling_audit, AudioBuffer,
     CurationConfig, CurationReport, SpectralBandwidthGrade, StreamingChunkConfig,
-    StreamingChunkReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    StreamingChunkReport, WavBitDepth, INTERNAL_SAMPLE_RATE, SPECTRAL_CEILING_LIMITED_HZ,
 };
 use veora_nn::{distill_voice_capsule, DistillationReport};
 
+use crate::local_onnx::{enhance_bandwidth_local_onnx, probe_local_onnx, LocalOnnxConfig};
 use crate::neural_bridge::{
     probe_neural_node, request_neural_separate, FallbackPolicy, NeuralNodeConfig,
     NeuralSeparateRequest,
@@ -664,6 +665,10 @@ pub struct DatasetCurationOutcome {
     #[serde(default)]
     pub pre_dereverb_backend: Option<String>,
     #[serde(default)]
+    pub bandwidth_extension_backend: Option<String>,
+    #[serde(default)]
+    pub bandwidth_extended_slices: usize,
+    #[serde(default)]
     pub readiness: Option<DatasetReadinessReport>,
     #[serde(default)]
     pub coverage: Option<DatasetCoverageReport>,
@@ -742,6 +747,29 @@ pub fn curate_dataset_files_with_node(
     cfg: &CurationConfig,
     forge_vvoice: bool,
     data_dir: Option<&Path>,
+) -> Result<DatasetCurationOutcome, CoreError> {
+    curate_dataset_files_with_options(
+        inputs,
+        output_dir,
+        voice_name,
+        cfg,
+        forge_vvoice,
+        data_dir,
+        false,
+    )
+}
+
+/// Batch-curate raw audio files/folders with optional remote UVR-DeReverb pre-cleaning and
+/// optional local ONNX neural bandwidth extension (Apollo / FlashSR) targeting only slices
+/// below `SPECTRAL_CEILING_LIMITED_HZ` (16.5 kHz).
+pub fn curate_dataset_files_with_options(
+    inputs: &[PathBuf],
+    output_dir: &Path,
+    voice_name: &str,
+    cfg: &CurationConfig,
+    forge_vvoice: bool,
+    data_dir: Option<&Path>,
+    auto_bwe: bool,
 ) -> Result<DatasetCurationOutcome, CoreError> {
     let audio_files = collect_audio_files(inputs);
     if audio_files.is_empty() {
@@ -948,9 +976,92 @@ pub fn curate_dataset_files_with_node(
         }
     }
 
-    let (accepted_pairs, mut curation) = curate_speaker_slices(&decoded_sources, &effective_cfg)?;
+    let (mut accepted_pairs, mut curation) =
+        curate_speaker_slices(&decoded_sources, &effective_cfg)?;
     if !extra_warnings.is_empty() {
         curation.warnings.extend(extra_warnings);
+    }
+
+    let mut bandwidth_extension_backend: Option<String> = None;
+    let mut bandwidth_extended_slices: usize = 0;
+    if auto_bwe && !accepted_pairs.is_empty() {
+        let limited_count = accepted_pairs
+            .iter()
+            .filter(|(m, _)| {
+                m.effective_cutoff_hz
+                    .is_some_and(|c| c.is_finite() && c > 0.0 && c < SPECTRAL_CEILING_LIMITED_HZ)
+            })
+            .count();
+        if limited_count > 0 {
+            let onnx_cfg = data_dir
+                .and_then(|d| LocalOnnxConfig::load(d).ok())
+                .unwrap_or_default();
+            let onnx_status = probe_local_onnx(&onnx_cfg);
+            if onnx_status.can_run_bwe() {
+                let mut refreshed_cutoffs = Vec::with_capacity(accepted_pairs.len());
+                for (meta, buf) in &mut accepted_pairs {
+                    let needs_bwe = meta.effective_cutoff_hz.is_some_and(|c| {
+                        c.is_finite() && c > 0.0 && c < SPECTRAL_CEILING_LIMITED_HZ
+                    });
+                    if needs_bwe {
+                        match enhance_bandwidth_local_onnx(buf, &onnx_cfg) {
+                            Ok(res) => {
+                                *buf = res.audio;
+                                let new_cutoff = if res.output_cutoff_hz.is_finite()
+                                    && res.output_cutoff_hz > 0.0
+                                {
+                                    Some(res.output_cutoff_hz)
+                                } else {
+                                    meta.effective_cutoff_hz
+                                };
+                                meta.effective_cutoff_hz = new_cutoff;
+                                if let Some(rep_slice) =
+                                    curation.slices.iter_mut().find(|s| s.id == meta.id)
+                                {
+                                    rep_slice.effective_cutoff_hz = new_cutoff;
+                                }
+                                bandwidth_extension_backend = Some(res.backend);
+                                bandwidth_extended_slices += 1;
+                            }
+                            Err(err) => {
+                                curation.warnings.push(format!(
+                                    "Local ONNX BWE failed on slice #{}: {err}; kept original slice.",
+                                    meta.id
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(c) = meta.effective_cutoff_hz {
+                        if c.is_finite() && c > 0.0 {
+                            refreshed_cutoffs.push(c);
+                        }
+                    }
+                }
+                if bandwidth_extended_slices > 0 {
+                    curation.spectral_ceiling =
+                        summarize_spectral_ceiling_audit(&refreshed_cutoffs);
+                }
+            } else {
+                let strict_studio = data_dir
+                    .and_then(|d| NeuralNodeConfig::load(d).ok())
+                    .is_some_and(|nc| nc.fallback_policy == FallbackPolicy::StrictStudio);
+                let reason = onnx_status
+                    .warnings
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        "local ONNX Apollo/FlashSR BWE checkpoint is not configured".to_string()
+                    });
+                if strict_studio {
+                    return Err(CoreError::Other(format!(
+                        "StrictStudio policy blocked --auto-bwe for {limited_count} bandwidth-limited slice(s): {reason}"
+                    )));
+                }
+                curation.warnings.push(format!(
+                    "Auto-BWE skipped for {limited_count} bandwidth-limited slice(s) (<16.5 kHz) because local ONNX Apollo/FlashSR is not ready ({reason}); kept original slices unmodified."
+                ));
+            }
+        }
     }
 
     let slices_dir = output_dir.join("slices");
@@ -1013,6 +1124,8 @@ pub fn curate_dataset_files_with_node(
         vvoice_capsule_path,
         vvoice_report,
         pre_dereverb_backend,
+        bandwidth_extension_backend,
+        bandwidth_extended_slices,
         readiness: Some(evaluate_dataset_readiness(&curation, Some(cfg))),
         coverage,
         streaming_ingest,
@@ -1653,6 +1766,102 @@ mod tests {
         );
         assert!(g_lossy.risks.iter().any(|r| r.contains("MP3/AAC")));
         assert!(g_narrow.risks.iter().any(|r| r.contains("假无损升频")));
+    }
+
+    #[test]
+    fn dataset_auto_bwe_fails_closed_in_strict_studio_and_warns_transparently_when_unconfigured() {
+        let tmp = std::env::temp_dir().join(format!(
+            "veora_auto_bwe_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let in_dir = tmp.join("in");
+        let out_strict = tmp.join("out_strict");
+        let out_warn = tmp.join("out_warn");
+        let data_strict = tmp.join("data_strict");
+        let data_warn = tmp.join("data_warn");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&data_strict).unwrap();
+        fs::create_dir_all(&data_warn).unwrap();
+
+        // Synthesize a narrowband 48 kHz clip (harmonics <= 4 kHz -> cutoff < 16.5 kHz).
+        let sr = INTERNAL_SAMPLE_RATE;
+        let dur_sec = 4.0_f32;
+        let n = (sr as f32 * dur_sec) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let env = if (t * 2.0).sin() > -0.8 { 0.35 } else { 0.05 };
+                env * (0.55 * (2.0 * PI * 320.0 * t).sin()
+                    + 0.30 * (2.0 * PI * 960.0 * t).sin()
+                    + 0.15 * (2.0 * PI * 2240.0 * t).sin())
+            })
+            .collect();
+        let wav_path = in_dir.join("narrow_take.wav");
+        export_wav(
+            &AudioBuffer {
+                sample_rate: sr,
+                channels: vec![samples],
+            },
+            &wav_path,
+            WavBitDepth::Int24,
+            sr,
+        )
+        .unwrap();
+
+        let strict_nc = NeuralNodeConfig {
+            fallback_policy: FallbackPolicy::StrictStudio,
+            ..Default::default()
+        };
+        strict_nc.save(&data_strict).unwrap();
+
+        let warn_nc = NeuralNodeConfig {
+            fallback_policy: FallbackPolicy::AllowPreviewWithWarning,
+            ..Default::default()
+        };
+        warn_nc.save(&data_warn).unwrap();
+
+        let cfg = CurationConfig {
+            min_slice_sec: 1.0,
+            min_snr_db: 5.0,
+            min_voiced_ratio: 0.2,
+            min_speaker_similarity: 0.5,
+            deduplicate_slices: false,
+            ..Default::default()
+        };
+
+        // StrictStudio must fail closed when auto_bwe is requested without local ONNX BWE.
+        let strict_err = curate_dataset_files_with_options(
+            std::slice::from_ref(&wav_path),
+            &out_strict,
+            "NarrowVoice",
+            &cfg,
+            false,
+            Some(&data_strict),
+            true,
+        )
+        .expect_err("StrictStudio should block unconfigured auto-bwe");
+        assert!(strict_err.to_string().contains("StrictStudio"));
+
+        // AllowPreviewWithWarning keeps original slices untouched and emits explicit warning.
+        let warn_res = curate_dataset_files_with_options(
+            &[wav_path],
+            &out_warn,
+            "NarrowVoice",
+            &cfg,
+            false,
+            Some(&data_warn),
+            true,
+        )
+        .expect("AllowPreviewWithWarning should succeed with explicit Auto-BWE warning");
+        assert_eq!(warn_res.bandwidth_extended_slices, 0);
+        assert!(warn_res.bandwidth_extension_backend.is_none());
+        assert!(warn_res
+            .curation
+            .warnings
+            .iter()
+            .any(|w| w.contains("Auto-BWE skipped")));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
