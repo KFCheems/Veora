@@ -33,7 +33,10 @@ pub use alignment::{
     PHRASE_MICRO_ALIGN_DEFAULT_MAX_SHIFT_MS, PHRASE_MICRO_ALIGN_HARD_CAP_MS,
 };
 pub use buffer::{AudioBuffer, HygieneReport};
-pub use codec::{decode_audio_file, export_flac_24bit, export_wav, ExportBitDepth, WavBitDepth};
+pub use codec::{
+    decode_audio_file, decode_audio_file_streaming_chunks, export_flac_24bit, export_wav,
+    ExportBitDepth, StreamingAudioChunk, StreamingChunkConfig, StreamingChunkReport, WavBitDepth,
+};
 pub use constellation::{
     builtin_voice_archetypes, compute_constellation_weights, extract_voice_fingerprint,
     morph_vocal_constellation, ArchetypeStarSpec, VoiceFingerprint, CEPSTRAL_BINS,

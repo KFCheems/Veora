@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use veora_dsp::{
-    curate_speaker_slices, decode_audio_file, export_wav, extract_f0_yin_fft, resample_buffer,
-    AudioBuffer, CurationConfig, CurationReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    curate_speaker_slices, decode_audio_file, decode_audio_file_streaming_chunks, export_wav,
+    extract_f0_yin_fft, resample_buffer, AudioBuffer, CurationConfig, CurationReport,
+    StreamingChunkConfig, StreamingChunkReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 use veora_nn::{distill_voice_capsule, DistillationReport};
 
@@ -609,6 +610,16 @@ pub fn analyze_dataset_pitch_and_phoneme_coverage(slices: &[AudioBuffer]) -> Dat
     acc.finish()
 }
 
+/// Aggregated streaming ingest & silence-stripping telemetry for Mode 2/3 long recordings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetStreamingIngestSummary {
+    pub total_raw_sec: f32,
+    pub active_kept_sec: f32,
+    pub silence_stripped_sec: f32,
+    pub chunks_emitted: usize,
+    pub energy_map: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetCurationOutcome {
     pub voice_name: String,
@@ -624,6 +635,8 @@ pub struct DatasetCurationOutcome {
     pub readiness: Option<DatasetReadinessReport>,
     #[serde(default)]
     pub coverage: Option<DatasetCoverageReport>,
+    #[serde(default)]
+    pub streaming_ingest: Option<DatasetStreamingIngestSummary>,
     pub curation: CurationReport,
 }
 
@@ -705,20 +718,45 @@ pub fn curate_dataset_files_with_node(
         ));
     }
 
-    let decode_one = |path: &Path| -> Result<(String, AudioBuffer), CoreError> {
-        let raw = decode_audio_file(path)?;
-        let normalized = if raw.sample_rate != INTERNAL_SAMPLE_RATE {
-            resample_buffer(&raw, INTERNAL_SAMPLE_RATE)?
-        } else {
-            raw
+    let stream_cfg = StreamingChunkConfig::default();
+    let decode_one =
+        |path: &Path| -> Result<(Vec<(String, AudioBuffer)>, StreamingChunkReport), CoreError> {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio")
+                .to_string();
+            let (chunks, rep) = decode_audio_file_streaming_chunks(path, &stream_cfg)?;
+            if chunks.is_empty() {
+                if rep.total_input_sec <= 30.0 {
+                    // Preserve short-file silence handling semantics for small inputs.
+                    let raw = decode_audio_file(path)?;
+                    let normalized = if raw.sample_rate != INTERNAL_SAMPLE_RATE {
+                        resample_buffer(&raw, INTERNAL_SAMPLE_RATE)?
+                    } else {
+                        raw
+                    };
+                    return Ok((vec![(label, normalized)], rep));
+                }
+                return Ok((Vec::new(), rep));
+            }
+            let multi = chunks.len() > 1;
+            let mut out = Vec::with_capacity(chunks.len());
+            for ch in chunks {
+                let normalized = if ch.buffer.sample_rate != INTERNAL_SAMPLE_RATE {
+                    resample_buffer(&ch.buffer, INTERNAL_SAMPLE_RATE)?
+                } else {
+                    ch.buffer
+                };
+                let chunk_label = if multi {
+                    format!("{label}#c{:02}@{}s", ch.chunk_index + 1, ch.start_sec.round() as u64)
+                } else {
+                    label.clone()
+                };
+                out.push((chunk_label, normalized));
+            }
+            Ok((out, rep))
         };
-        let label = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("audio")
-            .to_string();
-        Ok((label, normalized))
-    };
 
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -726,7 +764,7 @@ pub fn curate_dataset_files_with_node(
         .clamp(1, 8)
         .min(audio_files.len());
 
-    let mut decoded_sources: Vec<(String, AudioBuffer)> =
+    let per_file_decoded: Vec<(Vec<(String, AudioBuffer)>, StreamingChunkReport)> =
         if workers <= 1 || audio_files.len() < 2 {
             let mut out = Vec::with_capacity(audio_files.len());
             for path in &audio_files {
@@ -764,6 +802,50 @@ pub fn curate_dataset_files_with_node(
             }
             out
         };
+
+    let mut decoded_sources: Vec<(String, AudioBuffer)> = Vec::new();
+    let mut total_raw_sec = 0.0_f32;
+    let mut active_kept_sec = 0.0_f32;
+    let mut silence_stripped_sec = 0.0_f32;
+    let mut chunks_emitted = 0usize;
+    let mut raw_energy_bins: Vec<f32> = Vec::new();
+    for (chunks, rep) in per_file_decoded {
+        decoded_sources.extend(chunks);
+        total_raw_sec += rep.total_input_sec;
+        active_kept_sec += rep.active_kept_sec;
+        silence_stripped_sec += rep.silence_stripped_sec;
+        chunks_emitted += rep.chunks_emitted;
+        raw_energy_bins.extend(rep.energy_map);
+    }
+    if decoded_sources.is_empty() {
+        return Err(CoreError::Other(
+            "all input audio files contained only silence below -46 dBFS".to_string(),
+        ));
+    }
+    let energy_map = if raw_energy_bins.len() <= 64 {
+        raw_energy_bins
+    } else {
+        let bins = 64usize;
+        (0..bins)
+            .map(|b| {
+                let s = (b * raw_energy_bins.len()) / bins;
+                let e = (((b + 1) * raw_energy_bins.len()) / bins)
+                    .max(s + 1)
+                    .min(raw_energy_bins.len());
+                raw_energy_bins[s..e]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f32, f32::max)
+            })
+            .collect()
+    };
+    let streaming_ingest = Some(DatasetStreamingIngestSummary {
+        total_raw_sec: (total_raw_sec * 100.0).round() / 100.0,
+        active_kept_sec: (active_kept_sec * 100.0).round() / 100.0,
+        silence_stripped_sec: (silence_stripped_sec * 100.0).round() / 100.0,
+        chunks_emitted,
+        energy_map,
+    });
 
     let mut effective_cfg = cfg.clone();
     let mut pre_dereverb_backend: Option<String> = None;
@@ -901,6 +983,7 @@ pub fn curate_dataset_files_with_node(
         pre_dereverb_backend,
         readiness: Some(evaluate_dataset_readiness(&curation, Some(cfg))),
         coverage,
+        streaming_ingest,
         curation,
     };
 

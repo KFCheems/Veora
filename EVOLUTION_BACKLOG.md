@@ -75,6 +75,6 @@
 - [x] **[Mode 2/3 Multi-Speaker Cluster Selector] 多人混音/对话素材多声纹簇自动发现与一键切换**：扩展 `veora-dsp::purity` 与 `veora-core::dataset`，从多人视频/合唱素材中自动识别 Top-K 主导声纹簇并允许一键指定保留簇，无需手工剪辑即可提纯目标角色。 — Round 63
 - [x] **[Red-Team / Prune] Round 64 红队压测与瘦身剪枝轮**：审查参考曲目频谱匹配相位/内存、人声乐句微对齐边界及多说话人声纹簇复杂度，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 64
 - [x] **[Mode 1/3 Vocal Plosive & Adaptive De-Esser Guard] 翻唱干声喷麦低频瞬态抑制与自适应齿音控制**：在 `veora-dsp::mixer` 与 Mode 1/3 混音及局部精修前置链中接入 40–110 Hz 动态喷麦防爆抑制与可调齿音衰减，消除近麦干声喷麦与神经翻唱高频刺耳齿音。 — Round 65
-- [ ] **[Mode 2/3 Long-Recording Streaming Chunker & Energy Map] 超长直播/录屏素材流式分段清洗与静音剥离**：为 `veora-core::dataset` 与 Mode 2 提纯管线增加大文件流式分块解码与能量活动分布图，降低 30+ 分钟单文件喂料内存峰值并加速炼丹前置切片。
+- [x] **[Mode 2/3 Long-Recording Streaming Chunker & Energy Map] 超长直播/录屏素材流式分段清洗与静音剥离**：为 `veora-core::dataset` 与 Mode 2 提纯管线增加大文件流式分块解码与能量活动分布图，降低 30+ 分钟单文件喂料内存峰值并加速炼丹前置切片。 — Round 66
 - [ ] **[Mode 1/3 LUFS-Matched A/B Blind Audition & Spectral Diff HUD] 响度对齐盲听对比与参考频谱差值可视化**：在桌面端 Mode 1/3 为参考音色匹配与局部精修接入响度对齐（LUFS-Matched）盲听开关与 9-band 频谱校正柱状图，避免“响度错觉”误判音质。
 - [ ] **[Red-Team / Prune] Round 68 红队压测与瘦身剪枝轮**：审查喷麦/齿音动态链路零分配热路径、长文件流式分块内存峰值与桌面端频谱差值渲染边界，复测全链路 RTF/RSS 与死代码零容忍审计。

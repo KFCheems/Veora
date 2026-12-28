@@ -37,7 +37,7 @@ pub use dataset::{
     analyze_dataset_pitch_and_phoneme_coverage, curate_dataset_files,
     curate_dataset_files_with_node, evaluate_dataset_readiness, prune_curated_dataset_slices,
     DatasetCoverageReport, DatasetCurationOutcome, DatasetReadinessGrade, DatasetReadinessReport,
-    PitchBandBucket,
+    DatasetStreamingIngestSummary, PitchBandBucket,
 };
 pub use db::StateDb;
 pub use director::SceneDirector;

@@ -682,6 +682,14 @@ export interface DatasetCoverageReport {
   suggestions: string[];
 }
 
+export interface DatasetStreamingIngestSummary {
+  total_raw_sec: number;
+  active_kept_sec: number;
+  silence_stripped_sec: number;
+  chunks_emitted: number;
+  energy_map: number[];
+}
+
 export interface DatasetCurationOutcome {
   voice_name: string;
   output_dir: string;
@@ -692,6 +700,7 @@ export interface DatasetCurationOutcome {
   pre_dereverb_backend?: string | null;
   readiness?: DatasetReadinessReport | null;
   coverage?: DatasetCoverageReport | null;
+  streaming_ingest?: DatasetStreamingIngestSummary | null;
   curation: CurationReport;
 }
 

@@ -4252,6 +4252,40 @@ export function ThreeModeStudioDrawer({
                     </span>
                   </div>
                 </div>
+                {curateOutcome.streaming_ingest && curateOutcome.streaming_ingest.energy_map.length > 0 && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: "rgba(15,23,42,0.45)",
+                      border: "1px solid rgba(148,163,184,0.18)",
+                      fontSize: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "#cbd5e1" }}>
+                      <span>流式能量活动图谱（{curateOutcome.streaming_ingest.chunks_emitted} 分段）</span>
+                      <span className="mono" style={{ color: "#38bdf8" }}>
+                        已剥离静音 {curateOutcome.streaming_ingest.silence_stripped_sec.toFixed(1)}s / 原始 {curateOutcome.streaming_ingest.total_raw_sec.toFixed(1)}s
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "flex-end", gap: 1.5, height: 22 }}>
+                      {curateOutcome.streaming_ingest.energy_map.map((v, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            flex: 1,
+                            height: `${Math.max(8, Math.round(v * 100))}%`,
+                            borderRadius: 1,
+                            background: v > 0.15 ? "rgba(56,189,248,0.85)" : "rgba(100,116,139,0.35)",
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {curateOutcome.curation.speaker_clusters &&
                   curateOutcome.curation.speaker_clusters.length >= 2 && (
                     <div
