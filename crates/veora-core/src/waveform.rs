@@ -329,22 +329,15 @@ pub fn compute_lufs_match_gain_db(reference_lufs: f32, target_lufs: f32) -> f32 
     (reference_lufs - target_lufs).clamp(-12.0, 12.0)
 }
 
-/// Slice `[start_sec - pad_sec, end_sec + pad_sec]` (capped at 20 s max for instant IPC) into a
-/// compact 16-bit PCM WAV encoded as Base64 for zero-latency Web Audio API A/B blind audition.
-pub fn encode_wav_window_pcm16_b64(
-    buffer: &AudioBuffer,
-    start_sec: f32,
-    end_sec: f32,
-    pad_sec: f32,
-) -> String {
+fn encode_wav_range_pcm16_b64(buffer: &AudioBuffer, f_start: usize, f_end: usize) -> String {
     let total = buffer.num_frames();
     let sr = buffer.sample_rate.max(1);
     let ch_count = buffer.num_channels().clamp(1, 2);
     if total == 0 || buffer.num_channels() == 0 {
         return String::new();
     }
-
-    let (_, _, f_start, f_end) = compute_window_frame_bounds(buffer, start_sec, end_sec, pad_sec);
+    let f_start = f_start.min(total);
+    let f_end = f_end.min(total);
     let frames = f_end.saturating_sub(f_start);
     if frames == 0 {
         return String::new();
@@ -379,6 +372,18 @@ pub fn encode_wav_window_pcm16_b64(
     encode_base64(&wav)
 }
 
+/// Slice `[start_sec - pad_sec, end_sec + pad_sec]` (capped at 20 s max for instant IPC) into a
+/// compact 16-bit PCM WAV encoded as Base64 for zero-latency Web Audio API A/B blind audition.
+pub fn encode_wav_window_pcm16_b64(
+    buffer: &AudioBuffer,
+    start_sec: f32,
+    end_sec: f32,
+    pad_sec: f32,
+) -> String {
+    let (_, _, f_start, f_end) = compute_window_frame_bounds(buffer, start_sec, end_sec, pad_sec);
+    encode_wav_range_pcm16_b64(buffer, f_start, f_end)
+}
+
 /// Build a synchronized A/B audition window bundle with BS.1770-4 LUFS measurements and
 /// clamped loudness-matching gain (`match_gain_b_db`) for bias-free blind A/B evaluation.
 pub fn build_ab_audition_window(
@@ -398,8 +403,8 @@ pub fn build_ab_audition_window(
     AbAuditionWindowBundle {
         start_sec: win_start_a,
         end_sec: win_end_a,
-        a_wav_b64: encode_wav_window_pcm16_b64(a, start_sec, end_sec, pad_sec),
-        b_wav_b64: encode_wav_window_pcm16_b64(b, start_sec, end_sec, pad_sec),
+        a_wav_b64: encode_wav_range_pcm16_b64(a, fa_start, fa_end),
+        b_wav_b64: encode_wav_range_pcm16_b64(b, fb_start, fb_end),
         a_lufs,
         b_lufs,
         match_gain_b_db,
@@ -419,14 +424,14 @@ pub fn build_ab_audition_window_from_paths(
         let a_buf = decode_audio_file(a_path)?;
         let (ws, we, fa_s, fa_e) = compute_window_frame_bounds(&a_buf, start_sec, end_sec, pad_sec);
         let lufs = measure_window_lufs(&a_buf, fa_s, fa_e);
-        let b64 = encode_wav_window_pcm16_b64(&a_buf, start_sec, end_sec, pad_sec);
+        let b64 = encode_wav_range_pcm16_b64(&a_buf, fa_s, fa_e);
         (ws, we, b64, lufs)
     };
     let (b_wav_b64, b_lufs) = {
         let b_buf = decode_audio_file(b_path)?;
         let (_, _, fb_s, fb_e) = compute_window_frame_bounds(&b_buf, start_sec, end_sec, pad_sec);
         let lufs = measure_window_lufs(&b_buf, fb_s, fb_e);
-        let b64 = encode_wav_window_pcm16_b64(&b_buf, start_sec, end_sec, pad_sec);
+        let b64 = encode_wav_range_pcm16_b64(&b_buf, fb_s, fb_e);
         (b64, lufs)
     };
 
@@ -803,5 +808,26 @@ mod tests {
         assert_eq!(bundle.a_lufs, -70.0);
         assert_eq!(bundle.b_lufs, -70.0);
         assert_eq!(bundle.match_gain_b_db, 0.0);
+    }
+
+    #[test]
+    fn red_team_ab_audition_window_handles_mismatched_sample_rates_and_empty_track() {
+        let ch_44k: Vec<f32> = (0..44_100)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 44_100.0)).sin())
+            .collect();
+        let ch_48k: Vec<f32> = (0..48_000)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin())
+            .collect();
+        let buf_a = AudioBuffer::from_planar(44_100, vec![ch_44k]).unwrap();
+        let buf_b = AudioBuffer::from_planar(48_000, vec![ch_48k]).unwrap();
+        let bundle = build_ab_audition_window(&buf_a, &buf_b, 0.1, 0.9, 0.05);
+        assert!(bundle.a_lufs.is_finite() && bundle.b_lufs.is_finite());
+        assert!((bundle.match_gain_b_db - 6.02).abs() < 0.45, "got {}", bundle.match_gain_b_db);
+
+        let empty = AudioBuffer::from_planar(48_000, vec![Vec::new()]).unwrap();
+        let empty_bundle = build_ab_audition_window(&buf_a, &empty, 0.0, 1.0, 0.0);
+        assert!(empty_bundle.b_wav_b64.is_empty());
+        assert_eq!(empty_bundle.b_lufs, -70.0);
+        assert_eq!(empty_bundle.match_gain_b_db, 0.0);
     }
 }

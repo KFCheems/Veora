@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 67,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-28T01:58:00Z",
+  "round_count": 68,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-28T02:14:00Z",
   "baseline": {
-    "workspace_tests_passed": 168,
+    "workspace_tests_passed": 170,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 878,
+    "desktop_vite_build_ms": 825,
     "duet_214s_stereo_ms": 820,
     "duet_214s_stereo_max_rss_kb": 288900,
     "archive_zip32_102mb_ms": 60,
@@ -99,6 +99,7 @@
     "R64: Red-Team & Prune (extracted zero-copy align_sub_sample_gcc_phat_slices in veora-dsp::alignment eliminating 2x per-phrase Vec<f32>/AudioBuffer heap allocations, added automatic sample-rate mismatch resampling guard [e.g. 44.1 kHz ref vs 48 kHz target] & clamped short-phrase boundary Hann ramp half_fade to phrase_len/2; pruned 0-slice ghost clusters after nearest-centroid reassignment in veora-dsp::purity with dense 0..K re-indexing & post-assignment duration sorting; added 2 red-team unit tests; verified 0 TODO/FIXME, 162/162 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 734ms, and release CLI benchmarks: 214s inspect-qc 360ms/128.2MB, 214s master+ref-tone WAV24 1.22s/168.3MB, 214s remix+phrase-align+ref-tone FLAC24 5.65s/454.9MB, 54s multi-speaker curate 110ms/66.3MB)",
     "R65: Mode 1/3 Vocal Plosive & Adaptive De-Esser Guard (extended VocalExpressionParams & VocalExpressionReport in veora-dsp::mixer with backward-compatible plosive_guard [0..1] & deesser_amount [0..1, default 0.35]; implemented zero-alloc stack-state 40-110 Hz sub-bass vs 250-3500 Hz body sidechain plosive detector driving a 2-pole cascaded dynamic 150 Hz HPF [bit-exact pass-through on clean singing, up to -18 dB sub-bass pop suppression at 2.5ms/45ms]; mapped deesser_amount onto SplitBandDeEsser [6.6 kHz, up to -10 dB] in configure_mix_rack_expression; wired VocalBackingRemixRequest, AutonomousCoverRequest, CLI `veora remix`/`veora hunt --plosive-guard --deesser`, and Desktop Mode 1 & Mode 3 sliders; 164/164 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 740ms)",
     "R66: Mode 2/3 Long-Recording Streaming Chunker & Energy Map (added StreamingChunkConfig, StreamingAudioChunk, StreamingChunkReport & decode_audio_file_streaming_chunks in veora-dsp::codec streaming Symphonia packets in 20 ms windows to strip long dead-air silence >=1.5s while retaining 150 ms natural onset/tail pads, enforcing bounded <=120s chunks & building a normalized 64-bin temporal energy_map; wired DatasetStreamingIngestSummary into veora-core::dataset::curate_dataset_files_with_node enabling single huge livestream recordings to strip silence before resampling and parallelize curation across chunks; surfaced Mode 2 Desktop Energy Activity Map bar chart & silence-stripped telemetry; 166/166 Rust + 88/88 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 882ms)",
-    "R67: Mode 1/3 LUFS-Matched A/B Blind Audition & Spectral Diff HUD (added zero-extra-copy BS.1770-4 window loudness metering, compute_lufs_match_gain_db [±12 dB clamp, silence/NaN-safe], AbAuditionWindowBundle & memory-bounded sequential build_ab_audition_window_from_paths in veora-core::waveform, plus per-stem master_lufs/vocal_lufs/backing_lufs telemetry on StemAuditionWindow; added Tauri read_ab_audition_window_bundle IPC; upgraded Desktop Mode 1 A/B blind audition & Mode 3 multi-stem solo switcher with LUFS-matched gain compensation toggles and live LUFS telemetry badges, and built a reusable 9-band ±4 dB bipolar Spectral Diff HUD across Mode 1 Remix & Mode 1/3 Master Export; 168/168 Rust + 90/90 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 878ms)"
+    "R67: Mode 1/3 LUFS-Matched A/B Blind Audition & Spectral Diff HUD (added zero-extra-copy BS.1770-4 window loudness metering, compute_lufs_match_gain_db [±12 dB clamp, silence/NaN-safe], AbAuditionWindowBundle & memory-bounded sequential build_ab_audition_window_from_paths in veora-core::waveform, plus per-stem master_lufs/vocal_lufs/backing_lufs telemetry on StemAuditionWindow; added Tauri read_ab_audition_window_bundle IPC; upgraded Desktop Mode 1 A/B blind audition & Mode 3 multi-stem solo switcher with LUFS-matched gain compensation toggles and live LUFS telemetry badges, and built a reusable 9-band ±4 dB bipolar Spectral Diff HUD across Mode 1 Remix & Mode 1/3 Master Export; 168/168 Rust + 90/90 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 878ms)",
+    "R68: Red-Team & Prune (replaced O(N) Vec::drain pre-roll memmove during dead air in veora-dsp::codec::decode_audio_file_streaming_chunks with O(1) VecDeque ring, pruned up to ~50% excess Vec doubling heap slack via shrink_to_fit on emitted chunks, flushed buffered chunks before mid-stream channel-count transitions; extracted single-pass encode_wav_range_pcm16_b64 in veora-core::waveform eliminating duplicate frame-bound computation between LUFS metering and PCM16 slicing; cleared stale abLufsInfo telemetry across all 5 Mode 1 patch/undo/redo reset sites in ThreeModeStudioDrawer.tsx; added 2 red-team tests; verified 0 TODO/FIXME/unimplemented across Rust+Python, 170/170 Rust + 91/91 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 825ms, and real-audio release CLI benchmarks: 214s inspect-qc 480ms/127.3MB, 214s master+ref-tone WAV24 1.26s/166.9MB, 214s remix+plosive+deesser+align+reftone FLAC24 5.80s/476.6MB, 348.9s streaming curate 810ms/258.8MB)"
   ]
 }

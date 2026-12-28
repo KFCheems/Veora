@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -310,7 +311,7 @@ pub fn decode_audio_file_streaming_chunks(
     let mut pending_win: Vec<Vec<f32>> = vec![Vec::with_capacity(win_frames); ch_count];
     let mut cur_planar: Vec<Vec<f32>> = vec![Vec::new(); ch_count];
     let mut cur_chunk_start_frame: usize = 0;
-    let mut pre_roll: Vec<Vec<f32>> = vec![Vec::new(); ch_count];
+    let mut pre_roll: Vec<VecDeque<f32>> = vec![VecDeque::with_capacity(pad_frames); ch_count];
     let mut chunks: Vec<StreamingAudioChunk> = Vec::new();
     let mut win_rms_series: Vec<f32> = Vec::new();
 
@@ -331,7 +332,13 @@ pub fn decode_audio_file_streaming_chunks(
             return Ok(());
         }
         let chs = cur_planar.len();
-        let taken = std::mem::replace(cur_planar, vec![Vec::new(); chs]);
+        let mut taken = std::mem::replace(cur_planar, vec![Vec::new(); chs]);
+        // Prune excess Vec doubling slack (up to ~50% RAM on long 120s chunks).
+        for ch in &mut taken {
+            if ch.capacity() > ch.len().saturating_add(sr as usize) {
+                ch.shrink_to_fit();
+            }
+        }
         let buf = AudioBuffer::from_planar(sr, taken)?;
         *active_kept_frames += len;
         *peak_chunk_frames = (*peak_chunk_frames).max(len);
@@ -349,7 +356,7 @@ pub fn decode_audio_file_streaming_chunks(
                           win_start_frame: usize,
                           cur_planar: &mut Vec<Vec<f32>>,
                           cur_chunk_start_frame: &mut usize,
-                          pre_roll: &mut Vec<Vec<f32>>,
+                          pre_roll: &mut Vec<VecDeque<f32>>,
                           chunks: &mut Vec<StreamingAudioChunk>,
                           win_rms_series: &mut Vec<f32>,
                           active_kept_frames: &mut usize,
@@ -385,7 +392,9 @@ pub fn decode_audio_file_streaming_chunks(
                 *cur_chunk_start_frame = win_start_frame.saturating_sub(pre_len);
                 if pre_len > 0 {
                     for (dst, src) in cur_planar.iter_mut().zip(pre_roll.iter_mut()) {
-                        dst.extend_from_slice(src);
+                        let (a, b) = src.as_slices();
+                        dst.extend_from_slice(a);
+                        dst.extend_from_slice(b);
                         src.clear();
                     }
                     *silence_stripped_frames = silence_stripped_frames.saturating_sub(pre_len);
@@ -444,16 +453,15 @@ pub fn decode_audio_file_streaming_chunks(
                     for (pr, src) in pre_roll.iter_mut().zip(win.iter()) {
                         pr.clear();
                         let keep = src.len().min(pad_frames);
-                        pr.extend_from_slice(&src[src.len() - keep..]);
+                        pr.extend(src[src.len() - keep..].iter().copied());
                     }
                 }
             } else {
                 *silence_stripped_frames += wlen;
                 for (pr, src) in pre_roll.iter_mut().zip(win.iter()) {
-                    pr.extend_from_slice(src);
-                    if pr.len() > pad_frames {
-                        let drop_n = pr.len() - pad_frames;
-                        pr.drain(0..drop_n);
+                    pr.extend(src.iter().copied());
+                    while pr.len() > pad_frames {
+                        pr.pop_front();
                     }
                 }
             }
@@ -492,10 +500,19 @@ pub fn decode_audio_file_streaming_chunks(
                     continue;
                 }
                 if pkt_ch != ch_count {
+                    if !cur_planar[0].is_empty() {
+                        emit_chunk(
+                            &mut cur_planar,
+                            cur_chunk_start_frame,
+                            &mut chunks,
+                            &mut active_kept_frames,
+                            &mut peak_chunk_frames,
+                        )?;
+                    }
                     ch_count = pkt_ch;
                     pending_win = vec![Vec::with_capacity(win_frames); ch_count];
                     cur_planar = vec![Vec::new(); ch_count];
-                    pre_roll = vec![Vec::new(); ch_count];
+                    pre_roll = vec![VecDeque::with_capacity(pad_frames); ch_count];
                 }
                 let sbuf = sample_buf.get_or_insert_with(|| {
                     SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec)
@@ -928,6 +945,49 @@ mod tests {
                 .unwrap();
         assert!(s_chunks.is_empty());
         assert!(s_rep.silence_stripped_sec >= 1.9);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn red_team_streaming_chunker_prunes_excess_capacity_and_preserves_pre_roll_onset() {
+        let sr = 48_000_u32;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_stream_redteam_cap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 2.5s dead-air intro + 3.0s active tone
+        let mut mono = vec![0.0_f32; (sr as f32 * 5.5) as usize];
+        let onset = (sr as f32 * 2.5) as usize;
+        for (i, s) in mono[onset..].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.28 * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+        }
+        let wav_path = tmp_dir.join("intro_silence.wav");
+        export_wav(&AudioBuffer::from_planar(sr, vec![mono]).unwrap(), &wav_path, WavBitDepth::Int24, sr).unwrap();
+
+        let (chunks, rep) =
+            decode_audio_file_streaming_chunks(&wav_path, &StreamingChunkConfig::default())
+                .unwrap();
+        assert_eq!(chunks.len(), 1);
+        // Pre-roll preserves ~150 ms before 2.5s onset -> start_sec around 2.35s
+        assert!(
+            chunks[0].start_sec >= 2.25 && chunks[0].start_sec <= 2.42,
+            "expected ~2.35s pre-roll onset, got {}",
+            chunks[0].start_sec
+        );
+        // Capacity slack must be pruned to <= len + sr
+        let ch = &chunks[0].buffer.channels[0];
+        assert!(
+            ch.capacity() <= ch.len() + sr as usize,
+            "excess heap slack not pruned: cap={} len={}",
+            ch.capacity(),
+            ch.len()
+        );
+        assert!(rep.silence_stripped_sec >= 2.2);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -77,6 +77,6 @@
 - [x] **[Mode 1/3 Vocal Plosive & Adaptive De-Esser Guard] 翻唱干声喷麦低频瞬态抑制与自适应齿音控制**：在 `veora-dsp::mixer` 与 Mode 1/3 混音及局部精修前置链中接入 40–110 Hz 动态喷麦防爆抑制与可调齿音衰减，消除近麦干声喷麦与神经翻唱高频刺耳齿音。 — Round 65
 - [x] **[Mode 2/3 Long-Recording Streaming Chunker & Energy Map] 超长直播/录屏素材流式分段清洗与静音剥离**：为 `veora-core::dataset` 与 Mode 2 提纯管线增加大文件流式分块解码与能量活动分布图，降低 30+ 分钟单文件喂料内存峰值并加速炼丹前置切片。 — Round 66
 - [x] **[Mode 1/3 LUFS-Matched A/B Blind Audition & Spectral Diff HUD] 响度对齐盲听对比与参考频谱差值可视化**：在桌面端 Mode 1/3 为参考音色匹配与局部精修接入响度对齐（LUFS-Matched）盲听开关与 9-band 频谱校正柱状图，避免“响度错觉”误判音质。 — Round 67
-- [ ] **[Red-Team / Prune] Round 68 红队压测与瘦身剪枝轮**：审查喷麦/齿音动态链路零分配热路径、长文件流式分块内存峰值与桌面端频谱差值渲染边界，复测全链路 RTF/RSS 与死代码零容忍审计。
+- [x] **[Red-Team / Prune] Round 68 红队压测与瘦身剪枝轮**：审查喷麦/齿音动态链路零分配热路径、长文件流式分块内存峰值与桌面端频谱差值渲染边界，复测全链路 RTF/RSS 与死代码零容忍审计。 — Round 68
 - [ ] **[Local ONNX Bandwidth Extension] 纯 Rust local-onnx 集成音频带宽扩展/高频修复（Apollo / FlashSR ONNX）**（Radar 2026-12-28）：在 `veora-core::local_onnx` 增加可选带宽扩展 ONNX 阶段，针对 Mode 2/3 全网拉源的有损/16kHz 截断干声自动执行 48kHz 高频重建，显著提升 RVC v2 48k 炼丹空气感与高频自然度。
 - [ ] **[Mode 2 Dataset Spectral Ceiling Audit] 数据集有效高频截止频率检测与假无损识别**（Radar 2026-12-28）：在 `veora-dsp::purity` 与 Readiness Gate 中通过 STFT 高频能量滚降点自动识别低码率转码/15.5 kHz 硬截断素材，在炼丹前自动标黄提示或触发带宽扩展修复。

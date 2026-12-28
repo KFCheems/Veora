@@ -1954,6 +1954,7 @@ export function ThreeModeStudioDrawer({
       setHistoryIdx(0);
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbLufsInfo(null);
       if (report.defects.length > 0) {
         selectDefect(report.defects[0]);
       } else {
@@ -2020,6 +2021,7 @@ export function ThreeModeStudioDrawer({
       setHistoryIdx((idx) => (idx >= 0 ? idx + 1 : 0));
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbLufsInfo(null);
       setAbRevealed(false);
       Promise.all([
         invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 }).catch(() => null),
@@ -2082,6 +2084,7 @@ export function ThreeModeStudioDrawer({
       setHistoryIdx((idx) => (idx >= 0 ? idx + 1 : 0));
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbLufsInfo(null);
       setAbRevealed(false);
       Promise.all([
         invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 }).catch(() => null),
@@ -2108,6 +2111,7 @@ export function ThreeModeStudioDrawer({
     setPatchedOutPath(nextIdx > 0 ? snap.path : "");
     stopAbPlayback();
     abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbLufsInfo(null);
     setAbRevealed(false);
     invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: snap.path, numBins: 480 })
       .then((pk) => setVocalPeaks(pk))
@@ -2167,6 +2171,7 @@ export function ThreeModeStudioDrawer({
       setHistoryIdx((idx) => (idx >= 0 ? idx + 1 : 0));
       stopAbPlayback();
       abBuffersRef.current = { a: null, b: null, startedAt: 0, offset: 0 };
+      setAbLufsInfo(null);
       setAbRevealed(false);
       invoke<WaveformPeaks>("get_audio_waveform_peaks", { audioPath: outPath, numBins: 480 })
         .then((pk) => setVocalPeaks(pk))
