@@ -1180,11 +1180,15 @@ export interface PhraseAlignmentReport {
   phrases: PhraseTimingShift[];
 }
 
+export type DelaySyncMode = "free_ms" | "eighth" | "dotted_eighth" | "quarter";
+
 export interface VocalSpaceFxReport {
   stereo_doubler: number;
   delay_throw: number;
   delay_time_ms: number;
   delay_feedback: number;
+  delay_sync_mode?: DelaySyncMode;
+  detected_bpm?: number | null;
   side_rms_db: number;
   delay_ducked_frames_pct: number;
   max_delay_duck_db: number;

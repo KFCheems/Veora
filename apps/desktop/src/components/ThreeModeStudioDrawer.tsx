@@ -177,6 +177,9 @@ export function ThreeModeStudioDrawer({
   const [remixStereoDoubler, setRemixStereoDoubler] = useState(0);
   const [remixDelayThrow, setRemixDelayThrow] = useState(0);
   const [remixDelayMs, setRemixDelayMs] = useState(260);
+  const [remixDelaySyncMode, setRemixDelaySyncMode] = useState<
+    "free_ms" | "eighth" | "dotted_eighth" | "quarter"
+  >("dotted_eighth");
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -1838,6 +1841,7 @@ export function ThreeModeStudioDrawer({
           delay_throw: remixDelayThrow,
           delay_time_ms: remixDelayMs,
           delay_feedback: 0.35,
+          delay_sync_mode: remixDelaySyncMode,
         },
       });
       setRemixResult(res);
@@ -4440,18 +4444,38 @@ export function ThreeModeStudioDrawer({
                           />
                         </label>
                         {remixDelayThrow > 0.01 && (
-                          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="乒乓延迟主拍时长 (80–800 ms，右声道自动半拍回弹)">
-                            延迟 <span className="mono">{remixDelayMs}ms</span>
-                            <input
-                              type="range"
-                              min={80}
-                              max={640}
-                              step={20}
-                              value={remixDelayMs}
-                              onChange={(e) => setRemixDelayMs(Number(e.target.value))}
-                              style={{ width: 52 }}
-                            />
-                          </label>
+                          <>
+                            <select
+                              className="veora-select"
+                              style={{ fontSize: 10, padding: "2px 4px" }}
+                              value={remixDelaySyncMode}
+                              onChange={(e) =>
+                                setRemixDelaySyncMode(
+                                  e.target.value as "free_ms" | "eighth" | "dotted_eighth" | "quarter"
+                                )
+                              }
+                              title="自动检测伴奏 BPM 并锁定乒乓延迟节拍（或切换自由 ms 手调）"
+                            >
+                              <option value="dotted_eighth">BPM 附点1/8</option>
+                              <option value="eighth">BPM 1/8拍</option>
+                              <option value="quarter">BPM 1/4拍</option>
+                              <option value="free_ms">自由 ms</option>
+                            </select>
+                            {remixDelaySyncMode === "free_ms" && (
+                              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="乒乓延迟主拍时长 (80–640 ms，右声道自动半拍回弹)">
+                                延迟 <span className="mono">{remixDelayMs}ms</span>
+                                <input
+                                  type="range"
+                                  min={80}
+                                  max={640}
+                                  step={20}
+                                  value={remixDelayMs}
+                                  onChange={(e) => setRemixDelayMs(Number(e.target.value))}
+                                  style={{ width: 52 }}
+                                />
+                              </label>
+                            )}
+                          </>
                         )}
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
@@ -4499,7 +4523,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.expression_report ? ` · 压缩 ${remixResult.expression_report.comp_ratio.toFixed(1)}:1` : ""}
                             {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
-                            {remixResult.space_fx_report ? ` · 空间微加倍 ${Math.round(remixResult.space_fx_report.stereo_doubler * 100)}% / 闪避延迟 ${Math.round(remixResult.space_fx_report.delay_throw * 100)}% (${Math.round(remixResult.space_fx_report.delay_time_ms)}ms)` : ""}
+                            {remixResult.space_fx_report ? ` · 空间微加倍 ${Math.round(remixResult.space_fx_report.stereo_doubler * 100)}% / 闪避延迟 ${Math.round(remixResult.space_fx_report.delay_throw * 100)}% (${remixResult.space_fx_report.detected_bpm ? `${remixResult.space_fx_report.detected_bpm.toFixed(0)} BPM · ` : ""}${Math.round(remixResult.space_fx_report.delay_time_ms)}ms)` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
                           {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}

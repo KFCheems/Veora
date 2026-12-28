@@ -18,7 +18,7 @@ use crate::fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter, SPECTRUM_BANDS}
 use crate::limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 use crate::live_pitch::LivePitchShifter;
 use crate::loudness::{measure_loudness, RealtimeLoudnessTracker};
-use crate::phrase::detect_musical_scale;
+use crate::phrase::{detect_musical_scale, estimate_tempo_bpm};
 use crate::pitch::extract_f0_yin_fft;
 use crate::resampler::resample_buffer;
 use crate::reverb::{HadamardFdnReverb, ReverbParams};
@@ -1633,6 +1633,63 @@ fn default_space_delay_feedback() -> f32 {
     0.35
 }
 
+/// Tempo-sync subdivision mode for the vocal ping-pong delay throw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DelaySyncMode {
+    /// Manual delay time in milliseconds (`delay_time_ms`).
+    #[default]
+    FreeMs,
+    /// Tempo-locked 1/8 note (`30_000 / bpm` ms).
+    Eighth,
+    /// Tempo-locked dotted 1/8 note (`45_000 / bpm` ms — classic pop vocal throw).
+    DottedEighth,
+    /// Tempo-locked 1/4 note (`60_000 / bpm` ms).
+    Quarter,
+}
+
+impl DelaySyncMode {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "free" | "free_ms" | "ms" => Ok(Self::FreeMs),
+            "eighth" | "1/8" | "8th" => Ok(Self::Eighth),
+            "dotted_eighth" | "dotted-eighth" | "dotted8" | "3/16" => Ok(Self::DottedEighth),
+            "quarter" | "1/4" | "4th" => Ok(Self::Quarter),
+            other => Err(format!(
+                "Unsupported delay sync mode '{other}' (expected free|eighth|dotted-eighth|quarter)"
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FreeMs => "Free ms",
+            Self::Eighth => "1/8",
+            Self::DottedEighth => "Dotted 1/8",
+            Self::Quarter => "1/4",
+        }
+    }
+
+    /// Resolve delay time in ms from an optional detected BPM (clamped `80.0..=800.0`).
+    pub fn resolve_delay_ms(self, bpm: Option<f32>, fallback_ms: f32) -> f32 {
+        let fb = if fallback_ms.is_finite() {
+            fallback_ms.clamp(80.0, 800.0)
+        } else {
+            default_space_delay_time_ms()
+        };
+        let Some(b) = bpm.filter(|v| v.is_finite() && *v >= 60.0 && *v <= 180.0) else {
+            return fb;
+        };
+        let raw = match self {
+            Self::FreeMs => fb,
+            Self::Eighth => 30_000.0 / b,
+            Self::DottedEighth => 45_000.0 / b,
+            Self::Quarter => 60_000.0 / b,
+        };
+        raw.clamp(80.0, 800.0)
+    }
+}
+
 /// Pure-Rust studio vocal stereo micro-doubler & sidechain-ducked ping-pong delay throw parameters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VocalSpaceFxParams {
@@ -1648,6 +1705,9 @@ pub struct VocalSpaceFxParams {
     /// Cross-coupled ping-pong feedback ratio (`0.0..=0.72`, default `0.35`, hard-capped for unconditional stability).
     #[serde(default = "default_space_delay_feedback")]
     pub delay_feedback: f32,
+    /// Optional musical tempo-sync mode (`FreeMs` default; when tempo-synced, `remix_vocal_with_backing_file` locks delay to backing BPM).
+    #[serde(default)]
+    pub delay_sync_mode: DelaySyncMode,
 }
 
 impl Default for VocalSpaceFxParams {
@@ -1657,6 +1717,7 @@ impl Default for VocalSpaceFxParams {
             delay_throw: 0.0,
             delay_time_ms: default_space_delay_time_ms(),
             delay_feedback: default_space_delay_feedback(),
+            delay_sync_mode: DelaySyncMode::FreeMs,
         }
     }
 }
@@ -1684,6 +1745,7 @@ impl VocalSpaceFxParams {
             } else {
                 default_space_delay_feedback()
             },
+            delay_sync_mode: self.delay_sync_mode,
         }
     }
 
@@ -1701,6 +1763,10 @@ pub struct VocalSpaceFxReport {
     pub delay_throw: f32,
     pub delay_time_ms: f32,
     pub delay_feedback: f32,
+    #[serde(default)]
+    pub delay_sync_mode: DelaySyncMode,
+    #[serde(default)]
+    pub detected_bpm: Option<f32>,
     pub side_rms_db: f32,
     pub delay_ducked_frames_pct: f32,
     pub max_delay_duck_db: f32,
@@ -1728,6 +1794,8 @@ pub fn apply_vocal_space_fx_in_place(
             delay_throw: clean.delay_throw,
             delay_time_ms: clean.delay_time_ms,
             delay_feedback: clean.delay_feedback,
+            delay_sync_mode: clean.delay_sync_mode,
+            detected_bpm: None,
             side_rms_db: -120.0,
             delay_ducked_frames_pct: 0.0,
             max_delay_duck_db: 0.0,
@@ -1908,6 +1976,8 @@ pub fn apply_vocal_space_fx_in_place(
         delay_throw: clean.delay_throw,
         delay_time_ms: clean.delay_time_ms,
         delay_feedback: clean.delay_feedback,
+        delay_sync_mode: clean.delay_sync_mode,
+        detected_bpm: None,
         side_rms_db,
         delay_ducked_frames_pct: if use_delay {
             (ducked_frames as f32 / frames.max(1) as f32) * 100.0
@@ -1992,6 +2062,9 @@ pub struct VocalBackingRemixRequest {
     /// Ping-pong delay feedback ratio (`0.0..=0.72`, default `0.35`).
     #[serde(default = "default_space_delay_feedback")]
     pub delay_feedback: f32,
+    /// Optional musical tempo-sync mode for ping-pong delay (`FreeMs` default; auto-detects BPM from backing track when enabled).
+    #[serde(default)]
+    pub delay_sync_mode: DelaySyncMode,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -2186,15 +2259,33 @@ pub fn remix_vocal_with_backing_file(
             None,
         )
     };
-    let space_params = VocalSpaceFxParams {
+    let mut space_params = VocalSpaceFxParams {
         stereo_doubler: req.stereo_doubler,
         delay_throw: req.delay_throw,
         delay_time_ms: req.delay_time_ms,
         delay_feedback: req.delay_feedback,
+        delay_sync_mode: req.delay_sync_mode,
     }
     .sanitized();
     let space_fx_report = if space_params.is_active() {
-        Some(apply_vocal_space_fx_in_place(&mut vocal_stereo, space_params))
+        let detected_bpm = if space_params.delay_throw >= 1e-3
+            && space_params.delay_sync_mode != DelaySyncMode::FreeMs
+        {
+            let est = estimate_tempo_bpm(&backing_stereo);
+            if est.bpm > 0.0 && est.confidence >= 0.12 {
+                space_params.delay_time_ms = space_params
+                    .delay_sync_mode
+                    .resolve_delay_ms(Some(est.bpm), space_params.delay_time_ms);
+                Some(est.bpm)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut rep = apply_vocal_space_fx_in_place(&mut vocal_stereo, space_params);
+        rep.detected_bpm = detected_bpm;
+        Some(rep)
     } else {
         None
     };
@@ -2722,6 +2813,7 @@ mod tests {
             delay_throw: 0.0,
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
+            delay_sync_mode: DelaySyncMode::FreeMs,
         })
         .unwrap();
 
@@ -2783,6 +2875,7 @@ mod tests {
             delay_throw: f32::INFINITY,
             delay_time_ms: f32::NEG_INFINITY,
             delay_feedback: f32::NAN,
+            delay_sync_mode: DelaySyncMode::FreeMs,
         })
         .unwrap();
 
@@ -2903,6 +2996,7 @@ mod tests {
             delay_throw: 0.0,
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
+            delay_sync_mode: DelaySyncMode::FreeMs,
         })
         .unwrap();
 
@@ -3038,6 +3132,7 @@ mod tests {
             delay_throw: 0.0,
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
+            delay_sync_mode: DelaySyncMode::FreeMs,
         })
         .unwrap();
 
@@ -3298,6 +3393,7 @@ mod tests {
                 delay_throw: 0.85,
                 delay_time_ms: 240.0,
                 delay_feedback: 0.45,
+                delay_sync_mode: DelaySyncMode::FreeMs,
             },
         );
         assert!(fx_buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite() && s.abs() <= 1.0)));
@@ -3338,6 +3434,7 @@ mod tests {
                 delay_throw: 5.0,
                 delay_time_ms: f32::NAN,
                 delay_feedback: 9.9,
+                delay_sync_mode: DelaySyncMode::DottedEighth,
             },
         );
         assert_eq!(mono_buf.num_channels(), 2, "mono input should promote cleanly to stereo");
@@ -3346,5 +3443,83 @@ mod tests {
         assert!((rep.delay_time_ms - 260.0).abs() < 1e-5);
         assert!((rep.delay_feedback - 0.72).abs() < 1e-5);
         assert!(mono_buf.channels.iter().all(|c| c.iter().all(|s| s.is_finite() && s.abs() <= 1.0)));
+    }
+
+    #[test]
+    fn remix_tempo_synced_delay_locks_to_backing_bpm_and_exports_compliant_master() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_remix_bpm_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let sr = 48_000u32;
+        let frames = (sr as usize) * 5;
+        let beat_frames = (sr as usize) / 2; // exact 120 BPM
+        let mut backing_l = vec![0.0_f32; frames];
+        let click_len = sr as usize / 25;
+        let mut pos = 0usize;
+        while pos < frames {
+            for i in 0..click_len.min(frames - pos) {
+                let env = (-12.0 * i as f32 / click_len as f32).exp();
+                let t = i as f32 / sr as f32;
+                backing_l[pos + i] += 0.45 * env * (2.0 * std::f32::consts::PI * 95.0 * t).sin();
+            }
+            pos += beat_frames;
+        }
+        let backing = AudioBuffer::from_planar(sr, vec![backing_l.clone(), backing_l]).unwrap();
+        let vocal = make_stereo_sine(sr, 5.0, 440.0, 0.25);
+
+        let vocal_path = tmp_dir.join("vocal.wav");
+        let backing_path = tmp_dir.join("backing_120bpm.wav");
+        let out_wav = tmp_dir.join("bpm_synced_master.wav");
+        export_wav(&vocal, &vocal_path, WavBitDepth::Int24, sr).unwrap();
+        export_wav(&backing, &backing_path, WavBitDepth::Int24, sr).unwrap();
+
+        let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+            vocal_path: vocal_path.to_string_lossy().to_string(),
+            backing_path: backing_path.to_string_lossy().to_string(),
+            output_path: out_wav.to_string_lossy().to_string(),
+            vocal_gain_db: 0.0,
+            backing_gain_db: 0.0,
+            reverb_wet: 0.1,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
+            harmony_width: 0.65,
+            breath_control: 0.0,
+            comp_amount: 0.35,
+            presence_db: 0.0,
+            plosive_guard: 0.0,
+            deesser_amount: 0.35,
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: Some(sr),
+            reference_match_path: None,
+            reference_match_strength: 0.65,
+            timing_reference_vocal_path: None,
+            timing_max_shift_ms: 40.0,
+            stereo_doubler: 0.35,
+            delay_throw: 0.5,
+            delay_time_ms: 260.0,
+            delay_feedback: 0.35,
+            delay_sync_mode: DelaySyncMode::DottedEighth,
+        })
+        .unwrap();
+
+        let srep = res.space_fx_report.expect("space_fx_report should be present");
+        let bpm = srep.detected_bpm.expect("detected_bpm should be populated for 120 BPM backing");
+        assert!((bpm - 120.0).abs() < 2.5, "expected ~120 BPM, got {bpm}");
+        // Dotted 1/8 at 120 BPM = 45_000 / 120 = 375 ms
+        assert!(
+            (srep.delay_time_ms - 375.0).abs() < 12.0,
+            "expected dotted 1/8 delay ~375 ms, got {:.1} ms",
+            srep.delay_time_ms
+        );
+        assert_eq!(srep.delay_sync_mode, DelaySyncMode::DottedEighth);
+        assert!(res.qc.compliant);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -3963,6 +3963,7 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 delay_throw: 0.0,
                 delay_time_ms: 260.0,
                 delay_feedback: 0.35,
+                delay_sync_mode: veora_dsp::DelaySyncMode::FreeMs,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {

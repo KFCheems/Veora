@@ -22,9 +22,9 @@ use veora_core::{
 };
 use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
-    remix_vocal_with_backing_file, AcousticVenueParams, CurationConfig, ExportBitDepth,
-    LoudnessPreset, MasterExportRequest, StudioHarmonyMode, VenuePreset, VocalBackingRemixRequest,
-    WavBitDepth,
+    remix_vocal_with_backing_file, AcousticVenueParams, CurationConfig, DelaySyncMode,
+    ExportBitDepth, LoudnessPreset, MasterExportRequest, StudioHarmonyMode, VenuePreset,
+    VocalBackingRemixRequest, WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -2429,6 +2429,10 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let delay_feedback = parse_arg(args, "--delay-feedback")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.35);
+    let delay_sync_mode = match parse_arg(args, "--delay-sync") {
+        Some(raw) => DelaySyncMode::parse_str(&raw)?,
+        None => DelaySyncMode::FreeMs,
+    };
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2459,6 +2463,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         delay_throw,
         delay_time_ms,
         delay_feedback,
+        delay_sync_mode,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2503,11 +2508,16 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             .space_fx_report
             .as_ref()
             .map(|s| {
+                let bpm_note = s
+                    .detected_bpm
+                    .map(|b| format!(", {:.1} BPM {}", b, s.delay_sync_mode.label()))
+                    .unwrap_or_default();
                 format!(
-                    " / space dbl {:.0}% + delay {:.0}% ({:.0} ms, duck {:.1} dB)",
+                    " / space dbl {:.0}% + delay {:.0}% ({:.0} ms{}, duck {:.1} dB)",
                     s.stereo_doubler * 100.0,
                     s.delay_throw * 100.0,
                     s.delay_time_ms,
+                    bpm_note,
                     s.max_delay_duck_db
                 )
             })

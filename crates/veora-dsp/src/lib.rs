@@ -57,15 +57,18 @@ pub use mixer::{
     compute_auto_vocal_match_gain_db, configure_mix_rack_expression, export_master_audio_file,
     generate_studio_harmony_stem, match_patch_loudness_and_true_peak,
     match_spectral_balance_in_place, normalize_master_lufs_true_peak,
-    remix_vocal_with_backing_file, render_master_offline, LoudnessPreset, MasterExportRequest,
-    MasterExportResult, MasteringMixer, MasteringQcReport, MixRackParams, MonitorMode,
-    SpectralBandDelta, SpectralMatchReport, StudioHarmonyMode, StudioHarmonyReport,
+    remix_vocal_with_backing_file, render_master_offline, DelaySyncMode, LoudnessPreset,
+    MasterExportRequest, MasterExportResult, MasteringMixer, MasteringQcReport, MixRackParams,
+    MonitorMode, SpectralBandDelta, SpectralMatchReport, StudioHarmonyMode, StudioHarmonyReport,
     VocalBackingRemixRequest, VocalBackingRemixResult, VocalExpressionParams,
     VocalExpressionReport, VocalSpaceFxParams, VocalSpaceFxReport, SPECTRAL_MATCH_BANDS_HZ,
     SPECTRAL_MATCH_MAX_GAIN_DB,
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
-pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, MusicalMode, PhraseSegment};
+pub use phrase::{
+    detect_musical_scale, estimate_tempo_bpm, segment_vocal_phrases, DetectedScale, MusicalMode,
+    PhraseSegment, TempoEstimate,
+};
 pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
 pub use purity::{
     curate_speaker_slices, estimate_effective_bandwidth_hz, summarize_spectral_ceiling_audit,

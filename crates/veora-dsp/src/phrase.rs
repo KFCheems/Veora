@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::AudioBuffer;
+
 const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
@@ -355,4 +357,265 @@ pub fn segment_vocal_phrases(
     }
 
     phrases
+}
+
+/// Verified musical tempo (BPM) estimate and derived note-value delay times (ms).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TempoEstimate {
+    /// Estimated tempo in beats per minute (`60.0..=180.0`, or `0.0` if undetermined/silent).
+    pub bpm: f32,
+    /// Normalized autocorrelation peak confidence (`0.0..=1.0`).
+    pub confidence: f32,
+    /// Quarter-note duration in ms (`60_000 / bpm`, or `0.0` if undetermined).
+    pub quarter_ms: f32,
+    /// Dotted eighth-note duration in ms (`45_000 / bpm`, or `0.0` if undetermined).
+    pub dotted_eighth_ms: f32,
+    /// Eighth-note duration in ms (`30_000 / bpm`, or `0.0` if undetermined).
+    pub eighth_ms: f32,
+}
+
+impl Default for TempoEstimate {
+    fn default() -> Self {
+        Self {
+            bpm: 0.0,
+            confidence: 0.0,
+            quarter_ms: 0.0,
+            dotted_eighth_ms: 0.0,
+            eighth_ms: 0.0,
+        }
+    }
+}
+
+/// Zero-extra-full-buffer streaming musical tempo (BPM) estimator (`60..=180 BPM`).
+///
+/// Extracts a multi-band (low-end `< 250 Hz` kick/bass + full-band percussive) half-wave rectified
+/// log-energy onset strength envelope directly from planar channels over up to 90 seconds of centered
+/// audio (bounded ~35 KB RAM), then runs harmonic-reinforced autocorrelation with a gentle musical
+/// prior (`118 BPM` center) and parabolic peak interpolation. NaN/Inf/silence safe.
+pub fn estimate_tempo_bpm(audio: &AudioBuffer) -> TempoEstimate {
+    let total_frames = audio.num_frames();
+    let channels = audio.num_channels();
+    let sr = audio.sample_rate;
+    if total_frames == 0 || channels == 0 || sr < 8_000 {
+        return TempoEstimate::default();
+    }
+    let duration_sec = total_frames as f64 / sr as f64;
+    if duration_sec < 2.0 {
+        return TempoEstimate::default();
+    }
+
+    // Cap analysis window to <= 90 s centered on the track (captures verse/chorus beat cleanly in O(1) RAM).
+    let max_analyze_frames = (sr as usize).saturating_mul(90);
+    let (start_frame, analyze_len) = if total_frames > max_analyze_frames {
+        ((total_frames - max_analyze_frames) / 2, max_analyze_frames)
+    } else {
+        (0, total_frames)
+    };
+
+    // ~10.67 ms hop at 48 kHz (scaled proportionally for other sample rates).
+    let hop = ((sr as f64 * 0.0106666667).round() as usize).max(64);
+    let num_hops = analyze_len / hop;
+    if num_hops < 160 {
+        return TempoEstimate::default();
+    }
+
+    let hop_rate = sr as f64 / hop as f64;
+    let lp_alpha = 1.0 - (-2.0 * std::f64::consts::PI * 250.0 / sr as f64).exp();
+    let mut lp_state = 0.0_f64;
+    let mut prev_log_low = 0.0_f64;
+    let mut prev_log_full = 0.0_f64;
+    let mut onset = Vec::with_capacity(num_hops);
+    let inv_ch = 1.0 / channels as f64;
+    let mut total_energy = 0.0_f64;
+
+    for h in 0..num_hops {
+        let base = start_frame + h * hop;
+        let mut e_low = 0.0_f64;
+        let mut e_full = 0.0_f64;
+        for i in 0..hop {
+            let idx = base + i;
+            let mut mono = 0.0_f64;
+            for ch in &audio.channels {
+                let s = ch[idx];
+                if s.is_finite() {
+                    mono += s as f64;
+                }
+            }
+            mono *= inv_ch;
+            lp_state += (mono - lp_state) * lp_alpha;
+            e_low += lp_state * lp_state;
+            e_full += mono * mono;
+        }
+        total_energy += e_full;
+        let log_low = (1.0 + 1000.0 * (e_low / hop as f64)).ln();
+        let log_full = (1.0 + 1000.0 * (e_full / hop as f64)).ln();
+        let flux_low = (log_low - prev_log_low).max(0.0);
+        let flux_full = (log_full - prev_log_full).max(0.0);
+        prev_log_low = log_low;
+        prev_log_full = log_full;
+        onset.push(if h == 0 {
+            0.0
+        } else {
+            0.65 * flux_low + 0.35 * flux_full
+        });
+    }
+
+    let global_rms = (total_energy / (num_hops * hop) as f64).sqrt();
+    if !global_rms.is_finite() || global_rms < 1.0e-5 {
+        return TempoEstimate::default();
+    }
+
+    // Zero-mean onset envelope for unbiased autocorrelation.
+    let mean = onset.iter().sum::<f64>() / onset.len() as f64;
+    let mut var = 0.0_f64;
+    for v in &mut onset {
+        *v -= mean;
+        var += (*v) * (*v);
+    }
+    if var <= 1.0e-12 {
+        return TempoEstimate::default();
+    }
+
+    let min_lag = ((60.0 * hop_rate / 185.0).floor() as usize).max(4);
+    let max_lag = ((60.0 * hop_rate / 58.0).ceil() as usize).min(onset.len() / 2);
+    if max_lag <= min_lag + 2 {
+        return TempoEstimate::default();
+    }
+
+    let autocorr_at = |lag: usize| -> f64 {
+        if lag == 0 || lag >= onset.len() {
+            return 0.0;
+        }
+        let n = onset.len() - lag;
+        let mut acc = 0.0_f64;
+        for i in 0..n {
+            acc += onset[i] * onset[i + lag];
+        }
+        let norm = var * (n as f64 / onset.len() as f64);
+        if norm <= 1.0e-12 {
+            0.0
+        } else {
+            (acc / norm).clamp(-1.0, 1.0)
+        }
+    };
+
+    let mut ac_table = vec![0.0_f64; max_lag + 2];
+    for (lag, slot) in ac_table.iter_mut().enumerate().skip(min_lag) {
+        *slot = autocorr_at(lag);
+    }
+
+    // Score lags in 60..=180 BPM with harmonic reinforcement (2*lag, 3*lag) and gentle 118 BPM octave prior.
+    let mut best_lag = min_lag;
+    let mut best_score = -1.0_f64;
+    let mut best_raw_ac = 0.0_f64;
+    for (lag, &ac_val) in ac_table.iter().enumerate().take(max_lag + 1).skip(min_lag) {
+        let bpm = 60.0 * hop_rate / lag as f64;
+        if !(60.0..=180.0).contains(&bpm) {
+            continue;
+        }
+        let ac1 = ac_val.max(0.0);
+        let ac2 = autocorr_at(lag * 2).max(0.0);
+        let ac3 = autocorr_at(lag * 3).max(0.0);
+        let oct_dist = (bpm / 118.0).log2();
+        let prior = (-0.5 * (oct_dist / 0.65).powi(2)).exp();
+        let score = (ac1 + 0.45 * ac2 + 0.20 * ac3) * (0.72 + 0.28 * prior);
+        if score > best_score {
+            best_score = score;
+            best_lag = lag;
+            best_raw_ac = ac1;
+        }
+    }
+
+    if best_raw_ac < 0.04 {
+        return TempoEstimate::default();
+    }
+
+    // Parabolic interpolation around best_lag for sub-hop BPM precision.
+    let refined_lag = if best_lag > min_lag && best_lag < max_lag {
+        let y0 = ac_table[best_lag - 1];
+        let y1 = ac_table[best_lag];
+        let y2 = ac_table[best_lag + 1];
+        let denom = y0 - 2.0 * y1 + y2;
+        if denom.abs() > 1.0e-12 {
+            let delta = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+            best_lag as f64 + delta
+        } else {
+            best_lag as f64
+        }
+    } else {
+        best_lag as f64
+    };
+
+    let bpm = (60.0 * hop_rate / refined_lag).clamp(60.0, 180.0) as f32;
+    let confidence = (best_raw_ac as f32).clamp(0.0, 1.0);
+    let quarter_ms = 60_000.0 / bpm;
+    TempoEstimate {
+        bpm,
+        confidence,
+        quarter_ms,
+        dotted_eighth_ms: quarter_ms * 0.75,
+        eighth_ms: quarter_ms * 0.5,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_click_track(sr: u32, duration_sec: f32, bpm: f32) -> AudioBuffer {
+        let frames = (sr as f32 * duration_sec) as usize;
+        let beat_frames = ((sr as f64 * 60.0) / bpm as f64).round() as usize;
+        let mut l = vec![0.0_f32; frames];
+        let click_len = (sr as usize / 25).min(frames);
+        let mut pos = 0usize;
+        while pos < frames {
+            for i in 0..click_len.min(frames - pos) {
+                let env = (-12.0 * i as f32 / click_len as f32).exp();
+                let t = i as f32 / sr as f32;
+                l[pos + i] += 0.7 * env * (2.0 * std::f32::consts::PI * 95.0 * t).sin();
+            }
+            pos += beat_frames;
+        }
+        AudioBuffer::from_planar(sr, vec![l.clone(), l]).unwrap()
+    }
+
+    #[test]
+    fn estimate_tempo_bpm_detects_120_and_92_bpm_backing_tracks_accurately() {
+        let track_120 = synth_click_track(48_000, 8.0, 120.0);
+        let est_120 = estimate_tempo_bpm(&track_120);
+        assert!(
+            (est_120.bpm - 120.0).abs() < 2.0,
+            "expected ~120 BPM, got {:?}",
+            est_120
+        );
+        assert!(est_120.confidence > 0.35);
+        assert!((est_120.quarter_ms - 500.0).abs() < 10.0);
+        assert!((est_120.dotted_eighth_ms - 375.0).abs() < 8.0);
+        assert!((est_120.eighth_ms - 250.0).abs() < 6.0);
+
+        let track_92 = synth_click_track(48_000, 10.0, 92.0);
+        let est_92 = estimate_tempo_bpm(&track_92);
+        assert!(
+            (est_92.bpm - 92.0).abs() < 2.0,
+            "expected ~92 BPM, got {:?}",
+            est_92
+        );
+        assert!(est_92.confidence > 0.30);
+    }
+
+    #[test]
+    fn red_team_estimate_tempo_bpm_handles_silence_nan_and_tiny_buffer() {
+        let silent = AudioBuffer::zeros(48_000, 2, 48_000 * 4).unwrap();
+        assert_eq!(estimate_tempo_bpm(&silent).bpm, 0.0);
+
+        let tiny = AudioBuffer::zeros(48_000, 1, 1024).unwrap();
+        assert_eq!(estimate_tempo_bpm(&tiny).bpm, 0.0);
+
+        let mut nan_poisoned = synth_click_track(48_000, 6.0, 128.0);
+        nan_poisoned.channels[0][500] = f32::NAN;
+        nan_poisoned.channels[1][1200] = f32::INFINITY;
+        let est = estimate_tempo_bpm(&nan_poisoned);
+        assert!(est.bpm.is_finite() && (est.bpm - 128.0).abs() < 2.5, "got {:?}", est);
+        assert!(est.confidence.is_finite() && est.confidence > 0.25);
+    }
 }
