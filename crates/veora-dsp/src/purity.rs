@@ -8,6 +8,7 @@
 //! 4. 67-D normalized acoustic voiceprint embedding + medoid-seeded cosine clustering to
 //!    automatically reject off-speaker narration, backing singers, and crowd bleed.
 
+use rustfft::{num_complex::Complex, FftPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -103,6 +104,35 @@ impl Default for CurationConfig {
     }
 }
 
+/// Effective high-frequency bandwidth classification for dataset spectral ceiling auditing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpectralBandwidthGrade {
+    /// True fullband studio vocal material (median cutoff >= 17.0 kHz).
+    StudioFullband,
+    /// Lossy transcode / MP3-style brickwall cutoff (12.0 kHz <= median < 17.0 kHz).
+    LossyTranscode,
+    /// Narrowband / 16–22 kHz fake-lossless upsample (median < 12.0 kHz).
+    NarrowbandUpsampled,
+    /// Insufficient active high-frequency evidence (e.g. silent or low sample-rate input).
+    Unknown,
+}
+
+/// Dataset-level STFT spectral ceiling audit summary for detecting lossy brickwall transcodes
+/// and fake-lossless upsampled audio before RVC v2 48k training.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralCeilingAudit {
+    pub median_cutoff_hz: f32,
+    pub min_cutoff_hz: f32,
+    pub max_cutoff_hz: f32,
+    pub bandwidth_limited_slices: usize,
+    pub total_audited_slices: usize,
+    pub bandwidth_limited_ratio: f32,
+    pub grade: SpectralBandwidthGrade,
+    pub needs_bandwidth_extension: bool,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CuratedSliceMeta {
     pub id: usize,
@@ -116,6 +146,9 @@ pub struct CuratedSliceMeta {
     pub speaker_similarity: f32,
     #[serde(default)]
     pub speaker_cluster_id: Option<usize>,
+    /// Estimated effective high-frequency cutoff (Hz) via active-frame STFT rolloff scan.
+    #[serde(default)]
+    pub effective_cutoff_hz: Option<f32>,
     pub accepted: bool,
     pub reject_reason: Option<SliceRejectReason>,
 }
@@ -135,8 +168,191 @@ pub struct CurationReport {
     pub selected_cluster_id: usize,
     #[serde(default)]
     pub speaker_clusters: Vec<SpeakerClusterSummary>,
+    /// STFT spectral ceiling audit across accepted slices (detects 15.5 kHz MP3 / fake-lossless).
+    #[serde(default)]
+    pub spectral_ceiling: Option<SpectralCeilingAudit>,
     pub warnings: Vec<String>,
     pub slices: Vec<CuratedSliceMeta>,
+}
+
+/// Threshold below which a 44.1/48 kHz vocal slice is flagged as bandwidth-limited / lossy.
+pub const SPECTRAL_CEILING_LIMITED_HZ: f32 = 16_500.0;
+
+/// Estimate the effective high-frequency spectral cutoff (Hz) of an audio clip via 2048-pt Hann
+/// STFT across up to 24 active frames.
+///
+/// Scans downward from `0.96 * Nyquist` in 250 Hz smoothed sub-bands to locate the highest band
+/// whose energy remains within `48 dB` of the 1–4 kHz vocal presence band. Returns `0.0` for
+/// silent, non-finite, or too-short inputs.
+pub fn estimate_effective_bandwidth_hz(buf: &AudioBuffer) -> f32 {
+    let frames = buf.num_frames();
+    let sr = buf.sample_rate;
+    const FFT_SIZE: usize = 2048;
+    if frames < 256 || buf.num_channels() == 0 || sr < 8_000 {
+        return 0.0;
+    }
+
+    let mono = buf.to_mono_vec();
+    let max_windows = 24usize;
+    let total_windows = if frames <= FFT_SIZE {
+        1
+    } else {
+        (frames - FFT_SIZE) / (FFT_SIZE / 2) + 1
+    };
+    let stride = (total_windows / max_windows).max(1);
+    let step = (FFT_SIZE / 2) * stride;
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(FFT_SIZE);
+    let hann: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| {
+            let phase = 2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32;
+            0.5 * (1.0 - phase.cos())
+        })
+        .collect();
+
+    let half_bins = FFT_SIZE / 2;
+    let mut avg_pow = vec![0.0_f64; half_bins + 1];
+    let mut active_frames = 0usize;
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
+
+    let mut pos = 0usize;
+    let mut examined = 0usize;
+    while examined < max_windows && (pos == 0 || pos + FFT_SIZE <= frames) {
+        let end = (pos + FFT_SIZE).min(frames);
+        let seg_len = end - pos;
+        let mut sq = 0.0_f64;
+        for (i, slot) in scratch.iter_mut().enumerate() {
+            let raw = if i < seg_len { mono[pos + i] } else { 0.0 };
+            let v = if raw.is_finite() { raw } else { 0.0 };
+            sq += (v as f64) * (v as f64);
+            *slot = Complex::new(v * hann[i], 0.0);
+        }
+        let rms = (sq / seg_len.max(1) as f64).sqrt();
+        if rms > 0.0079 {
+            // > -42 dBFS active frame
+            fft.process(&mut scratch);
+            for (k, p) in avg_pow.iter_mut().enumerate() {
+                let re = scratch[k].re as f64;
+                let im = scratch[k].im as f64;
+                *p += re * re + im * im;
+            }
+            active_frames += 1;
+        }
+        examined += 1;
+        if pos + FFT_SIZE >= frames {
+            break;
+        }
+        pos += step;
+    }
+
+    if active_frames == 0 {
+        return 0.0;
+    }
+    let inv = 1.0 / active_frames as f64;
+    for p in &mut avg_pow {
+        *p *= inv;
+    }
+
+    let bin_hz = sr as f64 / FFT_SIZE as f64;
+    let nyquist = sr as f64 * 0.5;
+    let ref_lo = ((1000.0 / bin_hz).round() as usize).clamp(1, half_bins);
+    let ref_hi = ((4000.0 / bin_hz).round() as usize).clamp(ref_lo, half_bins);
+    let mut ref_sum = 0.0_f64;
+    for p in &avg_pow[ref_lo..=ref_hi] {
+        ref_sum += *p;
+    }
+    let ref_mean = ref_sum / (ref_hi - ref_lo + 1) as f64;
+    if !ref_mean.is_finite() || ref_mean <= 1e-12 {
+        return 0.0;
+    }
+    let ref_db = 10.0 * ref_mean.log10();
+    let cutoff_thresh_db = ref_db - 48.0;
+
+    // Scan downward from 0.96 * Nyquist in 250 Hz sub-bands.
+    let mut f_hi = (nyquist * 0.96).min(nyquist - 250.0);
+    while f_hi >= 1500.0 {
+        let f_lo = (f_hi - 250.0).max(500.0);
+        let b_lo = ((f_lo / bin_hz).floor() as usize).clamp(1, half_bins);
+        let b_hi = ((f_hi / bin_hz).ceil() as usize).clamp(b_lo, half_bins);
+        let mut sum = 0.0_f64;
+        for p in &avg_pow[b_lo..=b_hi] {
+            sum += *p;
+        }
+        let band_mean = sum / (b_hi - b_lo + 1) as f64;
+        if band_mean > 1e-18 && 10.0 * band_mean.log10() >= cutoff_thresh_db {
+            return (f_hi as f32).clamp(0.0, nyquist as f32);
+        }
+        f_hi -= 250.0;
+    }
+
+    1500.0_f32.min(nyquist as f32)
+}
+
+/// Aggregate per-slice effective cutoff frequencies into a dataset-level [`SpectralCeilingAudit`].
+pub fn summarize_spectral_ceiling_audit(cutoffs_hz: &[f32]) -> Option<SpectralCeilingAudit> {
+    let mut valid: Vec<f32> = cutoffs_hz
+        .iter()
+        .copied()
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.total_cmp(b));
+    let n = valid.len();
+    let median_cutoff_hz = valid[n / 2];
+    let min_cutoff_hz = valid[0];
+    let max_cutoff_hz = valid[n - 1];
+    let bandwidth_limited_slices = valid
+        .iter()
+        .filter(|&&c| c < SPECTRAL_CEILING_LIMITED_HZ)
+        .count();
+    let bandwidth_limited_ratio = bandwidth_limited_slices as f32 / n as f32;
+
+    let grade = if median_cutoff_hz >= 17_000.0 {
+        SpectralBandwidthGrade::StudioFullband
+    } else if median_cutoff_hz >= 12_000.0 {
+        SpectralBandwidthGrade::LossyTranscode
+    } else {
+        SpectralBandwidthGrade::NarrowbandUpsampled
+    };
+    let needs_bandwidth_extension =
+        grade != SpectralBandwidthGrade::StudioFullband || bandwidth_limited_ratio >= 0.35;
+
+    let summary = match grade {
+        SpectralBandwidthGrade::StudioFullband => format!(
+            "真全频录音棚带宽（中位截止 {:.1} kHz，范围 {:.1}–{:.1} kHz）",
+            median_cutoff_hz / 1000.0,
+            min_cutoff_hz / 1000.0,
+            max_cutoff_hz / 1000.0
+        ),
+        SpectralBandwidthGrade::LossyTranscode => format!(
+            "检测到有损转码/高频硬截断（中位截止 {:.1} kHz，{}/{} 条 < 16.5 kHz）",
+            median_cutoff_hz / 1000.0,
+            bandwidth_limited_slices,
+            n
+        ),
+        SpectralBandwidthGrade::NarrowbandUpsampled => format!(
+            "检测到低带宽假无损素材（中位截止 {:.1} kHz，{}/{} 条 < 16.5 kHz，强烈建议高频带宽扩展）",
+            median_cutoff_hz / 1000.0,
+            bandwidth_limited_slices,
+            n
+        ),
+        SpectralBandwidthGrade::Unknown => "频谱带宽未知".to_string(),
+    };
+
+    Some(SpectralCeilingAudit {
+        median_cutoff_hz,
+        min_cutoff_hz,
+        max_cutoff_hz,
+        bandwidth_limited_slices,
+        total_audited_slices: n,
+        bandwidth_limited_ratio,
+        grade,
+        needs_bandwidth_extension,
+        summary,
+    })
 }
 
 fn slice_audio(buf: &AudioBuffer, start: usize, end: usize) -> Result<AudioBuffer, DspError> {
@@ -575,6 +791,7 @@ pub fn curate_speaker_slices(
                         peak_dbfs: -120.0,
                         speaker_similarity: 0.0,
                         speaker_cluster_id: None,
+                        effective_cutoff_hz: None,
                         accepted: false,
                         reject_reason: Some(SliceRejectReason::TooShort),
                     },
@@ -615,6 +832,7 @@ pub fn curate_speaker_slices(
                         peak_dbfs,
                         speaker_similarity: 0.0,
                         speaker_cluster_id: None,
+                        effective_cutoff_hz: None,
                         accepted: false,
                         reject_reason: Some(reason),
                     },
@@ -624,6 +842,8 @@ pub fn curate_speaker_slices(
                 });
             } else {
                 let emb = build_speaker_embedding(&slice_buf);
+                let bw_hz = estimate_effective_bandwidth_hz(&slice_buf);
+                let effective_cutoff_hz = if bw_hz > 0.0 { Some(bw_hz) } else { None };
                 let temporal_fp = if cfg.deduplicate_slices {
                     Some(build_temporal_fingerprint(&slice_buf))
                 } else {
@@ -641,6 +861,7 @@ pub fn curate_speaker_slices(
                         peak_dbfs,
                         speaker_similarity: 1.0,
                         speaker_cluster_id: None,
+                        effective_cutoff_hz,
                         accepted: true,
                         reject_reason: None,
                     },
@@ -1017,6 +1238,7 @@ pub fn curate_speaker_slices(
     let mut accepted_dur = 0.0_f32;
     let mut snr_sum = 0.0_f32;
     let mut sim_sum = 0.0_f32;
+    let mut accepted_cutoffs: Vec<f32> = Vec::new();
 
     for (idx, mut c) in candidates.into_iter().enumerate() {
         c.meta.id = idx + 1;
@@ -1024,6 +1246,9 @@ pub fn curate_speaker_slices(
             accepted_dur += c.meta.duration_sec;
             snr_sum += c.meta.snr_db;
             sim_sum += c.meta.speaker_similarity;
+            if let Some(bw) = c.meta.effective_cutoff_hz {
+                accepted_cutoffs.push(bw);
+            }
             if let Some(buf) = c.buffer.take() {
                 accepted_pairs.push((c.meta.clone(), buf));
             }
@@ -1037,6 +1262,13 @@ pub fn curate_speaker_slices(
             .total_cmp(&a.0.speaker_similarity)
             .then_with(|| b.0.snr_db.total_cmp(&a.0.snr_db))
     });
+
+    let spectral_ceiling = summarize_spectral_ceiling_audit(&accepted_cutoffs);
+    if let Some(ref sc) = spectral_ceiling {
+        if sc.needs_bandwidth_extension {
+            warnings.push(format!("[Spectral Ceiling] {}", sc.summary));
+        }
+    }
 
     let accepted_count = accepted_pairs.len();
     let candidate_slices = all_metas.len();
@@ -1060,6 +1292,7 @@ pub fn curate_speaker_slices(
         },
         selected_cluster_id,
         speaker_clusters,
+        spectral_ceiling,
         warnings,
         slices: all_metas,
     };
@@ -1383,5 +1616,69 @@ mod tests {
                 report.speaker_clusters
             );
         }
+    }
+
+    #[test]
+    fn spectral_ceiling_audit_distinguishes_fullband_vs_brickwall_cutoff() {
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2;
+        // Fullband signal: vocal fundamentals + air harmonics up to 20.5 kHz.
+        let fullband: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.22 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+                    + 0.14 * (2.0 * std::f32::consts::PI * 1800.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * 10_500.0 * t).sin()
+                    + 0.03 * (2.0 * std::f32::consts::PI * 19_500.0 * t).sin()
+            })
+            .collect();
+        let full_buf = AudioBuffer::from_planar(sr, vec![fullband]).unwrap();
+        let full_bw = estimate_effective_bandwidth_hz(&full_buf);
+        assert!(
+            full_bw >= 18_500.0,
+            "expected fullband cutoff >= 18.5 kHz, got {full_bw}"
+        );
+
+        // Fake-lossless narrowband signal: 48 kHz container but zero energy above 10 kHz.
+        let narrow: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.22 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+                    + 0.14 * (2.0 * std::f32::consts::PI * 1800.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * 9_500.0 * t).sin()
+            })
+            .collect();
+        let narrow_buf = AudioBuffer::from_planar(sr, vec![narrow]).unwrap();
+        let narrow_bw = estimate_effective_bandwidth_hz(&narrow_buf);
+        assert!(
+            narrow_bw > 8_500.0 && narrow_bw <= 11_000.0,
+            "expected narrowband cutoff ~9.5-10 kHz, got {narrow_bw}"
+        );
+
+        let full_audit = summarize_spectral_ceiling_audit(&[full_bw, 19_000.0]).unwrap();
+        assert_eq!(full_audit.grade, SpectralBandwidthGrade::StudioFullband);
+        assert!(!full_audit.needs_bandwidth_extension);
+
+        let narrow_audit = summarize_spectral_ceiling_audit(&[narrow_bw, 9_800.0]).unwrap();
+        assert_eq!(
+            narrow_audit.grade,
+            SpectralBandwidthGrade::NarrowbandUpsampled
+        );
+        assert!(narrow_audit.needs_bandwidth_extension);
+        assert_eq!(narrow_audit.bandwidth_limited_slices, 2);
+    }
+
+    #[test]
+    fn red_team_spectral_ceiling_handles_silence_nan_and_tiny_buffers() {
+        let silent = AudioBuffer::from_planar(48_000, vec![vec![0.0; 24_000]]).unwrap();
+        assert_eq!(estimate_effective_bandwidth_hz(&silent), 0.0);
+
+        let poisoned = AudioBuffer::from_planar(48_000, vec![vec![f32::NAN; 8_192]]).unwrap();
+        assert_eq!(estimate_effective_bandwidth_hz(&poisoned), 0.0);
+
+        let tiny = AudioBuffer::from_planar(48_000, vec![vec![0.5, -0.5, 0.2, -0.2]]).unwrap();
+        assert_eq!(estimate_effective_bandwidth_hz(&tiny), 0.0);
+
+        assert!(summarize_spectral_ceiling_audit(&[0.0, f32::NAN, -10.0]).is_none());
     }
 }

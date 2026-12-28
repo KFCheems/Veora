@@ -926,6 +926,23 @@ fn run_curate(args: &[String]) {
     if let Some(ref db) = outcome.pre_dereverb_backend {
         println!("  Pre-DeReverb: {db}");
     }
+    if let Some(ref sc) = r.spectral_ceiling {
+        println!(
+            "  Spectral:   median {:.1} kHz (range {:.1}–{:.1} kHz) | {:?} | limited {}/{} ({:.0}%){}",
+            sc.median_cutoff_hz / 1000.0,
+            sc.min_cutoff_hz / 1000.0,
+            sc.max_cutoff_hz / 1000.0,
+            sc.grade,
+            sc.bandwidth_limited_slices,
+            sc.total_audited_slices,
+            sc.bandwidth_limited_ratio * 100.0,
+            if sc.needs_bandwidth_extension {
+                " [BWE RECOMMENDED]"
+            } else {
+                ""
+            }
+        );
+    }
     if let Some(ref gate) = outcome.readiness {
         println!(
             "  Readiness:  {}/100 ({:?}) | dur={} snr={} purity={} voiced={} | recommended_epochs={}",

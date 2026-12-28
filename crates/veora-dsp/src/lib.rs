@@ -66,8 +66,10 @@ pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{detect_musical_scale, segment_vocal_phrases, DetectedScale, MusicalMode, PhraseSegment};
 pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
 pub use purity::{
-    curate_speaker_slices, CuratedSliceMeta, CurationConfig, CurationReport, RejectionBreakdown,
-    SliceRejectReason, SpeakerClusterSummary, MAX_DISCOVERED_SPEAKER_CLUSTERS,
+    curate_speaker_slices, estimate_effective_bandwidth_hz, summarize_spectral_ceiling_audit,
+    CuratedSliceMeta, CurationConfig, CurationReport, RejectionBreakdown, SliceRejectReason,
+    SpeakerClusterSummary, SpectralBandwidthGrade, SpectralCeilingAudit,
+    MAX_DISCOVERED_SPEAKER_CLUSTERS, SPECTRAL_CEILING_LIMITED_HZ,
 };
 pub use qc::{
     apply_local_dsp_patch, apply_local_dsp_patch_in_place, inspect_vocal_quality,

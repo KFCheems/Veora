@@ -604,6 +604,24 @@ export interface CurationConfig {
   target_speaker_cluster?: number | null;
 }
 
+export type SpectralBandwidthGrade =
+  | "studio_fullband"
+  | "lossy_transcode"
+  | "narrowband_upsampled"
+  | "unknown";
+
+export interface SpectralCeilingAudit {
+  median_cutoff_hz: number;
+  min_cutoff_hz: number;
+  max_cutoff_hz: number;
+  bandwidth_limited_slices: number;
+  total_audited_slices: number;
+  bandwidth_limited_ratio: number;
+  grade: SpectralBandwidthGrade;
+  needs_bandwidth_extension: boolean;
+  summary: string;
+}
+
 export interface CuratedSliceMeta {
   id: number;
   source_label: string;
@@ -615,6 +633,7 @@ export interface CuratedSliceMeta {
   peak_dbfs: number;
   speaker_similarity: number;
   speaker_cluster_id?: number | null;
+  effective_cutoff_hz?: number | null;
   accepted: boolean;
   reject_reason: SliceRejectReason | null;
 }
@@ -631,6 +650,7 @@ export interface CurationReport {
   mean_speaker_similarity: number;
   selected_cluster_id?: number;
   speaker_clusters?: SpeakerClusterSummary[];
+  spectral_ceiling?: SpectralCeilingAudit | null;
   warnings: string[];
   slices: CuratedSliceMeta[];
 }

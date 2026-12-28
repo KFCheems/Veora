@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use veora_dsp::{
     curate_speaker_slices, decode_audio_file, decode_audio_file_streaming_chunks, export_wav,
-    extract_f0_yin_fft, resample_buffer, AudioBuffer, CurationConfig, CurationReport,
-    StreamingChunkConfig, StreamingChunkReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    extract_f0_yin_fft, resample_buffer, summarize_spectral_ceiling_audit, AudioBuffer,
+    CurationConfig, CurationReport, SpectralBandwidthGrade, StreamingChunkConfig,
+    StreamingChunkReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 use veora_nn::{distill_voice_capsule, DistillationReport};
 
@@ -143,6 +144,17 @@ pub fn evaluate_dataset_readiness(
     };
 
     let mut weighted = 0.35 * dur_f + 0.25 * snr_f + 0.25 * purity_f + 0.15 * voicing_f;
+    if let Some(ref sc) = report.spectral_ceiling {
+        match sc.grade {
+            SpectralBandwidthGrade::NarrowbandUpsampled => {
+                weighted = (weighted - 12.0).max(0.0);
+            }
+            SpectralBandwidthGrade::LossyTranscode => {
+                weighted = (weighted - 5.0).max(0.0);
+            }
+            SpectralBandwidthGrade::StudioFullband | SpectralBandwidthGrade::Unknown => {}
+        }
+    }
     if report.accepted_slices == 0 || dur < 10.0 {
         weighted = weighted.min(25.0);
     }
@@ -208,6 +220,26 @@ pub fn evaluate_dataset_readiness(
                 "整体淘汰率 {:.0}% 偏高，可尝试开启前置人声分离/去混响或适度下调 SNR 阈值。",
                 reject_ratio * 100.0
             ));
+        }
+    }
+
+    if let Some(ref sc) = report.spectral_ceiling {
+        match sc.grade {
+            SpectralBandwidthGrade::NarrowbandUpsampled => {
+                risks.push(format!(
+                    "高频频谱上限仅 {:.1} kHz（疑似低采样率/假无损升频，受限切片 {:.0}%），48k 炼丹极易缺失泛音气声，建议更换真无损干声或启用神经带宽扩展。",
+                    sc.median_cutoff_hz / 1000.0,
+                    sc.bandwidth_limited_ratio * 100.0
+                ));
+            }
+            SpectralBandwidthGrade::LossyTranscode => {
+                risks.push(format!(
+                    "高频频谱上限约 {:.1} kHz（疑似有损 MP3/AAC 砖墙截断，受限切片 {:.0}%），空气感泛音偏弱，建议优先使用无损源或后续带宽扩展。",
+                    sc.median_cutoff_hz / 1000.0,
+                    sc.bandwidth_limited_ratio * 100.0
+                ));
+            }
+            SpectralBandwidthGrade::StudioFullband | SpectralBandwidthGrade::Unknown => {}
         }
     }
 
@@ -1106,6 +1138,7 @@ pub fn prune_curated_dataset_slices(
     let mut snr_sum = 0.0_f32;
     let mut sim_sum = 0.0_f32;
     let mut kept_count = 0usize;
+    let mut kept_cutoffs = Vec::new();
     for slice in &mut outcome.curation.slices {
         if slice.accepted {
             if excluded_indices.contains(&accepted_cursor) {
@@ -1114,6 +1147,11 @@ pub fn prune_curated_dataset_slices(
                 kept_dur += slice.duration_sec;
                 snr_sum += slice.snr_db;
                 sim_sum += slice.speaker_similarity;
+                if let Some(cutoff) = slice.effective_cutoff_hz {
+                    if cutoff.is_finite() && cutoff > 0.0 {
+                        kept_cutoffs.push(cutoff);
+                    }
+                }
                 kept_count += 1;
             }
             accepted_cursor += 1;
@@ -1135,6 +1173,7 @@ pub fn prune_curated_dataset_slices(
     } else {
         0.0
     };
+    outcome.curation.spectral_ceiling = summarize_spectral_ceiling_audit(&kept_cutoffs);
     outcome.readiness = Some(evaluate_dataset_readiness(&outcome.curation, None));
     if outcome.exported_slice_paths.len() <= 200 {
         let mut acc = CoverageAccumulator::default();
@@ -1272,6 +1311,7 @@ mod tests {
             mean_speaker_similarity: 0.92,
             selected_cluster_id: 0,
             speaker_clusters: vec![],
+            spectral_ceiling: None,
             warnings: vec![],
             slices: vec![CuratedSliceMeta {
                 id: 0,
@@ -1284,6 +1324,7 @@ mod tests {
                 peak_dbfs: -3.0,
                 speaker_similarity: 0.92,
                 speaker_cluster_id: Some(0),
+                effective_cutoff_hz: Some(20_500.0),
                 accepted: true,
                 reject_reason: None,
             }],
@@ -1310,6 +1351,7 @@ mod tests {
             mean_speaker_similarity: 0.68,
             selected_cluster_id: 0,
             speaker_clusters: vec![],
+            spectral_ceiling: None,
             warnings: vec![],
             slices: vec![CuratedSliceMeta {
                 id: 0,
@@ -1322,6 +1364,7 @@ mod tests {
                 peak_dbfs: -1.0,
                 speaker_similarity: 0.68,
                 speaker_cluster_id: Some(0),
+                effective_cutoff_hz: None,
                 accepted: true,
                 reject_reason: None,
             }],
@@ -1529,6 +1572,7 @@ mod tests {
             mean_speaker_similarity: f32::NAN,
             selected_cluster_id: 0,
             speaker_clusters: vec![],
+            spectral_ceiling: None,
             rejection_breakdown: Default::default(),
             warnings: vec![],
             slices: vec![],
@@ -1547,6 +1591,68 @@ mod tests {
             assert!(cfg.min_speaker_similarity.is_finite());
             assert!(cfg.min_slice_sec.is_finite());
         }
+    }
+
+    #[test]
+    fn readiness_gate_flags_narrowband_fake_lossless_dataset() {
+        use veora_dsp::{CuratedSliceMeta, RejectionBreakdown};
+
+        let base_slice = CuratedSliceMeta {
+            id: 0,
+            source_label: "s0".into(),
+            start_sec: 0.0,
+            end_sec: 5.0,
+            duration_sec: 5.0,
+            snr_db: 24.0,
+            voiced_ratio: 0.68,
+            peak_dbfs: -3.0,
+            speaker_similarity: 0.90,
+            speaker_cluster_id: Some(0),
+            effective_cutoff_hz: Some(20_000.0),
+            accepted: true,
+            reject_reason: None,
+        };
+        let fullband = CurationReport {
+            total_input_files: 4,
+            total_input_sec: 400.0,
+            candidate_slices: 80,
+            accepted_slices: 72,
+            accepted_duration_sec: 360.0,
+            rejected_slices: 8,
+            rejection_breakdown: RejectionBreakdown::default(),
+            mean_snr_db: 24.0,
+            mean_speaker_similarity: 0.90,
+            selected_cluster_id: 0,
+            speaker_clusters: vec![],
+            spectral_ceiling: summarize_spectral_ceiling_audit(&[20_000.0, 19_500.0, 20_500.0]),
+            warnings: vec![],
+            slices: vec![base_slice.clone()],
+        };
+        let mut narrowband = fullband.clone();
+        narrowband.spectral_ceiling =
+            summarize_spectral_ceiling_audit(&[10_500.0, 10_250.0, 10_750.0]);
+        let mut lossy = fullband.clone();
+        lossy.spectral_ceiling =
+            summarize_spectral_ceiling_audit(&[15_500.0, 15_750.0, 15_250.0]);
+
+        let g_full = evaluate_dataset_readiness(&fullband, None);
+        let g_lossy = evaluate_dataset_readiness(&lossy, None);
+        let g_narrow = evaluate_dataset_readiness(&narrowband, None);
+
+        assert!(
+            g_lossy.score + 4 <= g_full.score,
+            "lossy transcode should deduct ~5 pts: full={} lossy={}",
+            g_full.score,
+            g_lossy.score
+        );
+        assert!(
+            g_narrow.score + 10 <= g_full.score,
+            "narrowband upsample should deduct ~12 pts: full={} narrow={}",
+            g_full.score,
+            g_narrow.score
+        );
+        assert!(g_lossy.risks.iter().any(|r| r.contains("MP3/AAC")));
+        assert!(g_narrow.risks.iter().any(|r| r.contains("假无损升频")));
     }
 
     #[test]

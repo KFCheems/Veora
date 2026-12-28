@@ -4654,6 +4654,74 @@ export function ThreeModeStudioDrawer({
                       {curateOutcome.readiness.purity_score} · 有声率{" "}
                       {curateOutcome.readiness.voicing_score}
                     </div>
+                    {curateOutcome.curation.spectral_ceiling && (() => {
+                      const sc = curateOutcome.curation.spectral_ceiling;
+                      const scColor =
+                        sc.grade === "studio_fullband"
+                          ? "#7dffb0"
+                          : sc.grade === "lossy_transcode"
+                          ? "#fbbf24"
+                          : sc.grade === "narrowband_upsampled"
+                          ? "#f87171"
+                          : "var(--ink-secondary)";
+                      const scLabel =
+                        sc.grade === "studio_fullband"
+                          ? "真全频 48k"
+                          : sc.grade === "lossy_transcode"
+                          ? "有损砖墙截断"
+                          : sc.grade === "narrowband_upsampled"
+                          ? "假无损/窄带升频"
+                          : "频谱待定";
+                      return (
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 10,
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "4px 6px",
+                            borderRadius: 4,
+                            background: "rgba(15, 23, 42, 0.55)",
+                            border: `1px solid ${
+                              sc.grade === "studio_fullband"
+                                ? "rgba(125,255,176,0.28)"
+                                : sc.grade === "lossy_transcode"
+                                ? "rgba(251,191,36,0.35)"
+                                : sc.grade === "narrowband_upsampled"
+                                ? "rgba(248,113,113,0.4)"
+                                : "rgba(148,163,184,0.22)"
+                            }`,
+                          }}
+                          title={sc.summary}
+                        >
+                          <span style={{ color: scColor, fontWeight: 600 }}>
+                            频谱上限审计：{scLabel}
+                          </span>
+                          <span style={{ color: "var(--ink-primary)" }}>
+                            中位 {(sc.median_cutoff_hz / 1000).toFixed(1)} kHz
+                          </span>
+                          <span style={{ color: "var(--ink-secondary)" }}>
+                            (受限 {sc.bandwidth_limited_slices}/{sc.total_audited_slices} ·{" "}
+                            {(sc.bandwidth_limited_ratio * 100).toFixed(0)}%)
+                          </span>
+                          {sc.needs_bandwidth_extension && (
+                            <span
+                              style={{
+                                color: "#fbbf24",
+                                border: "1px solid rgba(251,191,36,0.4)",
+                                borderRadius: 3,
+                                padding: "0 4px",
+                                fontSize: 9.5,
+                              }}
+                            >
+                              建议带宽扩展
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {curateOutcome.readiness.risks.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#fbbf24" }}>
                         {curateOutcome.readiness.risks.map((risk, idx) => (
@@ -4844,6 +4912,22 @@ export function ThreeModeStudioDrawer({
                                   >
                                     {meta.duration_sec.toFixed(1)}s · SNR {meta.snr_db.toFixed(1)} dB · 相似度{" "}
                                     {(meta.speaker_similarity * 100).toFixed(0)}%
+                                    {typeof meta.effective_cutoff_hz === "number" &&
+                                      meta.effective_cutoff_hz > 0 && (
+                                        <span
+                                          style={{
+                                            marginLeft: 4,
+                                            color:
+                                              meta.effective_cutoff_hz < 12000
+                                                ? "#f87171"
+                                                : meta.effective_cutoff_hz < 16500
+                                                ? "#fbbf24"
+                                                : "#7dffb0",
+                                          }}
+                                        >
+                                          · 频顶 {(meta.effective_cutoff_hz / 1000).toFixed(1)}kHz
+                                        </span>
+                                      )}
                                   </div>
                                 )}
                               </div>
