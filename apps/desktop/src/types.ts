@@ -1203,6 +1203,13 @@ export interface VocalRiderReport {
   active_voiced_pct: number;
 }
 
+export interface VocalWarmthReport {
+  warmth: number;
+  drive: number;
+  harmonic_level_db: number;
+  auto_makeup_db: number;
+}
+
 export interface VocalBackingRemixResult {
   output_path: string;
   format: ExportBitDepth;
@@ -1224,6 +1231,7 @@ export interface VocalBackingRemixResult {
   mid_side_pocket?: boolean;
   pocket_depth_db?: number;
   vocal_rider_report?: VocalRiderReport | null;
+  vocal_warmth_report?: VocalWarmthReport | null;
   qc: MasteringQcReport;
 }
 

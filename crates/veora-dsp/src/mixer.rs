@@ -2191,6 +2191,162 @@ pub fn apply_auto_vocal_rider_in_place(
     }
 }
 
+/// Studio 2x-oversampled analog vocal warmth & harmonic exciter telemetry returned by
+/// [`apply_vocal_warmth_exciter_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalWarmthReport {
+    /// Applied analog warmth / harmonic exciter amount (`0.0..=1.0`).
+    pub warmth: f32,
+    /// Effective tube-tape saturation drive multiplier (`1.0..=4.5`).
+    pub drive: f32,
+    /// RMS level of injected 2nd/3rd harmonic content relative to dry vocal RMS (dB).
+    pub harmonic_level_db: f32,
+    /// Auto-makeup gain applied to keep perceived loudness neutral (dB).
+    pub auto_makeup_db: f32,
+}
+
+/// Pure-Rust, zero-extra-full-buffer 2x-oversampled analog vocal warmth & harmonic exciter.
+///
+/// Isolates the `220 Hz–6.8 kHz` vocal presence/body band, synthesizes warm even (2nd) and
+/// controlled odd (3rd) harmonics via an asymmetric tube-tape transfer curve at `2x` sample rate
+/// with 2-pole Butterworth anti-aliasing decimation and a `20 Hz` DC blocker, blends harmonics in
+/// parallel, and applies RMS auto-makeup so harmonic richness never causes loudness inflation.
+/// Non-finite samples are safely sanitized and `warmth < 1e-3` performs a zero-allocation
+/// bit-exact bypass.
+pub fn apply_vocal_warmth_exciter_in_place(
+    vocal: &mut AudioBuffer,
+    warmth: f32,
+) -> VocalWarmthReport {
+    let warmth = if warmth.is_finite() {
+        warmth.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if warmth < 1e-3 || vocal.num_frames() == 0 || vocal.num_channels() == 0 {
+        return VocalWarmthReport {
+            warmth: 0.0,
+            drive: 1.0,
+            harmonic_level_db: -120.0,
+            auto_makeup_db: 0.0,
+        };
+    }
+
+    let sr = vocal.sample_rate.max(8_000) as f64;
+    let drive = 1.0 + 3.5 * warmth as f64;
+    let bias = 0.18 * warmth as f64;
+    let bias_tanh = bias.tanh();
+    let harm_mix = 0.90 * warmth as f64;
+
+    // Band-limit saturation side-path to 220 Hz .. 6.8 kHz (keeps sub-bass clean & sibilance smooth).
+    let hp_a = (-2.0 * std::f64::consts::PI * 220.0 / sr).exp();
+    let lp_a = (-2.0 * std::f64::consts::PI * 6_800.0_f64.min(sr * 0.42) / sr).exp();
+    // 20 Hz DC blocker to remove even-harmonic rectification offset.
+    let dc_r = 1.0 - (2.0 * std::f64::consts::PI * 20.0 / sr).min(0.1);
+
+    // 2-pole Butterworth anti-aliasing LPF at 2x sample rate (cutoff = 0.42 * sr = 0.21 * fs_2x).
+    let fs2 = 2.0 * sr;
+    let fc_aa = 0.42 * sr;
+    let w0 = 2.0 * std::f64::consts::PI * fc_aa / fs2;
+    let cos_w0 = w0.cos();
+    let alpha_aa = w0.sin() / std::f64::consts::SQRT_2;
+    let a0 = 1.0 + alpha_aa;
+    let b0 = ((1.0 - cos_w0) * 0.5) / a0;
+    let b1 = (1.0 - cos_w0) / a0;
+    let b2 = b0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha_aa) / a0;
+
+    let mut dry_sum_sq = 0.0_f64;
+    let mut out_sum_sq = 0.0_f64;
+    let mut harm_sum_sq = 0.0_f64;
+
+    for ch_buf in &mut vocal.channels {
+        let mut hp_prev_x = 0.0_f64;
+        let mut hp_prev_y = 0.0_f64;
+        let mut lp_prev_y = 0.0_f64;
+        let mut prev_band = 0.0_f64;
+        let mut aa_z1 = 0.0_f64;
+        let mut aa_z2 = 0.0_f64;
+        let mut dc_x1 = 0.0_f64;
+        let mut dc_y1 = 0.0_f64;
+
+        for sample in ch_buf.iter_mut() {
+            let x = if sample.is_finite() { *sample as f64 } else { 0.0 };
+            dry_sum_sq += x * x;
+
+            // 1st-order HPF @ 220 Hz + LPF @ 6.8 kHz
+            let hp = hp_a * (hp_prev_y + x - hp_prev_x);
+            hp_prev_x = x;
+            hp_prev_y = hp;
+            let band = (1.0 - lp_a) * hp + lp_a * lp_prev_y;
+            lp_prev_y = band;
+
+            // 2x oversampled asymmetric tube-tape harmonic delta
+            let u0 = 0.5 * (prev_band + band);
+            let u1 = band;
+            prev_band = band;
+
+            let h0 = (((u0 * drive + bias).tanh() - bias_tanh) / drive) - u0;
+            let h1 = (((u1 * drive + bias).tanh() - bias_tanh) / drive) - u1;
+
+            // Direct Form II Transposed Butterworth anti-aliasing LPF @ 2x rate
+            let y0 = b0 * h0 + aa_z1;
+            aa_z1 = b1 * h0 - a1 * y0 + aa_z2;
+            aa_z2 = b2 * h0 - a2 * y0;
+
+            let y1 = b0 * h1 + aa_z1;
+            aa_z1 = b1 * h1 - a1 * y1 + aa_z2;
+            aa_z2 = b2 * h1 - a2 * y1;
+
+            // 20 Hz DC blocker on decimated harmonic stream
+            let h_dc = y1 - dc_x1 + dc_r * dc_y1;
+            dc_x1 = y1;
+            dc_y1 = h_dc;
+
+            let added = harm_mix * h_dc;
+            harm_sum_sq += added * added;
+
+            let out = (x + added).clamp(-1.5, 1.5);
+            out_sum_sq += out * out;
+            *sample = out as f32;
+        }
+    }
+
+    let n_total = (vocal.num_frames() * vocal.num_channels()).max(1) as f64;
+    let dry_rms = (dry_sum_sq / n_total).sqrt();
+    let out_rms = (out_sum_sq / n_total).sqrt();
+    let harm_rms = (harm_sum_sq / n_total).sqrt();
+
+    let harmonic_level_db = if dry_rms > 1.0e-6 && harm_rms > 1.0e-9 {
+        (20.0 * (harm_rms / dry_rms).log10()).clamp(-120.0, 0.0) as f32
+    } else {
+        -120.0
+    };
+
+    // Preserve perceived loudness neutrality via bounded RMS auto-makeup.
+    let makeup_lin = if dry_rms > 1.0e-5 && out_rms > 1.0e-5 {
+        (dry_rms / out_rms).clamp(0.75, 1.35)
+    } else {
+        1.0
+    };
+    let auto_makeup_db = (20.0 * makeup_lin.log10()) as f32;
+    if auto_makeup_db.abs() > 0.05 {
+        let g = makeup_lin as f32;
+        for ch_buf in &mut vocal.channels {
+            for sample in ch_buf.iter_mut() {
+                *sample *= g;
+            }
+        }
+    }
+
+    VocalWarmthReport {
+        warmth,
+        drive: drive as f32,
+        harmonic_level_db,
+        auto_makeup_db,
+    }
+}
+
 /// Request to remix a surgically patched vocal stem with its original backing track and export a
 /// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2277,6 +2433,9 @@ pub struct VocalBackingRemixRequest {
     /// Automatic vocal-to-backing dynamic fader rider strength (`0.0..=1.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_rider: f32,
+    /// 2x-oversampled analog vocal warmth & harmonic exciter amount (`0.0..=1.0`, default `0.0` = Off).
+    #[serde(default)]
+    pub vocal_warmth: f32,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -2312,6 +2471,8 @@ pub struct VocalBackingRemixResult {
     pub pocket_depth_db: f32,
     #[serde(default)]
     pub vocal_rider_report: Option<VocalRiderReport>,
+    #[serde(default)]
+    pub vocal_warmth_report: Option<VocalWarmthReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -2483,6 +2644,22 @@ pub fn remix_vocal_with_backing_file(
         None
     };
 
+    // Optional 2x-oversampled analog vocal warmth & harmonic exciter (after rider leveling,
+    // before harmony/space FX/comp) for studio tube-tape harmonic density without loudness jump.
+    let vocal_warmth_strength = if req.vocal_warmth.is_finite() {
+        req.vocal_warmth.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vocal_warmth_report = if vocal_warmth_strength >= 1e-3 {
+        Some(apply_vocal_warmth_exciter_in_place(
+            &mut vocal_stereo,
+            vocal_warmth_strength,
+        ))
+    } else {
+        None
+    };
+
     // Generate optional studio harmony stem (or zero-allocation empty buffer when Off)
     // before vocal space FX so YIN-FFT pitch tracking operates on the clean dry vocal.
     let (harmony_buf, harmony_report) = if req.harmony_mode.is_enabled() {
@@ -2583,6 +2760,7 @@ pub fn remix_vocal_with_backing_file(
         mid_side_pocket: req.mid_side_pocket && params.pocket_ducker.enabled,
         pocket_depth_db,
         vocal_rider_report,
+        vocal_warmth_report,
         qc,
     })
 }
@@ -3063,6 +3241,7 @@ mod tests {
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
+            vocal_warmth: 0.0,
         })
         .unwrap();
 
@@ -3128,6 +3307,7 @@ mod tests {
             mid_side_pocket: true,
             pocket_depth_db: f32::NAN,
             vocal_rider: f32::NAN,
+            vocal_warmth: f32::INFINITY,
         })
         .unwrap();
 
@@ -3252,6 +3432,7 @@ mod tests {
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
+            vocal_warmth: 0.0,
         })
         .unwrap();
 
@@ -3391,6 +3572,7 @@ mod tests {
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
+            vocal_warmth: 0.0,
         })
         .unwrap();
 
@@ -3767,6 +3949,7 @@ mod tests {
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
+            vocal_warmth: 0.0,
         })
         .unwrap();
 
@@ -3877,6 +4060,90 @@ mod tests {
         let rep_active = apply_auto_vocal_rider_in_place(&mut vocal, &backing, 0.75);
         assert!(rep_active.target_offset_db.is_finite());
         assert!(rep_active.avg_abs_ride_db.is_finite());
+        assert!(vocal.channels[0].iter().all(|s| s.is_finite()));
+        assert!(vocal.channels[1].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn vocal_warmth_exciter_generates_2nd_3rd_harmonics_without_dc_or_loudness_jump() {
+        let sr = 48_000_usize;
+        let n = sr; // 1.0 second
+        let f0 = 500.0_f64;
+        let orig: Vec<f32> = (0..n)
+            .map(|i| (0.35 * (2.0 * std::f64::consts::PI * f0 * i as f64 / sr as f64).sin()) as f32)
+            .collect();
+        let mut vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![orig.clone(), orig.clone()],
+        };
+
+        let rms_of = |s: &[f32]| -> f64 {
+            let sum: f64 = s.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            (sum / s.len() as f64).sqrt()
+        };
+        let dft_mag = |s: &[f32], freq_hz: f64| -> f64 {
+            let start = sr / 4;
+            let len = sr / 2; // exact integer cycles for 500/1000/1500 Hz
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (k, &v) in s[start..start + len].iter().enumerate() {
+                let ph = 2.0 * std::f64::consts::PI * freq_hz * k as f64 / sr as f64;
+                re += (v as f64) * ph.cos();
+                im -= (v as f64) * ph.sin();
+            }
+            (re * re + im * im).sqrt() * 2.0 / len as f64
+        };
+
+        let rms_before = rms_of(&vocal.channels[0]);
+        let rep = apply_vocal_warmth_exciter_in_place(&mut vocal, 0.8);
+        let rms_after = rms_of(&vocal.channels[0]);
+
+        let mag_f1 = dft_mag(&vocal.channels[0], 500.0);
+        let mag_f2 = dft_mag(&vocal.channels[0], 1000.0);
+        let mag_f3 = dft_mag(&vocal.channels[0], 1500.0);
+        let h2_db = 20.0 * (mag_f2 / mag_f1.max(1e-9)).log10();
+        let h3_db = 20.0 * (mag_f3 / mag_f1.max(1e-9)).log10();
+
+        let tail = &vocal.channels[0][sr / 2..];
+        let dc_offset = (tail.iter().map(|&v| v as f64).sum::<f64>() / tail.len() as f64).abs();
+        let loudness_diff_db = (20.0 * (rms_after / rms_before.max(1e-9)).log10()).abs();
+
+        assert!(h2_db > -45.0, "expected audible 2nd harmonic warmth, got {h2_db:.1} dB");
+        assert!(h3_db > -45.0, "expected audible 3rd harmonic presence, got {h3_db:.1} dB");
+        assert!(dc_offset < 1.0e-3, "DC blocker should remove rectification offset, got {dc_offset}");
+        assert!(
+            loudness_diff_db < 0.5,
+            "auto-makeup should keep loudness neutral, diff={loudness_diff_db:.2} dB"
+        );
+        assert!(rep.harmonic_level_db > -40.0 && rep.harmonic_level_db < 0.0);
+        assert!(vocal.channels[0].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn vocal_warmth_exciter_bypass_is_bit_exact_and_nan_inf_safe() {
+        let sr = 48_000_usize;
+        let n = sr / 4;
+        let orig: Vec<f32> = (0..n)
+            .map(|i| 0.28 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![orig.clone(), orig.clone()],
+        };
+
+        let rep0 = apply_vocal_warmth_exciter_in_place(&mut vocal, 0.0);
+        assert_eq!(rep0.warmth, 0.0);
+        assert_eq!(vocal.channels[0], orig);
+
+        let rep_nan = apply_vocal_warmth_exciter_in_place(&mut vocal, f32::NAN);
+        assert_eq!(rep_nan.warmth, 0.0);
+        assert_eq!(vocal.channels[0], orig);
+
+        vocal.channels[0][42] = f32::NAN;
+        vocal.channels[1][84] = f32::NEG_INFINITY;
+        let rep_active = apply_vocal_warmth_exciter_in_place(&mut vocal, 0.65);
+        assert!(rep_active.harmonic_level_db.is_finite());
+        assert!(rep_active.auto_makeup_db.is_finite());
         assert!(vocal.channels[0].iter().all(|s| s.is_finite()));
         assert!(vocal.channels[1].iter().all(|s| s.is_finite()));
     }

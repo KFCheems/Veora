@@ -183,6 +183,7 @@ export function ThreeModeStudioDrawer({
   const [remixMidSidePocket, setRemixMidSidePocket] = useState(true);
   const [remixPocketDepthDb, setRemixPocketDepthDb] = useState(2.4);
   const [remixVocalRider, setRemixVocalRider] = useState(0);
+  const [remixVocalWarmth, setRemixVocalWarmth] = useState(0);
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -1848,6 +1849,7 @@ export function ThreeModeStudioDrawer({
           mid_side_pocket: remixMidSidePocket,
           pocket_depth_db: remixPocketDepthDb,
           vocal_rider: remixVocalRider,
+          vocal_warmth: remixVocalWarmth,
         },
       });
       setRemixResult(res);
@@ -4515,6 +4517,18 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 52 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="2x 过采样模拟电子管/磁带暖声激励 (0–100%)：220Hz–6.8kHz 并联偶次/奇次谐波增强与自动响度补偿，消除 AI 干声数码味">
+                          模拟暖声 <span className="mono">{Math.round(remixVocalWarmth * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixVocalWarmth}
+                            onChange={(e) => setRemixVocalWarmth(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4564,6 +4578,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.space_fx_report ? ` · 空间微加倍 ${Math.round(remixResult.space_fx_report.stereo_doubler * 100)}% / 闪避延迟 ${Math.round(remixResult.space_fx_report.delay_throw * 100)}% (${remixResult.space_fx_report.detected_bpm ? `${remixResult.space_fx_report.detected_bpm.toFixed(0)} BPM · ` : ""}${Math.round(remixResult.space_fx_report.delay_time_ms)}ms)` : ""}
                             {remixResult.pocket_depth_db && remixResult.pocket_depth_db > 0.05 ? ` · 伴奏避让 ${remixResult.mid_side_pocket ? "M/S" : "L/R"} -${remixResult.pocket_depth_db.toFixed(1)}dB` : ""}
                             {remixResult.vocal_rider_report ? ` · 推子骑乘 ${Math.round(remixResult.vocal_rider_report.strength * 100)}% (${remixResult.vocal_rider_report.max_boost_db >= 0 ? "+" : ""}${remixResult.vocal_rider_report.max_boost_db.toFixed(1)}/${remixResult.vocal_rider_report.max_cut_db.toFixed(1)} dB)` : ""}
+                            {remixResult.vocal_warmth_report ? ` · 模拟暖声 ${Math.round(remixResult.vocal_warmth_report.warmth * 100)}% (谐波 ${remixResult.vocal_warmth_report.harmonic_level_db.toFixed(1)} dB)` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
                           {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}

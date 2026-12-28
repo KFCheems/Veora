@@ -2440,6 +2440,9 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let vocal_rider = parse_arg(args, "--vocal-rider")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
+    let vocal_warmth = parse_arg(args, "--vocal-warmth")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2474,6 +2477,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         mid_side_pocket,
         pocket_depth_db,
         vocal_rider,
+        vocal_warmth,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2553,8 +2557,19 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let warmth_desc = res
+            .vocal_warmth_report
+            .as_ref()
+            .map(|w| {
+                format!(
+                    " / warmth {:.0}% (harm {:.1} dB)",
+                    w.warmth * 100.0,
+                    w.harmonic_level_db
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2569,6 +2584,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             space_desc,
             pocket_desc,
             rider_desc,
+            warmth_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant
