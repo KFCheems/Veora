@@ -53,16 +53,16 @@ pub use limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 pub use live_pitch::LivePitchShifter;
 pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
 pub use mixer::{
-    apply_vocal_expression_in_place, apply_vocal_space_fx_in_place,
-    compute_auto_vocal_match_gain_db, configure_mix_rack_expression, export_master_audio_file,
-    generate_studio_harmony_stem, match_patch_loudness_and_true_peak,
+    apply_auto_vocal_rider_in_place, apply_vocal_expression_in_place,
+    apply_vocal_space_fx_in_place, compute_auto_vocal_match_gain_db, configure_mix_rack_expression,
+    export_master_audio_file, generate_studio_harmony_stem, match_patch_loudness_and_true_peak,
     match_spectral_balance_in_place, normalize_master_lufs_true_peak,
     remix_vocal_with_backing_file, render_master_offline, DelaySyncMode, LoudnessPreset,
     MasterExportRequest, MasterExportResult, MasteringMixer, MasteringQcReport, MixRackParams,
     MonitorMode, SpectralBandDelta, SpectralMatchReport, StudioHarmonyMode, StudioHarmonyReport,
     VocalBackingRemixRequest, VocalBackingRemixResult, VocalExpressionParams,
-    VocalExpressionReport, VocalSpaceFxParams, VocalSpaceFxReport, SPECTRAL_MATCH_BANDS_HZ,
-    SPECTRAL_MATCH_MAX_GAIN_DB,
+    VocalExpressionReport, VocalRiderReport, VocalSpaceFxParams, VocalSpaceFxReport,
+    SPECTRAL_MATCH_BANDS_HZ, SPECTRAL_MATCH_MAX_GAIN_DB,
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{

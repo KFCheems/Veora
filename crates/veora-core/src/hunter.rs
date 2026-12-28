@@ -3966,6 +3966,7 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 delay_sync_mode: veora_dsp::DelaySyncMode::FreeMs,
                 mid_side_pocket: true,
                 pocket_depth_db: 2.4,
+                vocal_rider: 0.0,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {

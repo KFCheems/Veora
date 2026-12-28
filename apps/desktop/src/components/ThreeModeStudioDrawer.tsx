@@ -182,6 +182,7 @@ export function ThreeModeStudioDrawer({
   >("dotted_eighth");
   const [remixMidSidePocket, setRemixMidSidePocket] = useState(true);
   const [remixPocketDepthDb, setRemixPocketDepthDb] = useState(2.4);
+  const [remixVocalRider, setRemixVocalRider] = useState(0);
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -1846,6 +1847,7 @@ export function ThreeModeStudioDrawer({
           delay_sync_mode: remixDelaySyncMode,
           mid_side_pocket: remixMidSidePocket,
           pocket_depth_db: remixPocketDepthDb,
+          vocal_rider: remixVocalRider,
         },
       });
       setRemixResult(res);
@@ -4501,6 +4503,18 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 52 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="自动人声推子骑乘 (0–100%)：侧链追踪伴奏与人声 150ms 响度差，在 ±4 dB 内平滑拉齐主歌/副歌平衡，静默段不抬底噪">
+                          推子骑乘 <span className="mono">{Math.round(remixVocalRider * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixVocalRider}
+                            onChange={(e) => setRemixVocalRider(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4549,6 +4563,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
                             {remixResult.space_fx_report ? ` · 空间微加倍 ${Math.round(remixResult.space_fx_report.stereo_doubler * 100)}% / 闪避延迟 ${Math.round(remixResult.space_fx_report.delay_throw * 100)}% (${remixResult.space_fx_report.detected_bpm ? `${remixResult.space_fx_report.detected_bpm.toFixed(0)} BPM · ` : ""}${Math.round(remixResult.space_fx_report.delay_time_ms)}ms)` : ""}
                             {remixResult.pocket_depth_db && remixResult.pocket_depth_db > 0.05 ? ` · 伴奏避让 ${remixResult.mid_side_pocket ? "M/S" : "L/R"} -${remixResult.pocket_depth_db.toFixed(1)}dB` : ""}
+                            {remixResult.vocal_rider_report ? ` · 推子骑乘 ${Math.round(remixResult.vocal_rider_report.strength * 100)}% (${remixResult.vocal_rider_report.max_boost_db >= 0 ? "+" : ""}${remixResult.vocal_rider_report.max_boost_db.toFixed(1)}/${remixResult.vocal_rider_report.max_cut_db.toFixed(1)} dB)` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
                           {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}

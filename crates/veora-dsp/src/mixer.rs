@@ -1996,6 +1996,201 @@ pub fn apply_vocal_space_fx_in_place(
     }
 }
 
+/// Studio automatic vocal-to-backing loudness rider telemetry returned by
+/// [`apply_auto_vocal_rider_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalRiderReport {
+    /// Applied rider strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Target median vocal-to-backing loudness offset (dB) measured across voiced frames.
+    pub target_offset_db: f32,
+    /// Peak upward fader ride applied (dB, `>= 0.0`).
+    pub max_boost_db: f32,
+    /// Peak downward fader ride applied (dB, `<= 0.0`).
+    pub max_cut_db: f32,
+    /// Mean absolute fader ride movement across active voiced frames (dB).
+    pub avg_abs_ride_db: f32,
+    /// Percentage of analysis frames classified as active voiced singing (`0.0..=100.0`).
+    pub active_voiced_pct: f32,
+}
+
+/// Studio automatic vocal-to-backing loudness rider (Waves Vocal Rider style) operating in-place
+/// with zero extra full-length audio buffer allocation.
+///
+/// Measures short-term (150 ms window / 20 ms hop) RMS loudness of both `vocal` and `backing`,
+/// finds the song's natural median vocal-to-backing balance across active voiced frames
+/// (`> -45 dBFS`), and smoothly rides the vocal fader within `±4.0 * strength` dB (80 ms active
+/// tracking / 220 ms release back to unity on silence or breath gaps) with sample-accurate linear
+/// gain interpolation. Non-finite samples are safely sanitized and `strength < 1e-3` performs a
+/// zero-allocation bit-exact bypass.
+pub fn apply_auto_vocal_rider_in_place(
+    vocal: &mut AudioBuffer,
+    backing: &AudioBuffer,
+    strength: f32,
+) -> VocalRiderReport {
+    let strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let n_frames = vocal.num_frames().min(backing.num_frames());
+    if strength < 1e-3
+        || n_frames == 0
+        || vocal.num_channels() == 0
+        || backing.num_channels() == 0
+    {
+        return VocalRiderReport {
+            strength: 0.0,
+            target_offset_db: 0.0,
+            max_boost_db: 0.0,
+            max_cut_db: 0.0,
+            avg_abs_ride_db: 0.0,
+            active_voiced_pct: 0.0,
+        };
+    }
+
+    let sr = vocal.sample_rate.max(8_000) as f32;
+    let win = ((sr * 0.150).round() as usize).clamp(64, 16_384).min(n_frames);
+    let hop = ((sr * 0.020).round() as usize).clamp(32, win);
+    let num_hops = n_frames.div_ceil(hop);
+
+    let v_ch = vocal.num_channels();
+    let b_ch = backing.num_channels();
+
+    let mut frame_metrics: Vec<(f32, f32, bool)> = Vec::with_capacity(num_hops);
+    let mut voiced_diffs: Vec<f32> = Vec::new();
+    let mut voiced_backing_dbs: Vec<f32> = Vec::new();
+    let mut voiced_count: usize = 0;
+
+    for h in 0..num_hops {
+        let start = h * hop;
+        let end = (start + win).min(n_frames);
+        let len = (end - start).max(1);
+
+        let mut v_sum_sq = 0.0_f64;
+        for ch_buf in &vocal.channels {
+            for &s in &ch_buf[start..end] {
+                if s.is_finite() {
+                    let sf = s as f64;
+                    v_sum_sq += sf * sf;
+                }
+            }
+        }
+        let v_ms = (v_sum_sq / (len * v_ch) as f64).max(1.0e-12);
+        let v_db = (10.0 * v_ms.log10()).clamp(-120.0, 24.0) as f32;
+
+        let mut b_sum_sq = 0.0_f64;
+        for ch_buf in &backing.channels {
+            for &s in &ch_buf[start..end] {
+                if s.is_finite() {
+                    let sf = s as f64;
+                    b_sum_sq += sf * sf;
+                }
+            }
+        }
+        let b_ms = (b_sum_sq / (len * b_ch) as f64).max(1.0e-12);
+        let b_db = (10.0 * b_ms.log10()).clamp(-120.0, 24.0) as f32;
+
+        let voiced = v_db > -45.0;
+        if voiced {
+            voiced_count += 1;
+            if b_db > -60.0 {
+                voiced_diffs.push(v_db - b_db);
+                voiced_backing_dbs.push(b_db);
+            }
+        }
+        frame_metrics.push((v_db, b_db, voiced));
+    }
+
+    if voiced_count == 0 || voiced_diffs.is_empty() {
+        return VocalRiderReport {
+            strength,
+            target_offset_db: 0.0,
+            max_boost_db: 0.0,
+            max_cut_db: 0.0,
+            avg_abs_ride_db: 0.0,
+            active_voiced_pct: (voiced_count as f32 / num_hops.max(1) as f32) * 100.0,
+        };
+    }
+
+    voiced_diffs.sort_by(|a, b| a.total_cmp(b));
+    let q_lo = voiced_diffs.len() / 4;
+    let q_hi = (voiced_diffs.len() * 3 / 4).min(voiced_diffs.len() - 1);
+    let iqm_slice = &voiced_diffs[q_lo..=q_hi];
+    let iqm_sum: f64 = iqm_slice.iter().map(|&v| v as f64).sum();
+    let target_offset_db = ((iqm_sum / iqm_slice.len().max(1) as f64) as f32).clamp(-6.0, 12.0);
+    voiced_backing_dbs.sort_by(|a, b| a.total_cmp(b));
+    let median_backing_db = voiced_backing_dbs[voiced_backing_dbs.len() / 2];
+    let backing_floor_db = (median_backing_db - 15.0).max(-55.0);
+
+    let max_ride_db = 4.0 * strength;
+    let dt = hop as f32 / sr;
+    let alpha_atk = 1.0 - (-dt / 0.080).exp();
+    let alpha_rel = 1.0 - (-dt / 0.220).exp();
+
+    let mut smoothed_db = 0.0_f32;
+    let mut prev_gain_lin = 1.0_f32;
+    let mut max_boost_db = 0.0_f32;
+    let mut max_cut_db = 0.0_f32;
+    let mut sum_abs_ride_db = 0.0_f64;
+
+    for (h, &(v_db, b_db, voiced)) in frame_metrics.iter().enumerate() {
+        let desired_db = if voiced {
+            let eff_b_db = b_db.max(backing_floor_db);
+            ((target_offset_db - (v_db - eff_b_db)) * strength).clamp(-max_ride_db, max_ride_db)
+        } else {
+            0.0
+        };
+        let alpha = if voiced { alpha_atk } else { alpha_rel };
+        smoothed_db += alpha * (desired_db - smoothed_db);
+        if voiced {
+            if smoothed_db > max_boost_db {
+                max_boost_db = smoothed_db;
+            }
+            if smoothed_db < max_cut_db {
+                max_cut_db = smoothed_db;
+            }
+            sum_abs_ride_db += smoothed_db.abs() as f64;
+        }
+
+        let next_gain_lin = db_to_linear(smoothed_db);
+        let start = h * hop;
+        let end = (start + hop).min(vocal.num_frames());
+        let span = (end - start).max(1) as f32;
+
+        for ch_buf in &mut vocal.channels {
+            let slice = &mut ch_buf[start..end];
+            for (i, sample) in slice.iter_mut().enumerate() {
+                let s = if sample.is_finite() { *sample } else { 0.0 };
+                let t = (i + 1) as f32 / span;
+                let g = prev_gain_lin + (next_gain_lin - prev_gain_lin) * t;
+                *sample = s * g;
+            }
+        }
+        prev_gain_lin = next_gain_lin;
+    }
+
+    // If vocal is longer than backing, gently sanitize/keep tail at unity.
+    if vocal.num_frames() > n_frames {
+        for ch_buf in &mut vocal.channels {
+            for sample in &mut ch_buf[n_frames..] {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
+            }
+        }
+    }
+
+    VocalRiderReport {
+        strength,
+        target_offset_db,
+        max_boost_db,
+        max_cut_db,
+        avg_abs_ride_db: (sum_abs_ride_db / voiced_count as f64) as f32,
+        active_voiced_pct: (voiced_count as f32 / num_hops.max(1) as f32) * 100.0,
+    }
+}
+
 /// Request to remix a surgically patched vocal stem with its original backing track and export a
 /// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2079,6 +2274,9 @@ pub struct VocalBackingRemixRequest {
     /// Dynamic backing vocal-pocket carving depth in dB (`0.0..=6.0`, default `2.4`).
     #[serde(default = "default_pocket_depth_db")]
     pub pocket_depth_db: f32,
+    /// Automatic vocal-to-backing dynamic fader rider strength (`0.0..=1.0`, default `0.0` = Off).
+    #[serde(default)]
+    pub vocal_rider: f32,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -2112,6 +2310,8 @@ pub struct VocalBackingRemixResult {
     pub mid_side_pocket: bool,
     #[serde(default = "default_pocket_depth_db")]
     pub pocket_depth_db: f32,
+    #[serde(default)]
+    pub vocal_rider_report: Option<VocalRiderReport>,
     pub qc: MasteringQcReport,
 }
 
@@ -2266,6 +2466,23 @@ pub fn remix_vocal_with_backing_file(
     let comp_info = configure_mix_rack_expression(&mut params, expr_params);
     let expression_report = apply_vocal_expression_in_place(&mut vocal_stereo, expr_params, Some(comp_info));
 
+    // Optional studio automatic vocal-to-backing loudness rider (before harmony/space FX/comp)
+    // so verse vs. chorus vocal balance stays steady without boosting breaths or silence.
+    let vocal_rider_strength = if req.vocal_rider.is_finite() {
+        req.vocal_rider.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vocal_rider_report = if vocal_rider_strength >= 1e-3 {
+        Some(apply_auto_vocal_rider_in_place(
+            &mut vocal_stereo,
+            &backing_stereo,
+            vocal_rider_strength,
+        ))
+    } else {
+        None
+    };
+
     // Generate optional studio harmony stem (or zero-allocation empty buffer when Off)
     // before vocal space FX so YIN-FFT pitch tracking operates on the clean dry vocal.
     let (harmony_buf, harmony_report) = if req.harmony_mode.is_enabled() {
@@ -2365,6 +2582,7 @@ pub fn remix_vocal_with_backing_file(
         space_fx_report,
         mid_side_pocket: req.mid_side_pocket && params.pocket_ducker.enabled,
         pocket_depth_db,
+        vocal_rider_report,
         qc,
     })
 }
@@ -2844,6 +3062,7 @@ mod tests {
             delay_sync_mode: DelaySyncMode::FreeMs,
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
+            vocal_rider: 0.0,
         })
         .unwrap();
 
@@ -2908,6 +3127,7 @@ mod tests {
             delay_sync_mode: DelaySyncMode::FreeMs,
             mid_side_pocket: true,
             pocket_depth_db: f32::NAN,
+            vocal_rider: f32::NAN,
         })
         .unwrap();
 
@@ -3031,6 +3251,7 @@ mod tests {
             delay_sync_mode: DelaySyncMode::FreeMs,
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
+            vocal_rider: 0.0,
         })
         .unwrap();
 
@@ -3169,6 +3390,7 @@ mod tests {
             delay_sync_mode: DelaySyncMode::FreeMs,
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
+            vocal_rider: 0.0,
         })
         .unwrap();
 
@@ -3544,6 +3766,7 @@ mod tests {
             delay_sync_mode: DelaySyncMode::DottedEighth,
             mid_side_pocket: true,
             pocket_depth_db: 2.4,
+            vocal_rider: 0.0,
         })
         .unwrap();
 
@@ -3559,5 +3782,102 @@ mod tests {
         assert_eq!(srep.delay_sync_mode, DelaySyncMode::DottedEighth);
         assert!(res.qc.compliant);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn auto_vocal_rider_levels_verse_chorus_balance_and_preserves_silence() {
+        let sr = 48_000_usize;
+        // 3.6 seconds:
+        // [0.0..1.2s] quiet verse backing + steady vocal -> positive vocal-to-backing ratio
+        // [1.2..2.0s] silent vocal gap (-66 dBFS) + loud backing -> must NOT boost noise floor
+        // [2.0..3.6s] loud chorus backing + steady vocal -> buried vocal that rider boosts
+        let total = sr * 36 / 10;
+        let mut vocal_ch = vec![0.0_f32; total];
+        let mut backing_ch = vec![0.0_f32; total];
+        for i in 0..total {
+            let t = i as f32 / sr as f32;
+            let v_sig = (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+            let b_sig = (2.0 * std::f32::consts::PI * 110.0 * t).sin();
+            if t < 1.2 {
+                vocal_ch[i] = 0.22 * v_sig;
+                backing_ch[i] = 0.09 * b_sig;
+            } else if t < 2.0 {
+                vocal_ch[i] = 0.0005 * v_sig;
+                backing_ch[i] = 0.45 * b_sig;
+            } else {
+                vocal_ch[i] = 0.22 * v_sig;
+                backing_ch[i] = 0.55 * b_sig;
+            }
+        }
+
+        let mut vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![vocal_ch.clone(), vocal_ch],
+        };
+        let backing = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![backing_ch.clone(), backing_ch],
+        };
+
+        let rms_range = |buf: &AudioBuffer, a: usize, b: usize| -> f32 {
+            let sum: f64 = buf.channels[0][a..b].iter().map(|&s| (s as f64) * (s as f64)).sum();
+            ((sum / (b - a) as f64).sqrt()).max(1e-9) as f32
+        };
+
+        let verse_before = rms_range(&vocal, sr * 3 / 10, sr * 10 / 10);
+        let gap_before = rms_range(&vocal, sr * 14 / 10, sr * 18 / 10);
+        let chorus_before = rms_range(&vocal, sr * 24 / 10, sr * 34 / 10);
+
+        let rep = apply_auto_vocal_rider_in_place(&mut vocal, &backing, 1.0);
+
+        let verse_after = rms_range(&vocal, sr * 3 / 10, sr * 10 / 10);
+        let gap_after = rms_range(&vocal, sr * 14 / 10, sr * 18 / 10);
+        let chorus_after = rms_range(&vocal, sr * 24 / 10, sr * 34 / 10);
+
+        assert!(rep.max_boost_db > 1.5, "chorus should be boosted, got {:?}", rep);
+        assert!(rep.max_cut_db < -1.5, "sparse verse should be gently trimmed, got {:?}", rep);
+        assert!(rep.max_boost_db <= 4.01 && rep.max_cut_db >= -4.01);
+        assert!(chorus_after > chorus_before * 1.25, "chorus vocal should rise: {chorus_before} -> {chorus_after}");
+        assert!(verse_after < verse_before * 0.85, "verse vocal should ease: {verse_before} -> {verse_after}");
+        assert!(
+            gap_after <= gap_before * 1.15,
+            "silent gap must not be boosted: {gap_before} -> {gap_after}"
+        );
+        assert!(vocal.channels[0].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn auto_vocal_rider_bypass_is_bit_exact_and_nan_inf_safe() {
+        let sr = 48_000_usize;
+        let n = sr / 2;
+        let orig: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![orig.clone(), orig.clone()],
+        };
+        let mut backing = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![orig.clone(), orig.clone()],
+        };
+
+        // 0.0 and NaN strength must be bit-exact bypass
+        let rep0 = apply_auto_vocal_rider_in_place(&mut vocal, &backing, 0.0);
+        assert_eq!(rep0.strength, 0.0);
+        assert_eq!(vocal.channels[0], orig);
+        let rep_nan = apply_auto_vocal_rider_in_place(&mut vocal, &backing, f32::NAN);
+        assert_eq!(rep_nan.strength, 0.0);
+        assert_eq!(vocal.channels[0], orig);
+
+        // NaN/Inf samples in both vocal & backing must be sanitized cleanly
+        vocal.channels[0][100] = f32::NAN;
+        vocal.channels[1][200] = f32::INFINITY;
+        backing.channels[0][150] = f32::NEG_INFINITY;
+        let rep_active = apply_auto_vocal_rider_in_place(&mut vocal, &backing, 0.75);
+        assert!(rep_active.target_offset_db.is_finite());
+        assert!(rep_active.avg_abs_ride_db.is_finite());
+        assert!(vocal.channels[0].iter().all(|s| s.is_finite()));
+        assert!(vocal.channels[1].iter().all(|s| s.is_finite()));
     }
 }

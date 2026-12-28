@@ -1194,6 +1194,15 @@ export interface VocalSpaceFxReport {
   max_delay_duck_db: number;
 }
 
+export interface VocalRiderReport {
+  strength: number;
+  target_offset_db: number;
+  max_boost_db: number;
+  max_cut_db: number;
+  avg_abs_ride_db: number;
+  active_voiced_pct: number;
+}
+
 export interface VocalBackingRemixResult {
   output_path: string;
   format: ExportBitDepth;
@@ -1214,6 +1223,7 @@ export interface VocalBackingRemixResult {
   space_fx_report?: VocalSpaceFxReport | null;
   mid_side_pocket?: boolean;
   pocket_depth_db?: number;
+  vocal_rider_report?: VocalRiderReport | null;
   qc: MasteringQcReport;
 }
 
