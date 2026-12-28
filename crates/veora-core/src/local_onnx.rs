@@ -2518,11 +2518,12 @@ mod runtime {
         }
 
         let bwe_sr = cfg.bwe_sample_rate.clamp(16_000, 96_000);
-        let work_buf = if input.sample_rate != bwe_sr {
-            resample_buffer(input, bwe_sr)?
+        let resampled_owned = if input.sample_rate != bwe_sr {
+            Some(resample_buffer(input, bwe_sr)?)
         } else {
-            input.clone()
+            None
         };
+        let work_buf: &AudioBuffer = resampled_owned.as_ref().unwrap_or(input);
         let total_frames = work_buf.num_frames();
         let num_channels = work_buf.channels.len().max(1);
 
@@ -2543,15 +2544,14 @@ mod runtime {
             .max(256.min(chunk_samples / 4));
 
         let windows = plan_rvc_chunk_windows(total_frames, chunk_samples, overlap_samples);
-        let mut out_channels: Vec<Vec<f32>> = vec![vec![0.0_f32; total_frames]; num_channels];
-        let mut weights: Vec<Vec<f32>> = vec![vec![0.0_f32; total_frames]; num_channels];
+        let is_stereo_model = input_rank == 3 && expected_model_channels == Some(2);
+        let acc_channels = if is_stereo_model { 2 } else { num_channels };
+        let mut out_channels: Vec<Vec<f32>> = vec![vec![0.0_f32; total_frames]; acc_channels];
+        let mut weights: Vec<Vec<f32>> = vec![vec![0.0_f32; total_frames]; acc_channels];
         let mut chunks_processed = 0usize;
 
-        let is_stereo_model = input_rank == 3 && expected_model_channels == Some(2);
         if is_stereo_model {
             let stereo = work_buf.to_stereo();
-            out_channels = vec![vec![0.0_f32; total_frames]; 2];
-            weights = vec![vec![0.0_f32; total_frames]; 2];
             for win in &windows {
                 let win_len = win.end_16k - win.start_16k;
                 let run_len = fixed_chunk_samples.unwrap_or(win_len);

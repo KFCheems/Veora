@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
   "branch": "v2-next",
-  "round_count": 71,
-  "last_mode": "feature_evolution",
-  "next_mode": "red_team_prune",
-  "last_updated_utc": "2026-12-28T05:57:00Z",
+  "round_count": 72,
+  "last_mode": "red_team_prune",
+  "next_mode": "feature_evolution",
+  "last_updated_utc": "2026-12-28T06:06:00Z",
   "baseline": {
-    "workspace_tests_passed": 179,
+    "workspace_tests_passed": 181,
     "clippy_warnings": 0,
     "unused_dep_warnings": 0,
-    "desktop_vite_build_ms": 761,
-    "duet_214s_stereo_ms": 820,
-    "duet_214s_stereo_max_rss_kb": 288900,
+    "desktop_vite_build_ms": 751,
+    "duet_214s_stereo_ms": 630,
+    "duet_214s_stereo_max_rss_kb": 249068,
     "archive_zip32_102mb_ms": 60,
     "archive_zip32_102mb_max_rss_kb": 7184,
     "curate_114s_audio_ms": 70,
@@ -103,6 +103,7 @@
     "R68: Red-Team & Prune (replaced O(N) Vec::drain pre-roll memmove during dead air in veora-dsp::codec::decode_audio_file_streaming_chunks with O(1) VecDeque ring, pruned up to ~50% excess Vec doubling heap slack via shrink_to_fit on emitted chunks, flushed buffered chunks before mid-stream channel-count transitions; extracted single-pass encode_wav_range_pcm16_b64 in veora-core::waveform eliminating duplicate frame-bound computation between LUFS metering and PCM16 slicing; cleared stale abLufsInfo telemetry across all 5 Mode 1 patch/undo/redo reset sites in ThreeModeStudioDrawer.tsx; added 2 red-team tests; verified 0 TODO/FIXME/unimplemented across Rust+Python, 170/170 Rust + 91/91 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 825ms, and real-audio release CLI benchmarks: 214s inspect-qc 480ms/127.3MB, 214s master+ref-tone WAV24 1.26s/166.9MB, 214s remix+plosive+deesser+align+reftone FLAC24 5.80s/476.6MB, 348.9s streaming curate 810ms/258.8MB)",
     "R69: Mode 2 Dataset Spectral Ceiling Audit (added SpectralBandwidthGrade, SpectralCeilingAudit, SPECTRAL_CEILING_LIMITED_HZ=16.5kHz, 2048-pt active-frame STFT estimate_effective_bandwidth_hz & summarize_spectral_ceiling_audit in veora-dsp::purity; wired per-slice effective_cutoff_hz & dataset spectral_ceiling into curate_speaker_slices, veora-core::dataset::evaluate_dataset_readiness [-5 lossy / -12 narrowband penalty + actionable risks] & prune_curated_dataset_slices recomputation; surfaced CLI `veora curate` Spectral audit line and Desktop Mode 2 Readiness Gate Spectral Ceiling badge + per-slice cutoff Hz tags; 173/173 Rust + 92/92 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 751ms)",
     "R70: Local ONNX Neural Bandwidth Extension (Apollo / FlashSR ONNX) (extended veora-core::local_onnx with bwe_model_path/bwe_sample_rate/bwe_chunk_secs/bwe_overlap_secs, LocalOnnxBweResult, NaN-safe prepare_bwe_chunk_input & reconcile_bwe_chunk_output, chunked Hann overlap-add enhance_bandwidth_local_onnx supporting 2D [1,T] FlashSR & 3D [1,C,T] Apollo mono/stereo ONNX graphs via warm LRU SESSION_POOL with honest fail-closed stubs; added curate_dataset_files_with_options auto_bwe targeting slices <16.5kHz spectral ceiling with StrictStudio fail-closed & transparent AllowPreviewWithWarning warning; wired CLI `veora onnx bwe|configure|status` & `veora curate --auto-bwe`, Tauri IPC & Desktop Mode 2 auto-BWE toggle + ONNX drawer picker; 176/176 Rust + 95/95 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 740ms)",
-    "R71: Mode 1/3 LRC/SRT Lyric-Synced QC Navigator & Lyric-Guided Duet Router (added zero-dep pure-Rust veora-core::lyrics parsing LRC [mm:ss.xx]/multi-timestamp/[offset] & SRT timecodes with UTF-8 BOM/HTML/NUL/2MiB/NaN guards, optional [A]/[B]/[合]/[All] speaker role tags & annotate_defects_with_lyrics binding; added plan_duet_phrases_from_lyrics & optional lyrics_path/lyric_text in veora-core::hunter DuetSegment/DuetCoverRequest/AutonomousDuetRequest; wired CLI `veora inspect-qc --lyrics` & `veora duet --lyrics`, Tauri `parse_lyrics_input` IPC, and Desktop Mode 1 clickable lyric phrase navigator + per-defect lyric badges & Mode 3 lyric-guided duet picker; 179/179 Rust + 98/98 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 761ms)"
+    "R71: Mode 1/3 LRC/SRT Lyric-Synced QC Navigator & Lyric-Guided Duet Router (added zero-dep pure-Rust veora-core::lyrics parsing LRC [mm:ss.xx]/multi-timestamp/[offset] & SRT timecodes with UTF-8 BOM/HTML/NUL/2MiB/NaN guards, optional [A]/[B]/[合]/[All] speaker role tags & annotate_defects_with_lyrics binding; added plan_duet_phrases_from_lyrics & optional lyrics_path/lyric_text in veora-core::hunter DuetSegment/DuetCoverRequest/AutonomousDuetRequest; wired CLI `veora inspect-qc --lyrics` & `veora duet --lyrics`, Tauri `parse_lyrics_input` IPC, and Desktop Mode 1 clickable lyric phrase navigator + per-defect lyric badges & Mode 3 lyric-guided duet picker; 179/179 Rust + 98/98 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 761ms)",
+    "R72: Red-Team & Prune (eliminated O(N) full-clip to_mono_vec allocation in veora-dsp::purity::estimate_effective_bandwidth_hz via direct 24-window stereo downmix + stack Hann/power arrays; eliminated redundant full-track AudioBuffer::clone and double stereo accumulator allocation in local_onnx::enhance_bandwidth_local_onnx; closed StrictStudio silent fallback on runtime BWE failure & replaced O(N^2) slice lookup with O(1) HashMap in dataset.rs; hardened lyrics::parse_lyrics_file with TOCTOU-free File::take(2MiB+1) cap and fixed bilingual same-timestamp LRC lookahead end_sec; added 2 red-team unit tests; verified 0 TODO/FIXME, 181/181 Rust + 99/99 local-onnx + 4/4 Python tests, 0 clippy warnings, Vite 751ms, and 214s release CLI benchmarks: inspect-qc+lyrics 430ms/110.4MB, master WAV24 840ms/75.8MB, duet+lyrics 630ms/249.1MB, curate 760ms/161.0MB)"
   ]
 }

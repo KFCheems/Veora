@@ -192,7 +192,8 @@ pub fn estimate_effective_bandwidth_hz(buf: &AudioBuffer) -> f32 {
         return 0.0;
     }
 
-    let mono = buf.to_mono_vec();
+    let num_ch = buf.num_channels();
+    let inv_ch = 1.0_f32 / num_ch as f32;
     let max_windows = 24usize;
     let total_windows = if frames <= FFT_SIZE {
         1
@@ -204,15 +205,14 @@ pub fn estimate_effective_bandwidth_hz(buf: &AudioBuffer) -> f32 {
 
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_SIZE);
-    let hann: Vec<f32> = (0..FFT_SIZE)
-        .map(|i| {
-            let phase = 2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32;
-            0.5 * (1.0 - phase.cos())
-        })
-        .collect();
+    let mut hann = [0.0_f32; FFT_SIZE];
+    for (i, w) in hann.iter_mut().enumerate() {
+        let phase = 2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32;
+        *w = 0.5 * (1.0 - phase.cos());
+    }
 
     let half_bins = FFT_SIZE / 2;
-    let mut avg_pow = vec![0.0_f64; half_bins + 1];
+    let mut avg_pow = [0.0_f64; FFT_SIZE / 2 + 1];
     let mut active_frames = 0usize;
     let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
 
@@ -223,8 +223,19 @@ pub fn estimate_effective_bandwidth_hz(buf: &AudioBuffer) -> f32 {
         let seg_len = end - pos;
         let mut sq = 0.0_f64;
         for (i, slot) in scratch.iter_mut().enumerate() {
-            let raw = if i < seg_len { mono[pos + i] } else { 0.0 };
-            let v = if raw.is_finite() { raw } else { 0.0 };
+            let v = if i < seg_len {
+                let sample_idx = pos + i;
+                let mut sum = 0.0_f32;
+                for ch in &buf.channels {
+                    let s = ch[sample_idx];
+                    if s.is_finite() {
+                        sum += s;
+                    }
+                }
+                sum * inv_ch
+            } else {
+                0.0
+            };
             sq += (v as f64) * (v as f64);
             *slot = Complex::new(v * hann[i], 0.0);
         }
@@ -1680,5 +1691,24 @@ mod tests {
         assert_eq!(estimate_effective_bandwidth_hz(&tiny), 0.0);
 
         assert!(summarize_spectral_ceiling_audit(&[0.0, f32::NAN, -10.0]).is_none());
+    }
+
+    #[test]
+    fn red_team_spectral_ceiling_stereo_partial_nan_matches_clean_channel() {
+        let sr = 48_000u32;
+        let frames = sr as usize * 2;
+        let clean: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.22 * (2.0 * std::f32::consts::PI * 1800.0 * t).sin()
+                    + 0.08 * (2.0 * std::f32::consts::PI * 19_000.0 * t).sin()
+            })
+            .collect();
+        let mut right = clean.clone();
+        right[100] = f32::NAN;
+        right[2048] = f32::INFINITY;
+        let stereo = AudioBuffer::from_planar(sr, vec![clean, right]).unwrap();
+        let bw = estimate_effective_bandwidth_hz(&stereo);
+        assert!(bw.is_finite() && bw >= 18_500.0, "expected >=18.5kHz on stereo partial-NaN, got {bw}");
     }
 }

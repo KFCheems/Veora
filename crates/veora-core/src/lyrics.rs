@@ -2,6 +2,7 @@
 //! (`[A]`, `[B]`, `[合]`/`[All]`/`[Both]`) and Mode 1 vocal QC defect binding.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -337,10 +338,13 @@ fn parse_lrc(raw: &str, duration_hint_sec: Option<f64>) -> ParsedLyrics {
     let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_entries.len());
     for i in 0..raw_entries.len() {
         let (start_sec, speaker_tag, ref text) = raw_entries[i];
-        let next_start = raw_entries.get(i + 1).map(|e| e.0);
-        let end_sec = match next_start {
-            Some(ns) if ns > start_sec + 0.05 => ns,
-            Some(ns) => ns.max(start_sec) + 0.25,
+        // Look ahead past identical-timestamp bilingual/translation lines to find the true next phrase start.
+        let next_distinct_start = raw_entries[i + 1..]
+            .iter()
+            .map(|e| e.0)
+            .find(|&ts| ts > start_sec + 0.05);
+        let end_sec = match next_distinct_start {
+            Some(ns) => ns,
             None => match valid_hint {
                 Some(h) if h > start_sec + 0.1 => h.min(start_sec + 8.0),
                 _ => start_sec + 4.0,
@@ -394,21 +398,25 @@ pub fn parse_lyrics_text(
     Ok(parsed)
 }
 
-/// Load and parse an `.lrc` or `.srt` file from disk with strict size capping.
+/// Load and parse an `.lrc` or `.srt` file from disk with strict bounded-read size capping
+/// (immune to TOCTOU races or special files).
 pub fn parse_lyrics_file(
     path: &Path,
     total_duration_hint_sec: Option<f64>,
 ) -> Result<ParsedLyrics, CoreError> {
-    let meta = fs::metadata(path)?;
-    if meta.len() as usize > MAX_LYRICS_FILE_BYTES {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((MAX_LYRICS_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_LYRICS_FILE_BYTES {
         return Err(CoreError::Other(format!(
-            "Lyrics file '{}' is too large ({} bytes > {} byte cap)",
+            "Lyrics file '{}' exceeds {} byte cap",
             path.display(),
-            meta.len(),
             MAX_LYRICS_FILE_BYTES
         )));
     }
-    let raw = fs::read_to_string(path)?;
+    let raw = String::from_utf8(buf)
+        .map_err(|e| CoreError::Other(format!("Lyrics file '{}' is not valid UTF-8: {e}", path.display())))?;
     parse_lyrics_text(&raw, total_duration_hint_sec)
 }
 
@@ -553,5 +561,23 @@ mod tests {
 
         // Empty/garbage text fails honestly.
         assert!(parse_lyrics_text("just plain text without timestamps", None).is_err());
+    }
+
+    #[test]
+    fn red_team_lyrics_bilingual_same_timestamp_and_bounded_file_cap() {
+        let bilingual = "\
+[00:02.00]Original Japanese line
+[00:02.00]中文翻译歌词
+[00:06.50]Next phrase
+";
+        let parsed = parse_lyrics_text(bilingual, Some(10.0)).unwrap();
+        assert_eq!(parsed.lines.len(), 3);
+        // Both bilingual lines at 00:02.00 share the true phrase end (6.5s) instead of 0.25s stub.
+        assert!((parsed.lines[0].end_sec - 6.5).abs() < 1e-3);
+        assert!((parsed.lines[1].end_sec - 6.5).abs() < 1e-3);
+
+        // Oversized payload rejected cleanly without panic.
+        let huge = "[00:01.00]x\n".repeat(MAX_LYRICS_FILE_BYTES / 10);
+        assert!(parse_lyrics_text(&huge, None).is_err());
     }
 }

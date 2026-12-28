@@ -997,7 +997,16 @@ pub fn curate_dataset_files_with_options(
                 .and_then(|d| LocalOnnxConfig::load(d).ok())
                 .unwrap_or_default();
             let onnx_status = probe_local_onnx(&onnx_cfg);
+            let strict_studio = data_dir
+                .and_then(|d| NeuralNodeConfig::load(d).ok())
+                .is_some_and(|nc| nc.fallback_policy == FallbackPolicy::StrictStudio);
             if onnx_status.can_run_bwe() {
+                let slice_idx_by_id: std::collections::HashMap<usize, usize> = curation
+                    .slices
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| (s.id, idx))
+                    .collect();
                 let mut refreshed_cutoffs = Vec::with_capacity(accepted_pairs.len());
                 for (meta, buf) in &mut accepted_pairs {
                     let needs_bwe = meta.effective_cutoff_hz.is_some_and(|c| {
@@ -1015,15 +1024,19 @@ pub fn curate_dataset_files_with_options(
                                     meta.effective_cutoff_hz
                                 };
                                 meta.effective_cutoff_hz = new_cutoff;
-                                if let Some(rep_slice) =
-                                    curation.slices.iter_mut().find(|s| s.id == meta.id)
-                                {
-                                    rep_slice.effective_cutoff_hz = new_cutoff;
+                                if let Some(&slice_idx) = slice_idx_by_id.get(&meta.id) {
+                                    curation.slices[slice_idx].effective_cutoff_hz = new_cutoff;
                                 }
                                 bandwidth_extension_backend = Some(res.backend);
                                 bandwidth_extended_slices += 1;
                             }
                             Err(err) => {
+                                if strict_studio {
+                                    return Err(CoreError::Other(format!(
+                                        "StrictStudio policy blocked fallback after Local ONNX BWE failed on slice #{}: {err}",
+                                        meta.id
+                                    )));
+                                }
                                 curation.warnings.push(format!(
                                     "Local ONNX BWE failed on slice #{}: {err}; kept original slice.",
                                     meta.id
@@ -1042,9 +1055,6 @@ pub fn curate_dataset_files_with_options(
                         summarize_spectral_ceiling_audit(&refreshed_cutoffs);
                 }
             } else {
-                let strict_studio = data_dir
-                    .and_then(|d| NeuralNodeConfig::load(d).ok())
-                    .is_some_and(|nc| nc.fallback_policy == FallbackPolicy::StrictStudio);
                 let reason = onnx_status
                     .warnings
                     .first()
