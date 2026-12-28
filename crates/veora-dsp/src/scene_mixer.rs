@@ -610,6 +610,7 @@ impl LivingSceneMixer {
             freq_hz: 2800.0,
             depth_db: 2.2,
             threshold_db: -27.0,
+            mid_only: true,
         };
         self.ducker
             .process_stereo(sc_env, &mut world_l, &mut world_r, &ducker_params);

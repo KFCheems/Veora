@@ -1212,6 +1212,8 @@ export interface VocalBackingRemixResult {
   spectral_match?: SpectralMatchReport | null;
   timing_alignment?: PhraseAlignmentReport | null;
   space_fx_report?: VocalSpaceFxReport | null;
+  mid_side_pocket?: boolean;
+  pocket_depth_db?: number;
   qc: MasteringQcReport;
 }
 

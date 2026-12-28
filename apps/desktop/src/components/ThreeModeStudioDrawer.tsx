@@ -180,6 +180,8 @@ export function ThreeModeStudioDrawer({
   const [remixDelaySyncMode, setRemixDelaySyncMode] = useState<
     "free_ms" | "eighth" | "dotted_eighth" | "quarter"
   >("dotted_eighth");
+  const [remixMidSidePocket, setRemixMidSidePocket] = useState(true);
+  const [remixPocketDepthDb, setRemixPocketDepthDb] = useState(2.4);
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -1842,6 +1844,8 @@ export function ThreeModeStudioDrawer({
           delay_time_ms: remixDelayMs,
           delay_feedback: 0.35,
           delay_sync_mode: remixDelaySyncMode,
+          mid_side_pocket: remixMidSidePocket,
+          pocket_depth_db: remixPocketDepthDb,
         },
       });
       setRemixResult(res);
@@ -4477,6 +4481,26 @@ export function ThreeModeStudioDrawer({
                             )}
                           </>
                         )}
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="仅在伴奏 Mid 中置声道动态挖出 2.8 kHz 人声槽位，立体声 Side 吉他/合成器保持 100% 宽度不压缩">
+                          <input
+                            type="checkbox"
+                            checked={remixMidSidePocket}
+                            onChange={(e) => setRemixMidSidePocket(e.target.checked)}
+                          />
+                          M/S 挖槽
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="动态人声避让挖槽深度 (0–6 dB)">
+                          避让 <span className="mono">-{remixPocketDepthDb.toFixed(1)}dB</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={6}
+                            step={0.2}
+                            value={remixPocketDepthDb}
+                            onChange={(e) => setRemixPocketDepthDb(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4524,6 +4548,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.spectral_match ? ` · 参考音色 ${Math.round(remixResult.spectral_match.strength * 100)}% (${remixResult.spectral_match.max_boost_db >= 0 ? "+" : ""}${remixResult.spectral_match.max_boost_db.toFixed(1)}/${remixResult.spectral_match.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.timing_alignment ? ` · 乐句微对齐 ${remixResult.timing_alignment.aligned_phrases}/${remixResult.timing_alignment.total_phrases} (最大 ${remixResult.timing_alignment.max_abs_shift_ms.toFixed(1)} ms)` : ""}
                             {remixResult.space_fx_report ? ` · 空间微加倍 ${Math.round(remixResult.space_fx_report.stereo_doubler * 100)}% / 闪避延迟 ${Math.round(remixResult.space_fx_report.delay_throw * 100)}% (${remixResult.space_fx_report.detected_bpm ? `${remixResult.space_fx_report.detected_bpm.toFixed(0)} BPM · ` : ""}${Math.round(remixResult.space_fx_report.delay_time_ms)}ms)` : ""}
+                            {remixResult.pocket_depth_db && remixResult.pocket_depth_db > 0.05 ? ` · 伴奏避让 ${remixResult.mid_side_pocket ? "M/S" : "L/R"} -${remixResult.pocket_depth_db.toFixed(1)}dB` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
                           {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}

@@ -53,9 +53,13 @@ pub struct PocketDuckerParams {
     pub enabled: bool,
     /// Center frequency of dynamic presence dip in backing track (default 2800 Hz).
     pub freq_hz: f32,
-    /// Maximum attenuation depth in dB (positive value, e.g. `2.5` = up to -2.5 dB cut).
+    /// Maximum attenuation depth in dB (positive value, e.g. `2.4` = up to -2.4 dB cut).
     pub depth_db: f32,
     pub threshold_db: f32,
+    /// When true, carve only the Mid (center) channel of the backing track so stereo Side
+    /// guitars/synths/pads stay 100% intact and wide (and cuts biquad CPU in half).
+    #[serde(default)]
+    pub mid_only: bool,
 }
 
 impl Default for PocketDuckerParams {
@@ -65,6 +69,7 @@ impl Default for PocketDuckerParams {
             freq_hz: 2800.0,
             depth_db: 2.4,
             threshold_db: -28.0,
+            mid_only: true,
         }
     }
 }
@@ -476,11 +481,15 @@ impl SidechainPocketDucker {
         backing_r: &mut f32,
         params: &PocketDuckerParams,
     ) {
-        if !params.enabled || params.depth_db <= 0.01 {
+        if !params.enabled || !params.depth_db.is_finite() || params.depth_db <= 0.01 {
             self.gr_db = 0.0;
             return;
         }
-        let sc = vocal_mono_sidechain.abs();
+        let sc = if vocal_mono_sidechain.is_finite() {
+            vocal_mono_sidechain.abs()
+        } else {
+            0.0
+        };
         let c = if sc > self.vocal_env {
             self.att_c
         } else {
@@ -488,26 +497,131 @@ impl SidechainPocketDucker {
         };
         self.vocal_env = sc + (self.vocal_env - sc) * c;
 
+        let thresh = if params.threshold_db.is_finite() {
+            params.threshold_db.clamp(-72.0, 0.0)
+        } else {
+            -28.0
+        };
+        let freq_hz = if params.freq_hz.is_finite() {
+            params.freq_hz.clamp(400.0, 8000.0)
+        } else {
+            2800.0
+        };
+        let depth = params.depth_db.clamp(0.0, 8.0);
         let sc_db = linear_to_db(self.vocal_env);
-        let drive = ((sc_db - params.threshold_db) / 16.0).clamp(0.0, 1.0);
-        let cut_db = -drive * params.depth_db.clamp(0.0, 8.0);
+        let drive = ((sc_db - thresh) / 16.0).clamp(0.0, 1.0);
+        let cut_db = -drive * depth;
         self.gr_db = cut_db;
 
         // Recompute peaking biquad every 32 samples (~0.66 ms @ 48 kHz) for negligible CPU cost & zero zipper.
         if self.update_countdown == 0 {
             self.update_countdown = 32;
             self.bell_l
-                .set_peaking(self.sample_rate, params.freq_hz as f64, 0.85, cut_db as f64);
-            self.bell_r.b0 = self.bell_l.b0;
-            self.bell_r.b1 = self.bell_l.b1;
-            self.bell_r.b2 = self.bell_l.b2;
-            self.bell_r.a1 = self.bell_l.a1;
-            self.bell_r.a2 = self.bell_l.a2;
+                .set_peaking(self.sample_rate, freq_hz as f64, 0.85, cut_db as f64);
+            if !params.mid_only {
+                self.bell_r.b0 = self.bell_l.b0;
+                self.bell_r.b1 = self.bell_l.b1;
+                self.bell_r.b2 = self.bell_l.b2;
+                self.bell_r.a1 = self.bell_l.a1;
+                self.bell_r.a2 = self.bell_l.a2;
+            }
         } else {
             self.update_countdown -= 1;
         }
 
-        *backing_l = self.bell_l.process(*backing_l as f64) as f32;
-        *backing_r = self.bell_r.process(*backing_r as f64) as f32;
+        if params.mid_only {
+            let bl = if backing_l.is_finite() { *backing_l as f64 } else { 0.0 };
+            let br = if backing_r.is_finite() { *backing_r as f64 } else { 0.0 };
+            let mid = 0.5 * (bl + br);
+            let side = 0.5 * (bl - br);
+            let mid_out = self.bell_l.process(mid);
+            *backing_l = (mid_out + side) as f32;
+            *backing_r = (mid_out - side) as f32;
+        } else {
+            *backing_l = self.bell_l.process(*backing_l as f64) as f32;
+            *backing_r = self.bell_r.process(*backing_r as f64) as f32;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mid_side_pocket_ducker_carves_center_and_preserves_stereo_side_bit_exact() {
+        let sr = 48_000u32;
+        let frames = 9_600usize; // 200 ms @ 48 kHz
+        let params = PocketDuckerParams {
+            enabled: true,
+            freq_hz: 2800.0,
+            depth_db: 4.5,
+            threshold_db: -32.0,
+            mid_only: true,
+        };
+
+        // 1) Pure stereo Side signal (L = +s, R = -s) must pass through untouched even under loud vocal sidechain.
+        let mut ducker_side = SidechainPocketDucker::new(sr);
+        let mut side_out_energy = 0.0_f64;
+        let mut side_in_energy = 0.0_f64;
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let s = 0.25 * (2.0 * std::f32::consts::PI * 2800.0 * t).sin();
+            let mut l = s;
+            let mut r = -s;
+            ducker_side.process_stereo(0.45, &mut l, &mut r, &params);
+            assert!((l - s).abs() < 1e-6 && (r - (-s)).abs() < 1e-6, "side signal was altered at frame {i}");
+            if i > frames / 2 {
+                side_in_energy += (s * s) as f64;
+                side_out_energy += (l * l) as f64;
+            }
+        }
+        assert!((side_out_energy - side_in_energy).abs() < 1e-6);
+
+        // 2) Pure Mid signal (L = +s, R = +s) at 2800 Hz must be attenuated cleanly.
+        let mut ducker_mid = SidechainPocketDucker::new(sr);
+        let mut mid_in_energy = 0.0_f64;
+        let mut mid_out_energy = 0.0_f64;
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let s = 0.25 * (2.0 * std::f32::consts::PI * 2800.0 * t).sin();
+            let mut l = s;
+            let mut r = s;
+            ducker_mid.process_stereo(0.45, &mut l, &mut r, &params);
+            if i > frames / 2 {
+                mid_in_energy += (s * s) as f64;
+                mid_out_energy += (l * l) as f64;
+            }
+        }
+        assert!(ducker_mid.gain_reduction_db() < -3.0, "expected strong Mid cut, got {} dB", ducker_mid.gain_reduction_db());
+        assert!(
+            mid_out_energy < mid_in_energy * 0.55,
+            "expected Mid attenuation >2.5 dB, ratio={}",
+            mid_out_energy / mid_in_energy
+        );
+    }
+
+    #[test]
+    fn red_team_pocket_ducker_sanitizes_nan_sidechain_and_params() {
+        let mut ducker = SidechainPocketDucker::new(48_000);
+        let bad = PocketDuckerParams {
+            enabled: true,
+            freq_hz: f32::NAN,
+            depth_db: f32::INFINITY,
+            threshold_db: f32::NEG_INFINITY,
+            mid_only: true,
+        };
+        let mut l = 0.2_f32;
+        let mut r = -0.1_f32;
+        ducker.process_stereo(f32::NAN, &mut l, &mut r, &bad);
+        assert!(l.is_finite() && r.is_finite());
+
+        let nan_depth = PocketDuckerParams {
+            depth_db: f32::NAN,
+            ..bad
+        };
+        ducker.process_stereo(0.5, &mut l, &mut r, &nan_depth);
+        assert_eq!(ducker.gain_reduction_db(), 0.0);
+        assert!(l.is_finite() && r.is_finite());
     }
 }

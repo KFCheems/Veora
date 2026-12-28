@@ -2433,6 +2433,10 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         Some(raw) => DelaySyncMode::parse_str(&raw)?,
         None => DelaySyncMode::FreeMs,
     };
+    let mid_side_pocket = !args.iter().any(|a| a == "--no-mid-side-pocket");
+    let pocket_depth_db = parse_arg(args, "--pocket-depth-db")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(2.4);
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2464,6 +2468,8 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         delay_time_ms,
         delay_feedback,
         delay_sync_mode,
+        mid_side_pocket,
+        pocket_depth_db,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2522,8 +2528,17 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let pocket_desc = if res.pocket_depth_db > 0.05 {
+            format!(
+                " / pocket {} -{:.1} dB",
+                if res.mid_side_pocket { "M/S" } else { "L/R" },
+                res.pocket_depth_db
+            )
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2536,6 +2551,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             tone_desc,
             align_desc,
             space_desc,
+            pocket_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant

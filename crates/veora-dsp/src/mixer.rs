@@ -1633,6 +1633,14 @@ fn default_space_delay_feedback() -> f32 {
     0.35
 }
 
+fn default_pocket_mid_only() -> bool {
+    true
+}
+
+fn default_pocket_depth_db() -> f32 {
+    2.4
+}
+
 /// Tempo-sync subdivision mode for the vocal ping-pong delay throw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -2065,6 +2073,12 @@ pub struct VocalBackingRemixRequest {
     /// Optional musical tempo-sync mode for ping-pong delay (`FreeMs` default; auto-detects BPM from backing track when enabled).
     #[serde(default)]
     pub delay_sync_mode: DelaySyncMode,
+    /// When true (default), carve backing vocal pocket on Mid channel only so stereo Side stays untouched.
+    #[serde(default = "default_pocket_mid_only")]
+    pub mid_side_pocket: bool,
+    /// Dynamic backing vocal-pocket carving depth in dB (`0.0..=6.0`, default `2.4`).
+    #[serde(default = "default_pocket_depth_db")]
+    pub pocket_depth_db: f32,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -2094,6 +2108,10 @@ pub struct VocalBackingRemixResult {
     pub timing_alignment: Option<PhraseAlignmentReport>,
     #[serde(default)]
     pub space_fx_report: Option<VocalSpaceFxReport>,
+    #[serde(default = "default_pocket_mid_only")]
+    pub mid_side_pocket: bool,
+    #[serde(default = "default_pocket_depth_db")]
+    pub pocket_depth_db: f32,
     pub qc: MasteringQcReport,
 }
 
@@ -2228,6 +2246,14 @@ pub fn remix_vocal_with_backing_file(
     };
     params.reverb.enabled = reverb_wet > 1e-4;
     params.reverb.mix = reverb_wet;
+    let pocket_depth_db = if req.pocket_depth_db.is_finite() {
+        req.pocket_depth_db.clamp(0.0, 6.0)
+    } else {
+        default_pocket_depth_db()
+    };
+    params.pocket_ducker.enabled = pocket_depth_db > 0.05;
+    params.pocket_ducker.depth_db = pocket_depth_db;
+    params.pocket_ducker.mid_only = req.mid_side_pocket;
 
     let expr_params = VocalExpressionParams {
         breath_control: req.breath_control,
@@ -2337,6 +2363,8 @@ pub fn remix_vocal_with_backing_file(
         spectral_match,
         timing_alignment,
         space_fx_report,
+        mid_side_pocket: req.mid_side_pocket,
+        pocket_depth_db,
         qc,
     })
 }
@@ -2814,6 +2842,8 @@ mod tests {
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
             delay_sync_mode: DelaySyncMode::FreeMs,
+            mid_side_pocket: true,
+            pocket_depth_db: 2.4,
         })
         .unwrap();
 
@@ -2876,6 +2906,8 @@ mod tests {
             delay_time_ms: f32::NEG_INFINITY,
             delay_feedback: f32::NAN,
             delay_sync_mode: DelaySyncMode::FreeMs,
+            mid_side_pocket: true,
+            pocket_depth_db: f32::NAN,
         })
         .unwrap();
 
@@ -2997,6 +3029,8 @@ mod tests {
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
             delay_sync_mode: DelaySyncMode::FreeMs,
+            mid_side_pocket: true,
+            pocket_depth_db: 2.4,
         })
         .unwrap();
 
@@ -3133,6 +3167,8 @@ mod tests {
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
             delay_sync_mode: DelaySyncMode::FreeMs,
+            mid_side_pocket: true,
+            pocket_depth_db: 2.4,
         })
         .unwrap();
 
@@ -3506,6 +3542,8 @@ mod tests {
             delay_time_ms: 260.0,
             delay_feedback: 0.35,
             delay_sync_mode: DelaySyncMode::DottedEighth,
+            mid_side_pocket: true,
+            pocket_depth_db: 2.4,
         })
         .unwrap();
 
