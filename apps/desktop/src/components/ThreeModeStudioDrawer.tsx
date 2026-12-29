@@ -4341,7 +4341,10 @@ export function ThreeModeStudioDrawer({
                             max={0.4}
                             step={0.02}
                             value={remixReverbWet}
-                            onChange={(e) => setRemixReverbWet(Number(e.target.value))}
+                            onChange={(e) => {
+                              setRemixReverbWet(Number(e.target.value));
+                              setRemixMixProfile("custom");
+                            }}
                             style={{ width: 58 }}
                           />
                         </label>
@@ -4425,7 +4428,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixBreathControl}
-                            onChange={(e) => setRemixBreathControl(Number(e.target.value))}
+                            onChange={(e) => { setRemixBreathControl(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 62 }}
                           />
                         </label>
@@ -4437,7 +4440,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixCompAmount}
-                            onChange={(e) => setRemixCompAmount(Number(e.target.value))}
+                            onChange={(e) => { setRemixCompAmount(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 56 }}
                           />
                         </label>
@@ -4449,7 +4452,7 @@ export function ThreeModeStudioDrawer({
                             max={6}
                             step={0.5}
                             value={remixPresenceDb}
-                            onChange={(e) => setRemixPresenceDb(Number(e.target.value))}
+                            onChange={(e) => { setRemixPresenceDb(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 54 }}
                           />
                         </label>
@@ -4461,7 +4464,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixPlosiveGuard}
-                            onChange={(e) => setRemixPlosiveGuard(Number(e.target.value))}
+                            onChange={(e) => { setRemixPlosiveGuard(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -4473,7 +4476,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixDeesserAmount}
-                            onChange={(e) => setRemixDeesserAmount(Number(e.target.value))}
+                            onChange={(e) => { setRemixDeesserAmount(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -4485,7 +4488,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixStereoDoubler}
-                            onChange={(e) => setRemixStereoDoubler(Number(e.target.value))}
+                            onChange={(e) => { setRemixStereoDoubler(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -4497,7 +4500,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixDelayThrow}
-                            onChange={(e) => setRemixDelayThrow(Number(e.target.value))}
+                            onChange={(e) => { setRemixDelayThrow(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -4507,11 +4510,12 @@ export function ThreeModeStudioDrawer({
                               className="veora-select"
                               style={{ fontSize: 10, padding: "2px 4px" }}
                               value={remixDelaySyncMode}
-                              onChange={(e) =>
+                              onChange={(e) => {
                                 setRemixDelaySyncMode(
                                   e.target.value as "free_ms" | "eighth" | "dotted_eighth" | "quarter"
-                                )
-                              }
+                                );
+                                setRemixMixProfile("custom");
+                              }}
                               title="自动检测伴奏 BPM 并锁定乒乓延迟节拍（或切换自由 ms 手调）"
                             >
                               <option value="dotted_eighth">BPM 附点1/8</option>
@@ -4528,7 +4532,7 @@ export function ThreeModeStudioDrawer({
                                   max={640}
                                   step={20}
                                   value={remixDelayMs}
-                                  onChange={(e) => setRemixDelayMs(Number(e.target.value))}
+                                  onChange={(e) => { setRemixDelayMs(Number(e.target.value)); setRemixMixProfile("custom"); }}
                                   style={{ width: 52 }}
                                 />
                               </label>
@@ -4539,7 +4543,7 @@ export function ThreeModeStudioDrawer({
                           <input
                             type="checkbox"
                             checked={remixMidSidePocket}
-                            onChange={(e) => setRemixMidSidePocket(e.target.checked)}
+                            onChange={(e) => { setRemixMidSidePocket(e.target.checked); setRemixMixProfile("custom"); }}
                           />
                           M/S 挖槽
                         </label>
@@ -4551,7 +4555,7 @@ export function ThreeModeStudioDrawer({
                             max={6}
                             step={0.2}
                             value={remixPocketDepthDb}
-                            onChange={(e) => setRemixPocketDepthDb(Number(e.target.value))}
+                            onChange={(e) => { setRemixPocketDepthDb(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -4563,7 +4567,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixVocalRider}
-                            onChange={(e) => setRemixVocalRider(Number(e.target.value))}
+                            onChange={(e) => { setRemixVocalRider(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -4575,7 +4579,7 @@ export function ThreeModeStudioDrawer({
                             max={1}
                             step={0.05}
                             value={remixVocalWarmth}
-                            onChange={(e) => setRemixVocalWarmth(Number(e.target.value))}
+                            onChange={(e) => { setRemixVocalWarmth(Number(e.target.value)); setRemixMixProfile("custom"); }}
                             style={{ width: 52 }}
                           />
                         </label>
@@ -5600,7 +5604,7 @@ export function ThreeModeStudioDrawer({
                       max={1}
                       step={0.05}
                       value={autoBreathControl}
-                      onChange={(e) => setAutoBreathControl(Number(e.target.value))}
+                      onChange={(e) => { setAutoBreathControl(Number(e.target.value)); setAutoMixProfile("custom"); }}
                       style={{ width: 58 }}
                     />
                   </label>
@@ -5612,7 +5616,7 @@ export function ThreeModeStudioDrawer({
                       max={1}
                       step={0.05}
                       value={autoCompAmount}
-                      onChange={(e) => setAutoCompAmount(Number(e.target.value))}
+                      onChange={(e) => { setAutoCompAmount(Number(e.target.value)); setAutoMixProfile("custom"); }}
                       style={{ width: 52 }}
                     />
                   </label>
@@ -5624,7 +5628,7 @@ export function ThreeModeStudioDrawer({
                       max={1}
                       step={0.05}
                       value={autoPlosiveGuard}
-                      onChange={(e) => setAutoPlosiveGuard(Number(e.target.value))}
+                      onChange={(e) => { setAutoPlosiveGuard(Number(e.target.value)); setAutoMixProfile("custom"); }}
                       style={{ width: 48 }}
                     />
                   </label>
@@ -5636,7 +5640,7 @@ export function ThreeModeStudioDrawer({
                       max={1}
                       step={0.05}
                       value={autoDeesserAmount}
-                      onChange={(e) => setAutoDeesserAmount(Number(e.target.value))}
+                      onChange={(e) => { setAutoDeesserAmount(Number(e.target.value)); setAutoMixProfile("custom"); }}
                       style={{ width: 48 }}
                     />
                   </label>
@@ -5644,7 +5648,24 @@ export function ThreeModeStudioDrawer({
                     风格预设
                     <select
                       value={autoMixProfile}
-                      onChange={(e) => setAutoMixProfile(e.target.value as StudioMixProfile)}
+                      onChange={(e) => {
+                        const p = e.target.value as StudioMixProfile;
+                        setAutoMixProfile(p);
+                        const exprRecipes: Record<Exclude<StudioMixProfile, "custom">, { breath: number; comp: number; plos: number; deess: number }> = {
+                          clean_studio: { breath: 0.30, comp: 0.35, plos: 0.45, deess: 0.35 },
+                          pop_radio: { breath: 0.50, comp: 0.60, plos: 0.55, deess: 0.45 },
+                          anime_jpop: { breath: 0.40, comp: 0.65, plos: 0.50, deess: 0.50 },
+                          ballad_intimate: { breath: 0.15, comp: 0.30, plos: 0.50, deess: 0.30 },
+                          rock_arena: { breath: 0.60, comp: 0.75, plos: 0.60, deess: 0.40 },
+                        };
+                        if (p !== "custom") {
+                          const r = exprRecipes[p];
+                          setAutoBreathControl(r.breath);
+                          setAutoCompAmount(r.comp);
+                          setAutoPlosiveGuard(r.plos);
+                          setAutoDeesserAmount(r.deess);
+                        }
+                      }}
                       style={{ fontSize: 10.5, padding: "2px 4px" }}
                     >
                       <option value="custom">手动</option>

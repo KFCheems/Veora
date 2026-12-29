@@ -1457,6 +1457,11 @@ export interface AutonomousCoverOutcome {
   converted_vocal_path: string | null;
   harmony_stem_path?: string | null;
   harmony_report?: StudioHarmonyReport | null;
+  expression_report?: VocalExpressionReport | null;
+  mix_profile?: StudioMixProfile;
+  vocal_rider_report?: VocalRiderReport | null;
+  vocal_warmth_report?: VocalWarmthReport | null;
+  space_fx_report?: VocalSpaceFxReport | null;
   master_mix_path: string | null;
   master_qc?: MasteringQcReport | null;
   qc_report: VocalQualityReport | null;

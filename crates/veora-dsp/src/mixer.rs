@@ -2050,16 +2050,16 @@ pub fn apply_auto_vocal_rider_in_place(
     }
 
     let sr = vocal.sample_rate.max(8_000) as f32;
-    let win = ((sr * 0.150).round() as usize).clamp(64, 16_384).min(n_frames);
-    let hop = ((sr * 0.020).round() as usize).clamp(32, win);
+    let win = ((sr * 0.150).round() as usize).clamp(64, 16_384).min(n_frames).max(1);
+    let hop = ((sr * 0.020).round() as usize).clamp(1, win);
     let num_hops = n_frames.div_ceil(hop);
 
     let v_ch = vocal.num_channels();
     let b_ch = backing.num_channels();
 
     let mut frame_metrics: Vec<(f32, f32, bool)> = Vec::with_capacity(num_hops);
-    let mut voiced_diffs: Vec<f32> = Vec::new();
-    let mut voiced_backing_dbs: Vec<f32> = Vec::new();
+    let mut voiced_diffs: Vec<f32> = Vec::with_capacity(num_hops / 2);
+    let mut voiced_backing_dbs: Vec<f32> = Vec::with_capacity(num_hops / 2);
     let mut voiced_count: usize = 0;
 
     for h in 0..num_hops {
@@ -2103,6 +2103,13 @@ pub fn apply_auto_vocal_rider_in_place(
     }
 
     if voiced_count == 0 || voiced_diffs.is_empty() {
+        for ch_buf in &mut vocal.channels {
+            for sample in ch_buf.iter_mut() {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
+            }
+        }
         return VocalRiderReport {
             strength,
             target_offset_db: 0.0,
@@ -2155,7 +2162,7 @@ pub fn apply_auto_vocal_rider_in_place(
 
         let next_gain_lin = db_to_linear(smoothed_db);
         let start = h * hop;
-        let end = (start + hop).min(vocal.num_frames());
+        let end = (start + hop).min(n_frames);
         let span = (end - start).max(1) as f32;
 
         for ch_buf in &mut vocal.channels {
@@ -2170,10 +2177,20 @@ pub fn apply_auto_vocal_rider_in_place(
         prev_gain_lin = next_gain_lin;
     }
 
-    // If vocal is longer than backing, gently sanitize/keep tail at unity.
+    // If vocal is longer than backing, smoothly ramp gain back to unity to prevent clicks
+    // and sanitize any non-finite tail samples.
     if vocal.num_frames() > n_frames {
+        let tail_len = vocal.num_frames() - n_frames;
+        let fade_len = hop.min(tail_len).max(1);
+        let fade_span = fade_len as f32;
         for ch_buf in &mut vocal.channels {
-            for sample in &mut ch_buf[n_frames..] {
+            for (i, sample) in ch_buf[n_frames..n_frames + fade_len].iter_mut().enumerate() {
+                let s = if sample.is_finite() { *sample } else { 0.0 };
+                let t = (i + 1) as f32 / fade_span;
+                let g = prev_gain_lin + (1.0 - prev_gain_lin) * t;
+                *sample = s * g;
+            }
+            for sample in &mut ch_buf[n_frames + fade_len..] {
                 if !sample.is_finite() {
                     *sample = 0.0;
                 }
@@ -2329,15 +2346,18 @@ pub fn apply_vocal_warmth_exciter_in_place(
     } else {
         1.0
     };
-    let auto_makeup_db = (20.0 * makeup_lin.log10()) as f32;
-    if auto_makeup_db.abs() > 0.05 {
+    let raw_makeup_db = (20.0 * makeup_lin.log10()) as f32;
+    let auto_makeup_db = if raw_makeup_db.abs() > 0.05 {
         let g = makeup_lin as f32;
         for ch_buf in &mut vocal.channels {
             for sample in ch_buf.iter_mut() {
-                *sample *= g;
+                *sample = (*sample * g).clamp(-1.5, 1.5);
             }
         }
-    }
+        raw_makeup_db
+    } else {
+        0.0
+    };
 
     VocalWarmthReport {
         warmth,
@@ -4413,5 +4433,66 @@ mod tests {
         assert!((res.pocket_depth_db - 3.0).abs() < 1e-4);
         assert!(res.qc.compliant);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn red_team_vocal_rider_and_warmth_boundary_safety() {
+        // 1. Tiny buffer (< 32 frames) must not panic in hop clamping.
+        let mut tiny_v = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.25_f32; 12], vec![0.25_f32; 12]],
+        };
+        let tiny_b = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.20_f32; 12], vec![0.20_f32; 12]],
+        };
+        let tiny_rep = apply_auto_vocal_rider_in_place(&mut tiny_v, &tiny_b, 0.8);
+        assert!(tiny_rep.strength > 0.0);
+        assert!(tiny_v.channels.iter().flatten().all(|s| s.is_finite()));
+
+        // 2. Unvoiced / silent vocal with NaN/Inf spikes must still be sanitized on early return.
+        let mut nan_v = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.0_f32; 2048]],
+        };
+        nan_v.channels[0][100] = f32::NAN;
+        nan_v.channels[0][500] = f32::INFINITY;
+        let quiet_b = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.0_f32; 2048]],
+        };
+        let _ = apply_auto_vocal_rider_in_place(&mut nan_v, &quiet_b, 0.7);
+        assert!(nan_v.channels[0].iter().all(|s| s.is_finite()));
+
+        // 3. Vocal longer than backing must sanitize tail and smoothly ramp to unity.
+        let sr = 48_000usize;
+        let mut long_v = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![
+                (0..sr * 2)
+                    .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin())
+                    .collect(),
+            ],
+        };
+        long_v.channels[0][sr + 1000] = f32::NEG_INFINITY;
+        let short_b = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![
+                (0..sr)
+                    .map(|i| 0.20 * (2.0 * std::f32::consts::PI * 110.0 * i as f32 / sr as f32).sin())
+                    .collect(),
+            ],
+        };
+        let _ = apply_auto_vocal_rider_in_place(&mut long_v, &short_b, 0.8);
+        assert!(long_v.channels[0].iter().all(|s| s.is_finite()));
+
+        // 4. Warmth exciter post-makeup samples stay strictly within [-1.5, 1.5].
+        let mut hot_v = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![1.45_f32; 4096]],
+        };
+        let wrep = apply_vocal_warmth_exciter_in_place(&mut hot_v, 1.0);
+        assert!(wrep.warmth > 0.99);
+        assert!(hot_v.channels[0].iter().all(|&s| s.is_finite() && (-1.5..=1.5).contains(&s)));
     }
 }
