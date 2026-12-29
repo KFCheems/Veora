@@ -2593,6 +2593,284 @@ pub fn apply_vocal_intonation_tuner_in_place(
     }
 }
 
+/// Recommend a natural vocal-tract formant compensation shift (in semitones, clamped to
+/// `-2.5..=+2.5`) for cross-gender or wide-interval pitch transposition (`|transpose| >= 5`).
+///
+/// Small transpositions (`|transpose| < 5`) return `0.0` to avoid unrequested coloration;
+/// wide upward shifts (`+12 st`) receive negative formant compensation (`-1.92 st`) to eliminate
+/// chipmunk shrillness, while wide downward shifts (`-12 st`) receive positive formant lift
+/// (`+1.92 st`) to eliminate muffled/giant boominess.
+pub fn recommend_formant_shift_semitones(transpose_semitones: f32) -> f32 {
+    if !transpose_semitones.is_finite() {
+        return 0.0;
+    }
+    let abs_t = transpose_semitones.abs();
+    if abs_t < 5.0 {
+        return 0.0;
+    }
+    let excess = (abs_t - 4.0).min(12.0);
+    let mag = (excess * 0.24).clamp(0.0, 2.5);
+    if transpose_semitones > 0.0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// Studio real-cepstrum vocal formant & register protection telemetry returned by
+/// [`apply_vocal_formant_shift_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalFormantReport {
+    /// Applied vocal-tract formant shift in semitones (`-4.0..=+4.0`).
+    pub formant_shift_semitones: f32,
+    /// Whether the shift was auto-recommended from a wide pitch transposition (`|Δst| >= 5`).
+    pub auto_recommended: bool,
+    /// Source pitch transposition in semitones used for auto-recommendation (`0.0` if manual).
+    pub source_transpose_semitones: f32,
+    /// Number of active STFT vocal frames whose spectral envelope was reshaped.
+    pub warped_frames: usize,
+    /// Mean absolute spectral-envelope reshaping depth across 300 Hz–5 kHz formant region (dB).
+    pub avg_envelope_delta_db: f32,
+    /// RMS-neutral auto-makeup gain applied after formant warping (dB).
+    pub auto_makeup_db: f32,
+}
+
+/// Pure-Rust, O(1)-memory streaming zero-phase real-cepstrum vocal formant shifter.
+///
+/// Extracts the smooth vocal-tract spectral envelope via a 2048-pt STFT (75% Hann OLA) and a
+/// raised-cosine low-time cepstral lifter (~1.5 ms quefrency), warps the formant envelope by
+/// `2^(formant_shift_semitones / 12)` across `80 Hz–10.5 kHz` with smooth band tapers and a
+/// `±12 dB` safety clamp, and applies the zero-phase envelope ratio back to the complex spectrum
+/// so F0 pitch harmonics, natural vibrato, and phase coherence remain bit-accurate.
+/// `|formant_shift_semitones| < 0.05` performs a zero-allocation bit-exact bypass.
+pub fn apply_vocal_formant_shift_in_place(
+    vocal: &mut AudioBuffer,
+    formant_shift_semitones: f32,
+    auto_recommended: bool,
+    source_transpose_semitones: f32,
+) -> VocalFormantReport {
+    let shift_st = if formant_shift_semitones.is_finite() {
+        formant_shift_semitones.clamp(-4.0, 4.0)
+    } else {
+        0.0
+    };
+    let src_t = if source_transpose_semitones.is_finite() {
+        source_transpose_semitones
+    } else {
+        0.0
+    };
+    let frames = vocal.num_frames();
+    if shift_st.abs() < 0.05 || frames == 0 || vocal.num_channels() == 0 {
+        return VocalFormantReport {
+            formant_shift_semitones: 0.0,
+            auto_recommended: false,
+            source_transpose_semitones: src_t,
+            warped_frames: 0,
+            avg_envelope_delta_db: 0.0,
+            auto_makeup_db: 0.0,
+        };
+    }
+
+    const FFT_SIZE: usize = 2048;
+    const HOP: usize = FFT_SIZE / 4; // 512 samples (75% Hann OLA -> exact COLA sum = 1.5)
+    const HALF: usize = FFT_SIZE / 2 + 1;
+    const OLA_NORM: f32 = 1.5;
+
+    let sr = vocal.sample_rate.max(8_000) as f32;
+    let alpha = 2.0_f32.powf(shift_st / 12.0);
+    let bin_hz = sr / FFT_SIZE as f32;
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(FFT_SIZE);
+    let ifft = planner.plan_fft_inverse(FFT_SIZE);
+
+    let hann: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos()))
+        .collect();
+
+    // Raised-cosine low-time cepstral lifter (~1.5 ms quefrency) separating vocal tract from F0.
+    let q_cut = ((sr * 0.0015).round() as usize).clamp(16, 128);
+    let q_taper = 8usize;
+    let mut lifter = vec![0.0_f32; FFT_SIZE];
+    lifter[0] = 1.0 / FFT_SIZE as f32;
+    for q in 1..FFT_SIZE / 2 {
+        let w = if q + q_taper <= q_cut {
+            1.0
+        } else if q >= q_cut + q_taper {
+            0.0
+        } else {
+            let t = (q + q_taper - q_cut) as f32 / (2 * q_taper) as f32;
+            0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+        };
+        let scaled = w / FFT_SIZE as f32;
+        lifter[q] = scaled;
+        lifter[FFT_SIZE - q] = scaled;
+    }
+
+    // Smooth formant-band taper: 80..220 Hz fade-in, 220..6500 Hz full, 6500..10500 Hz fade-out.
+    let band_w: Vec<f32> = (0..HALF)
+        .map(|k| {
+            let f = k as f32 * bin_hz;
+            if f <= 80.0 || f >= 10_500.0 {
+                0.0
+            } else if f < 220.0 {
+                (f - 80.0) / 140.0
+            } else if f > 6_500.0 {
+                (10_500.0 - f) / 4_000.0
+            } else {
+                1.0
+            }
+        })
+        .collect();
+
+    let stat_lo_bin = ((300.0 / bin_hz).ceil() as usize).clamp(1, HALF - 1);
+    let stat_hi_bin = ((5_000.0 / bin_hz).floor() as usize).clamp(stat_lo_bin, HALF - 1);
+
+    let mut dry_sum_sq = 0.0_f64;
+    let mut out_sum_sq = 0.0_f64;
+    let mut warped_frames: usize = 0;
+    let mut sum_env_delta_db = 0.0_f64;
+
+    let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
+    let mut cep_buf = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
+    let mut env = vec![0.0_f32; HALF];
+    let mut in_ring = vec![0.0_f32; FFT_SIZE];
+    let mut ola_acc = vec![0.0_f32; FFT_SIZE];
+
+    let total_hops = frames.div_ceil(HOP) + 3;
+    let inv_fft = 1.0 / FFT_SIZE as f32;
+    let ln_to_db = 20.0 / std::f32::consts::LN_10;
+
+    for ch_buf in &mut vocal.channels {
+        in_ring.fill(0.0);
+        ola_acc.fill(0.0);
+        let mut read_cursor: usize = 0;
+
+        for h in 0..total_hops {
+            // Shift sliding unmodified input window left by HOP and load next HOP samples.
+            in_ring.copy_within(HOP..FFT_SIZE, 0);
+            for slot in &mut in_ring[FFT_SIZE - HOP..FFT_SIZE] {
+                if read_cursor < frames {
+                    let raw = ch_buf[read_cursor];
+                    let s = if raw.is_finite() { raw } else { 0.0 };
+                    dry_sum_sq += (s as f64) * (s as f64);
+                    *slot = s;
+                    read_cursor += 1;
+                } else {
+                    *slot = 0.0;
+                }
+            }
+
+            // Compute frame energy to skip pure silence frames.
+            let mut frame_sq = 0.0_f32;
+            for i in 0..FFT_SIZE {
+                let ws = in_ring[i] * hann[i];
+                frame_sq += ws * ws;
+                fft_buf[i] = Complex::new(ws, 0.0);
+            }
+
+            if frame_sq > 1.0e-9 {
+                fft.process(&mut fft_buf);
+
+                for k in 0..FFT_SIZE {
+                    cep_buf[k] = Complex::new((fft_buf[k].norm() + 1.0e-7_f32).ln(), 0.0);
+                }
+                ifft.process(&mut cep_buf);
+                for q in 0..FFT_SIZE {
+                    cep_buf[q] *= lifter[q];
+                }
+                fft.process(&mut cep_buf);
+                for k in 0..HALF {
+                    env[k] = cep_buf[k].re;
+                }
+
+                let mut frame_delta_db = 0.0_f64;
+                let mut stat_bins = 0usize;
+                for k in 1..HALF - 1 {
+                    let bw = band_w[k];
+                    if bw <= 0.0 {
+                        continue;
+                    }
+                    let src_k = (k as f32 / alpha).clamp(0.0, (HALF - 1) as f32);
+                    let k0 = src_k.floor() as usize;
+                    let k1 = (k0 + 1).min(HALF - 1);
+                    let frac = src_k - k0 as f32;
+                    let env_warped = env[k0] + (env[k1] - env[k0]) * frac;
+                    let delta_ln = ((env_warped - env[k]) * bw).clamp(-1.38, 1.38);
+                    if k >= stat_lo_bin && k <= stat_hi_bin {
+                        frame_delta_db += (delta_ln.abs() * ln_to_db) as f64;
+                        stat_bins += 1;
+                    }
+                    let gain = delta_ln.exp();
+                    fft_buf[k] *= gain;
+                    fft_buf[FFT_SIZE - k] *= gain;
+                }
+                if stat_bins > 0 {
+                    warped_frames += 1;
+                    sum_env_delta_db += frame_delta_db / stat_bins as f64;
+                }
+
+                ifft.process(&mut fft_buf);
+                for i in 0..FFT_SIZE {
+                    ola_acc[i] += fft_buf[i].re * inv_fft * hann[i];
+                }
+            } else {
+                // Silent frame: pass through windowed samples directly.
+                for i in 0..FFT_SIZE {
+                    ola_acc[i] += in_ring[i] * hann[i] * hann[i];
+                }
+            }
+
+            // Once 3 pre-roll hops have accumulated, emit completed HOP samples in-place.
+            if h >= 3 {
+                let out_start = (h - 3) * HOP;
+                let out_end = (out_start + HOP).min(frames);
+                for i in 0..(out_end - out_start) {
+                    let y = (ola_acc[i] / OLA_NORM).clamp(-1.5, 1.5);
+                    out_sum_sq += (y as f64) * (y as f64);
+                    ch_buf[out_start + i] = y;
+                }
+            }
+            ola_acc.copy_within(HOP..FFT_SIZE, 0);
+            ola_acc[FFT_SIZE - HOP..FFT_SIZE].fill(0.0);
+        }
+    }
+
+    let n_total = (frames * vocal.num_channels()).max(1) as f64;
+    let dry_rms = (dry_sum_sq / n_total).sqrt();
+    let out_rms = (out_sum_sq / n_total).sqrt();
+    let makeup_lin = if dry_rms > 1.0e-5 && out_rms > 1.0e-5 {
+        (dry_rms / out_rms).clamp(0.70, 1.45)
+    } else {
+        1.0
+    };
+    let raw_makeup_db = (20.0 * makeup_lin.log10()) as f32;
+    let auto_makeup_db = if raw_makeup_db.abs() > 0.05 {
+        let g = makeup_lin as f32;
+        for ch_buf in &mut vocal.channels {
+            for sample in ch_buf.iter_mut() {
+                *sample = (*sample * g).clamp(-1.5, 1.5);
+            }
+        }
+        raw_makeup_db
+    } else {
+        0.0
+    };
+
+    VocalFormantReport {
+        formant_shift_semitones: shift_st,
+        auto_recommended,
+        source_transpose_semitones: src_t,
+        warped_frames,
+        avg_envelope_delta_db: if warped_frames > 0 {
+            (sum_env_delta_db / warped_frames as f64) as f32
+        } else {
+            0.0
+        },
+        auto_makeup_db,
+    }
+}
+
 /// Curated one-click studio mixing archetype for Mode 1 Remix & Mode 3 Autonomous Cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2843,6 +3121,9 @@ pub struct VocalBackingRemixRequest {
     /// Vibrato-preserving studio vocal intonation & pitch-drift tuner strength (`0.0..=1.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_tuner: f32,
+    /// Zero-phase real-cepstrum vocal formant shift in semitones (`-4.0..=+4.0`, default `0.0` = Off).
+    #[serde(default)]
+    pub vocal_formant_shift: f32,
     /// Optional one-click studio mix archetype (`Custom` preserves explicit per-knob values).
     #[serde(default)]
     pub mix_profile: StudioMixProfile,
@@ -2885,6 +3166,8 @@ pub struct VocalBackingRemixResult {
     pub vocal_warmth_report: Option<VocalWarmthReport>,
     #[serde(default)]
     pub intonation_report: Option<VocalIntonationReport>,
+    #[serde(default)]
+    pub formant_report: Option<VocalFormantReport>,
     #[serde(default)]
     pub mix_profile: StudioMixProfile,
     pub qc: MasteringQcReport,
@@ -3063,6 +3346,24 @@ pub fn remix_vocal_with_backing_file(
         None
     };
 
+    // Optional zero-phase real-cepstrum vocal formant protection / register shaping
+    // on clean dry vocal before expression/harmony/warmth/space FX.
+    let vocal_formant_st = if req.vocal_formant_shift.is_finite() {
+        req.vocal_formant_shift.clamp(-4.0, 4.0)
+    } else {
+        0.0
+    };
+    let formant_report = if vocal_formant_st.abs() >= 0.05 {
+        Some(apply_vocal_formant_shift_in_place(
+            &mut vocal_stereo,
+            vocal_formant_st,
+            false,
+            0.0,
+        ))
+    } else {
+        None
+    };
+
     let expr_params = VocalExpressionParams {
         breath_control: eff_breath_control,
         comp_amount: eff_comp_amount,
@@ -3209,6 +3510,7 @@ pub fn remix_vocal_with_backing_file(
         vocal_rider_report,
         vocal_warmth_report,
         intonation_report,
+        formant_report,
         mix_profile: req.mix_profile,
         qc,
     })
@@ -3692,6 +3994,7 @@ mod tests {
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -3760,6 +4063,7 @@ mod tests {
             vocal_rider: f32::NAN,
             vocal_warmth: f32::INFINITY,
             vocal_tuner: f32::NAN,
+            vocal_formant_shift: f32::NAN,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -3887,6 +4191,7 @@ mod tests {
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -4029,6 +4334,7 @@ mod tests {
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -4408,6 +4714,7 @@ mod tests {
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -4682,6 +4989,7 @@ mod tests {
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::PopRadio,
         })
         .unwrap();
@@ -4839,5 +5147,82 @@ mod tests {
         v.channels[0][100] = f32::INFINITY;
         let _ = apply_vocal_intonation_tuner_in_place(&mut v, 0.7);
         assert!(v.channels[0].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn vocal_formant_auto_recommender_and_cepstral_warper_preserve_f0_and_reshape_envelope() {
+        // 1. Auto-recommender deadzone & cross-gender compensation direction
+        assert_eq!(recommend_formant_shift_semitones(0.0), 0.0);
+        assert_eq!(recommend_formant_shift_semitones(4.0), 0.0);
+        assert_eq!(recommend_formant_shift_semitones(-4.5), 0.0);
+        assert_eq!(recommend_formant_shift_semitones(f32::NAN), 0.0);
+        let up_comp = recommend_formant_shift_semitones(12.0);
+        let down_comp = recommend_formant_shift_semitones(-12.0);
+        assert!((-2.5..-1.5).contains(&up_comp), "expected negative chipmunk guard, got {up_comp}");
+        assert!(down_comp > 1.5 && down_comp <= 2.5, "expected positive muffled guard, got {down_comp}");
+        assert!((up_comp + down_comp).abs() < 1e-5);
+
+        // 2. Synthetic vowel harmonic stack (F0 = 220 Hz, formant resonance centered at 900 Hz)
+        let sr = 48_000usize;
+        let n = sr; // 1.0 s
+        let mut vowel = vec![0.0_f32; n];
+        for h in 1..=16 {
+            let f = 220.0 * h as f32;
+            let env = (-0.5 * ((f - 900.0) / 320.0).powi(2)).exp() + 0.08;
+            for (i, sample) in vowel.iter_mut().enumerate() {
+                *sample += 0.06 * env * (2.0 * std::f32::consts::PI * f * i as f32 / sr as f32).sin();
+            }
+        }
+        let rms_before: f32 = (vowel.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt() as f32;
+        let mut buf = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![vowel.clone(), vowel],
+        };
+        let rep = apply_vocal_formant_shift_in_place(&mut buf, 2.5, true, -12.0);
+        assert!((rep.formant_shift_semitones - 2.5).abs() < 1e-4);
+        assert!(rep.auto_recommended);
+        assert!(rep.warped_frames > 50);
+        assert!(rep.avg_envelope_delta_db > 0.3, "expected measurable envelope reshape, got {}", rep.avg_envelope_delta_db);
+        assert!(buf.channels.iter().flatten().all(|&s| s.is_finite() && (-1.5..=1.5).contains(&s)));
+
+        // Verify F0 pitch stays locked at 220 Hz (zero-phase formant warp does NOT shift pitch)
+        let track = extract_f0_yin_fft(&buf.channels[0], sr as u32, 960, 65.0, 1100.0);
+        let mut f0s: Vec<f32> = track
+            .f0_hz
+            .iter()
+            .zip(track.confidence.iter())
+            .filter(|(&f, &c)| f.is_finite() && f > 120.0 && c >= 0.4)
+            .map(|(&f, _)| f)
+            .collect();
+        assert!(!f0s.is_empty());
+        f0s.sort_by(|a, b| a.total_cmp(b));
+        let med_f0 = f0s[f0s.len() / 2];
+        assert!((med_f0 - 220.0).abs() < 4.0, "F0 must stay at 220 Hz, got {med_f0:.2}");
+
+        // Verify RMS stays near original via auto-makeup
+        let rms_after: f32 = (buf.channels[0].iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt() as f32;
+        let db_diff = 20.0 * (rms_after / rms_before.max(1e-6)).log10();
+        assert!(db_diff.abs() < 1.5, "expected RMS-neutral formant shift, got {db_diff:+.2} dB");
+    }
+
+    #[test]
+    fn vocal_formant_shift_bypass_is_bit_exact_and_nan_inf_safe() {
+        let orig: Vec<f32> = (0..4096).map(|i| ((i as f32) * 0.023).sin() * 0.3).collect();
+        let mut v = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![orig.clone()],
+        };
+        let r0 = apply_vocal_formant_shift_in_place(&mut v, 0.0, false, 0.0);
+        assert_eq!(r0.warped_frames, 0);
+        assert_eq!(v.channels[0], orig);
+
+        let r_nan = apply_vocal_formant_shift_in_place(&mut v, f32::NAN, false, f32::INFINITY);
+        assert_eq!(r_nan.warped_frames, 0);
+        assert_eq!(v.channels[0], orig);
+
+        v.channels[0][100] = f32::NAN;
+        v.channels[0][200] = f32::NEG_INFINITY;
+        let _ = apply_vocal_formant_shift_in_place(&mut v, -1.8, false, 0.0);
+        assert!(v.channels[0].iter().all(|&s| s.is_finite() && (-1.5..=1.5).contains(&s)));
     }
 }

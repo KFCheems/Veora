@@ -27,16 +27,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
     apply_auto_vocal_rider_in_place, apply_vocal_expression_in_place,
-    apply_vocal_intonation_tuner_in_place, apply_vocal_space_fx_in_place,
-    apply_vocal_warmth_exciter_in_place, configure_mix_rack_expression, decode_audio_file,
-    estimate_tempo_bpm, export_master_audio_file, export_wav, extract_f0_yin_fft,
-    generate_studio_harmony_stem, inspect_vocal_quality, normalize_master_lufs_true_peak,
+    apply_vocal_formant_shift_in_place, apply_vocal_intonation_tuner_in_place,
+    apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
+    configure_mix_rack_expression, decode_audio_file, estimate_tempo_bpm,
+    export_master_audio_file, export_wav, extract_f0_yin_fft, generate_studio_harmony_stem,
+    inspect_vocal_quality, normalize_master_lufs_true_peak, recommend_formant_shift_semitones,
     remix_vocal_with_backing_file, render_master_offline, resample_buffer, segment_vocal_phrases,
     separate_stems_dsp, AudioBuffer, CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset,
     MasterExportRequest, MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport,
     StudioMixProfile, VocalBackingRemixRequest, VocalExpressionParams, VocalExpressionReport,
-    VocalIntonationReport, VocalQualityReport, VocalRiderReport, VocalSpaceFxParams,
-    VocalSpaceFxReport, VocalWarmthReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    VocalFormantReport, VocalIntonationReport, VocalQualityReport, VocalRiderReport,
+    VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -1935,6 +1936,14 @@ pub struct AutonomousCoverRequest {
     /// Optional vibrato-preserving studio vocal intonation tuner strength (`0.0..=1.0`, default `0.0`).
     #[serde(default)]
     pub vocal_tuner: f32,
+    /// Optional explicit vocal formant shift in semitones (`-4.0..=4.0`, default `0.0`).
+    /// When `0.0` and `auto_formant_guard` is true, wide transposes (`|Δst| >= 5`) automatically
+    /// apply gentle opposite-sign cepstral formant protection to avoid chipmunk/muffled timbre.
+    #[serde(default)]
+    pub vocal_formant_shift: f32,
+    /// Enable automatic formant & register guard on wide transposes (`|Δst| >= 5`, default `true`).
+    #[serde(default = "default_true")]
+    pub auto_formant_guard: bool,
     /// Optional one-click studio mix archetype (`Custom` uses manual expression knobs;
     /// studio archetypes activate full vocal rider + 2x warmth + BPM-synced space FX + M/S pocket).
     #[serde(default)]
@@ -1972,6 +1981,8 @@ pub struct AutonomousCoverOutcome {
     pub vocal_warmth_report: Option<VocalWarmthReport>,
     #[serde(default)]
     pub intonation_report: Option<VocalIntonationReport>,
+    #[serde(default)]
+    pub formant_report: Option<VocalFormantReport>,
     #[serde(default)]
     pub space_fx_report: Option<VocalSpaceFxReport>,
     pub master_mix_path: Option<String>,
@@ -2568,6 +2579,7 @@ where
             vocal_rider_report: None,
             vocal_warmth_report: None,
             intonation_report: None,
+            formant_report: None,
             space_fx_report: None,
             master_mix_path: None,
             master_qc: None,
@@ -2691,6 +2703,7 @@ where
             vocal_rider_report: None,
             vocal_warmth_report: None,
             intonation_report: None,
+            formant_report: None,
             space_fx_report: None,
             master_mix_path: None,
             master_qc: None,
@@ -2844,6 +2857,29 @@ where
     } else {
         None
     };
+    let explicit_formant = if req.vocal_formant_shift.is_finite() {
+        req.vocal_formant_shift.clamp(-4.0, 4.0)
+    } else {
+        0.0
+    };
+    let (eff_formant_st, formant_auto_recommended) = if explicit_formant.abs() >= 0.05 {
+        (explicit_formant, false)
+    } else if req.auto_formant_guard {
+        let rec = recommend_formant_shift_semitones(effective_transpose as f32);
+        (rec, rec.abs() >= 0.05)
+    } else {
+        (0.0, false)
+    };
+    let formant_report = if eff_formant_st.abs() >= 0.05 {
+        Some(apply_vocal_formant_shift_in_place(
+            &mut conv_aligned,
+            eff_formant_st,
+            formant_auto_recommended,
+            effective_transpose as f32,
+        ))
+    } else {
+        None
+    };
     let mut mix_params = MixRackParams {
         harmony_gain_db,
         ..Default::default()
@@ -2969,12 +3005,23 @@ where
         .as_ref()
         .map(|h| format!(", harmony={} ({}, {:+.1} dB)", h.mode.label(), h.detected_scale, h.harmony_gain_db))
         .unwrap_or_default();
+    let formant_note = formant_report
+        .as_ref()
+        .map(|f| {
+            format!(
+                ", formant={:+.1} st{}",
+                f.formant_shift_semitones,
+                if f.auto_recommended { " [auto]" } else { "" }
+            )
+        })
+        .unwrap_or_default();
     let mix_detail = format!(
-        "exported 24-bit/48kHz master ({:.1} LUFS / {:.2} dBTP, BS.1770-4 {}{}) -> {}",
+        "exported 24-bit/48kHz master ({:.1} LUFS / {:.2} dBTP, BS.1770-4 {}{}{}) -> {}",
         master_qc.after_lufs,
         master_qc.after_true_peak_dbtp,
         if master_qc.compliant { "OK" } else { "WARN" },
         harmony_note,
+        formant_note,
         master_path.display()
     );
     let mix_ms = t_mix.elapsed().as_millis() as u64;
@@ -3001,6 +3048,7 @@ where
         vocal_rider_report,
         vocal_warmth_report,
         intonation_report,
+        formant_report,
         space_fx_report,
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         master_qc: Some(master_qc),
@@ -3275,6 +3323,8 @@ where
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             pre_dereverb: req.pre_dereverb,
         };
@@ -4078,6 +4128,7 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 vocal_rider: 0.0,
                 vocal_warmth: 0.0,
                 vocal_tuner: 0.0,
+                vocal_formant_shift: 0.0,
                 mix_profile: StudioMixProfile::Custom,
             })?;
             (Some(remix.output_path), Some(remix.qc))
@@ -4252,6 +4303,8 @@ where
         plosive_guard: 0.0,
         deesser_amount: 0.35,
         vocal_tuner: 0.0,
+        vocal_formant_shift: 0.0,
+        auto_formant_guard: true,
         mix_profile: StudioMixProfile::Custom,
     };
     let cover_a = execute_autonomous_cover_with_progress(&cover_a_req, data_dir, |ev| {
@@ -4304,6 +4357,8 @@ where
         plosive_guard: 0.0,
         deesser_amount: 0.35,
         vocal_tuner: 0.0,
+        vocal_formant_shift: 0.0,
+        auto_formant_guard: true,
         mix_profile: StudioMixProfile::Custom,
     };
     let cover_b = execute_autonomous_cover_with_progress(&cover_b_req, data_dir, |ev| {
@@ -4709,6 +4764,8 @@ mod tests {
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -4755,6 +4812,8 @@ mod tests {
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -4823,6 +4882,8 @@ mod tests {
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -4895,6 +4956,8 @@ mod tests {
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -5032,6 +5095,8 @@ mod tests {
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -5270,6 +5335,8 @@ exit /b 0\r\n",
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             },
             &data_dir,
@@ -5474,6 +5541,8 @@ exit /b 0\r\n",
             plosive_guard: 0.0,
             deesser_amount: 0.35,
             vocal_tuner: 0.0,
+            vocal_formant_shift: 0.0,
+            auto_formant_guard: true,
             mix_profile: StudioMixProfile::Custom,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,

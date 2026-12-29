@@ -187,6 +187,7 @@ export function ThreeModeStudioDrawer({
   const [remixVocalRider, setRemixVocalRider] = useState(0);
   const [remixVocalWarmth, setRemixVocalWarmth] = useState(0);
   const [remixVocalTuner, setRemixVocalTuner] = useState(0);
+  const [remixVocalFormant, setRemixVocalFormant] = useState(0);
   const [remixMixProfile, setRemixMixProfile] = useState<StudioMixProfile>("custom");
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
@@ -1856,6 +1857,7 @@ export function ThreeModeStudioDrawer({
           vocal_rider: remixVocalRider,
           vocal_warmth: remixVocalWarmth,
           vocal_tuner: remixVocalTuner,
+          vocal_formant_shift: remixVocalFormant,
           mix_profile: remixMixProfile,
         },
       });
@@ -4598,6 +4600,18 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 52 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="零相位实倒谱共振峰保护 (-4.0..+4.0 st)：不改变基频音高，重塑声道包络，消除跨性别/大跨度移调花栗鼠或闷糊感">
+                          共振峰 <span className="mono">{remixVocalFormant >= 0 ? `+${remixVocalFormant.toFixed(1)}` : remixVocalFormant.toFixed(1)}st</span>
+                          <input
+                            type="range"
+                            min={-4}
+                            max={4}
+                            step={0.2}
+                            value={remixVocalFormant}
+                            onChange={(e) => setRemixVocalFormant(Number(e.target.value))}
+                            style={{ width: 52 }}
+                          />
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4649,6 +4663,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.vocal_rider_report ? ` · 推子骑乘 ${Math.round(remixResult.vocal_rider_report.strength * 100)}% (${remixResult.vocal_rider_report.max_boost_db >= 0 ? "+" : ""}${remixResult.vocal_rider_report.max_boost_db.toFixed(1)}/${remixResult.vocal_rider_report.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.vocal_warmth_report ? ` · 模拟暖声 ${Math.round(remixResult.vocal_warmth_report.warmth * 100)}% (谐波 ${remixResult.vocal_warmth_report.harmonic_level_db.toFixed(1)} dB)` : ""}
                             {remixResult.intonation_report ? ` · 音准 ${Math.round(remixResult.intonation_report.strength * 100)}% (${remixResult.intonation_report.detected_scale}, ${Math.round(remixResult.intonation_report.in_tune_before_pct)}%→${Math.round(remixResult.intonation_report.in_tune_after_pct)}%)` : ""}
+                            {remixResult.formant_report ? ` · 共振峰 ${remixResult.formant_report.formant_shift_semitones >= 0 ? "+" : ""}${remixResult.formant_report.formant_shift_semitones.toFixed(1)}st` : ""}
                             {remixResult.mix_profile && remixResult.mix_profile !== "custom" ? ` · 风格 ${remixResult.mix_profile}` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
