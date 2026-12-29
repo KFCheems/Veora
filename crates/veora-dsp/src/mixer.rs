@@ -2367,6 +2367,232 @@ pub fn apply_vocal_warmth_exciter_in_place(
     }
 }
 
+/// Studio vibrato-preserving vocal intonation & pitch-drift tuner telemetry returned by
+/// [`apply_vocal_intonation_tuner_in_place`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalIntonationReport {
+    /// Applied intonation correction strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Detected musical key/scale label (e.g. `"A Minor"`, or `"Chromatic"` when low confidence).
+    pub detected_scale: String,
+    /// Krumhansl-Schmuckler key-detection confidence (`0.0..=1.0`).
+    pub scale_confidence: f32,
+    /// Whether scale-aware snapping was active (`false` falls back to chromatic semitone snap).
+    pub used_scale_snap: bool,
+    /// Number of active voiced 20 ms analysis frames.
+    pub voiced_frames: usize,
+    /// Number of voiced frames receiving pitch-drift correction beyond the ±8-cent deadzone.
+    pub corrected_frames: usize,
+    /// Percentage of voiced frames within ±15 cents of target pitch before tuning (`0.0..=100.0`).
+    pub in_tune_before_pct: f32,
+    /// Percentage of voiced frames within ±15 cents of target pitch after tuning (`0.0..=100.0`).
+    pub in_tune_after_pct: f32,
+    /// Mean absolute pitch correction applied across corrected frames (cents).
+    pub mean_abs_correction_cents: f32,
+    /// Peak absolute pitch correction applied (cents).
+    pub max_abs_correction_cents: f32,
+}
+
+/// Pure-Rust studio vibrato-preserving vocal intonation & pitch-drift corrector operating in-place.
+///
+/// Tracks per-frame F0 via 20 ms-hop YIN-FFT, detects the song's musical key via Krumhansl-Schmuckler
+/// correlation (falling back to chromatic semitone snapping when confidence < 0.18), separates each
+/// note's slow pitch center (~180 ms same-note window) from natural 4–7 Hz singing vibrato so vibrato
+/// rides untouched, ignores already in-tune frames inside a ±8-cent deadzone, clamps studio drift
+/// correction to ±55 cents with 40 ms retune smoothing, and applies in-place Hermite dual-grain pitch
+/// shifting (`LivePitchShifter`) while leaving unvoiced consonants and breaths untouched.
+/// `strength < 1e-3` performs a zero-allocation bit-exact bypass.
+pub fn apply_vocal_intonation_tuner_in_place(
+    vocal: &mut AudioBuffer,
+    strength: f32,
+) -> VocalIntonationReport {
+    let strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let frames = vocal.num_frames();
+    if strength < 1e-3 || frames == 0 || vocal.num_channels() == 0 {
+        return VocalIntonationReport {
+            strength: 0.0,
+            detected_scale: "Bypass".to_string(),
+            scale_confidence: 0.0,
+            used_scale_snap: false,
+            voiced_frames: 0,
+            corrected_frames: 0,
+            in_tune_before_pct: 100.0,
+            in_tune_after_pct: 100.0,
+            mean_abs_correction_cents: 0.0,
+            max_abs_correction_cents: 0.0,
+        };
+    }
+
+    let sr = vocal.sample_rate.max(8_000);
+    let mut mono = vec![0.0_f32; frames];
+    if vocal.num_channels() >= 2 {
+        let l = &vocal.channels[0];
+        let r = &vocal.channels[1];
+        for i in 0..frames {
+            let s = 0.5 * (l[i] + r[i]);
+            mono[i] = if s.is_finite() { s } else { 0.0 };
+        }
+    } else {
+        for (dst, &s) in mono.iter_mut().zip(vocal.channels[0].iter()) {
+            *dst = if s.is_finite() { s } else { 0.0 };
+        }
+    }
+
+    let hop = ((sr as f32 * 0.020).round() as usize).clamp(160, 1024);
+    let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
+    drop(mono);
+
+    let scale = detect_musical_scale(&track.f0_hz);
+    let used_scale_snap = scale.confidence >= 0.18;
+    let detected_scale = if used_scale_snap {
+        scale.label.clone()
+    } else {
+        "Chromatic".to_string()
+    };
+
+    let n_hops = track.f0_hz.len();
+    let mut midi_frames: Vec<Option<f32>> = Vec::with_capacity(n_hops);
+    let mut voiced_frames: usize = 0;
+    for (&f0, &conf) in track.f0_hz.iter().zip(track.confidence.iter()) {
+        if f0.is_finite() && f0 > 55.0 && f0 < 1500.0 && conf >= 0.35 {
+            midi_frames.push(Some(69.0 + 12.0 * (f0 / 440.0).log2()));
+            voiced_frames += 1;
+        } else {
+            midi_frames.push(None);
+        }
+    }
+    drop(track);
+
+    if voiced_frames == 0 {
+        for ch_buf in &mut vocal.channels {
+            for sample in ch_buf.iter_mut() {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
+            }
+        }
+        return VocalIntonationReport {
+            strength,
+            detected_scale,
+            scale_confidence: scale.confidence,
+            used_scale_snap,
+            voiced_frames: 0,
+            corrected_frames: 0,
+            in_tune_before_pct: 100.0,
+            in_tune_after_pct: 100.0,
+            mean_abs_correction_cents: 0.0,
+            max_abs_correction_cents: 0.0,
+        };
+    }
+
+    let dt = hop as f32 / sr as f32;
+    let alpha_retune = 1.0 - (-dt / 0.040).exp();
+    let mut smoothed_semi = 0.0_f32;
+    let mut frame_ratios: Vec<f32> = Vec::with_capacity(n_hops);
+    let mut corrected_frames: usize = 0;
+    let mut in_tune_before: usize = 0;
+    let mut in_tune_after: usize = 0;
+    let mut sum_abs_corr_cents: f64 = 0.0;
+    let mut max_abs_corr_cents: f32 = 0.0;
+
+    for i in 0..n_hops {
+        if let Some(m_i) = midi_frames[i] {
+            // Vibrato-preserving note-center estimate: average nearby voiced frames belonging
+            // to the same note (±1.2 semitones) over ~180 ms (~1 full vibrato cycle).
+            let lo = i.saturating_sub(4);
+            let hi = (i + 4).min(n_hops - 1);
+            let mut sum_m = 0.0_f64;
+            let mut cnt_m = 0usize;
+            for &opt_m in &midi_frames[lo..=hi] {
+                if let Some(m_j) = opt_m {
+                    if (m_j - m_i).abs() <= 1.2 {
+                        sum_m += m_j as f64;
+                        cnt_m += 1;
+                    }
+                }
+            }
+            let center_midi = if cnt_m > 0 {
+                (sum_m / cnt_m as f64) as f32
+            } else {
+                m_i
+            };
+            let target_midi = if used_scale_snap {
+                scale.nearest_scale_midi(center_midi)
+            } else {
+                center_midi.round()
+            };
+            let drift_semi = target_midi - center_midi;
+            if drift_semi.abs() * 100.0 <= 15.0 {
+                in_tune_before += 1;
+            }
+            let desired_semi = if drift_semi.abs() <= 0.08 {
+                0.0
+            } else {
+                drift_semi.clamp(-0.55, 0.55) * strength
+            };
+            smoothed_semi += alpha_retune * (desired_semi - smoothed_semi);
+
+            let residual_cents = (drift_semi - smoothed_semi).abs() * 100.0;
+            if residual_cents <= 15.0 {
+                in_tune_after += 1;
+            }
+            let corr_cents = smoothed_semi.abs() * 100.0;
+            if corr_cents > 2.0 {
+                corrected_frames += 1;
+                sum_abs_corr_cents += corr_cents as f64;
+                if corr_cents > max_abs_corr_cents {
+                    max_abs_corr_cents = corr_cents;
+                }
+            }
+            frame_ratios.push(2.0_f32.powf(smoothed_semi / 12.0));
+        } else {
+            // Decay smoothly back to unity on unvoiced consonants / breaths.
+            smoothed_semi += alpha_retune * (0.0 - smoothed_semi);
+            frame_ratios.push(2.0_f32.powf(smoothed_semi / 12.0));
+        }
+    }
+
+    if corrected_frames > 0 {
+        for ch_buf in &mut vocal.channels {
+            let mut shifter = LivePitchShifter::new(sr);
+            for (idx, sample) in ch_buf.iter_mut().enumerate() {
+                let s = if sample.is_finite() { *sample } else { 0.0 };
+                let ratio = frame_ratios.get(idx / hop).copied().unwrap_or(1.0);
+                *sample = shifter.process_sample(s, ratio);
+            }
+        }
+    } else {
+        for ch_buf in &mut vocal.channels {
+            for sample in ch_buf.iter_mut() {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
+            }
+        }
+    }
+
+    VocalIntonationReport {
+        strength,
+        detected_scale,
+        scale_confidence: scale.confidence,
+        used_scale_snap,
+        voiced_frames,
+        corrected_frames,
+        in_tune_before_pct: (in_tune_before as f32 / voiced_frames as f32) * 100.0,
+        in_tune_after_pct: (in_tune_after as f32 / voiced_frames as f32) * 100.0,
+        mean_abs_correction_cents: if corrected_frames > 0 {
+            (sum_abs_corr_cents / corrected_frames as f64) as f32
+        } else {
+            0.0
+        },
+        max_abs_correction_cents: max_abs_corr_cents,
+    }
+}
+
 /// Curated one-click studio mixing archetype for Mode 1 Remix & Mode 3 Autonomous Cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2397,6 +2623,7 @@ pub struct StudioMixProfileSpec {
     pub deesser_amount: f32,
     pub vocal_rider: f32,
     pub vocal_warmth: f32,
+    pub vocal_tuner: f32,
     pub stereo_doubler: f32,
     pub delay_throw: f32,
     pub delay_sync_mode: DelaySyncMode,
@@ -2444,6 +2671,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.35,
                 vocal_rider: 0.35,
                 vocal_warmth: 0.20,
+                vocal_tuner: 0.0,
                 stereo_doubler: 0.10,
                 delay_throw: 0.0,
                 delay_sync_mode: DelaySyncMode::FreeMs,
@@ -2460,6 +2688,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.45,
                 vocal_rider: 0.70,
                 vocal_warmth: 0.45,
+                vocal_tuner: 0.45,
                 stereo_doubler: 0.35,
                 delay_throw: 0.24,
                 delay_sync_mode: DelaySyncMode::DottedEighth,
@@ -2476,6 +2705,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.50,
                 vocal_rider: 0.75,
                 vocal_warmth: 0.35,
+                vocal_tuner: 0.55,
                 stereo_doubler: 0.45,
                 delay_throw: 0.28,
                 delay_sync_mode: DelaySyncMode::Eighth,
@@ -2492,6 +2722,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.30,
                 vocal_rider: 0.45,
                 vocal_warmth: 0.60,
+                vocal_tuner: 0.25,
                 stereo_doubler: 0.15,
                 delay_throw: 0.22,
                 delay_sync_mode: DelaySyncMode::Quarter,
@@ -2508,6 +2739,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.40,
                 vocal_rider: 0.85,
                 vocal_warmth: 0.70,
+                vocal_tuner: 0.35,
                 stereo_doubler: 0.50,
                 delay_throw: 0.30,
                 delay_sync_mode: DelaySyncMode::DottedEighth,
@@ -2608,6 +2840,9 @@ pub struct VocalBackingRemixRequest {
     /// 2x-oversampled analog vocal warmth & harmonic exciter amount (`0.0..=1.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_warmth: f32,
+    /// Vibrato-preserving studio vocal intonation & pitch-drift tuner strength (`0.0..=1.0`, default `0.0` = Off).
+    #[serde(default)]
+    pub vocal_tuner: f32,
     /// Optional one-click studio mix archetype (`Custom` preserves explicit per-knob values).
     #[serde(default)]
     pub mix_profile: StudioMixProfile,
@@ -2648,6 +2883,8 @@ pub struct VocalBackingRemixResult {
     pub vocal_rider_report: Option<VocalRiderReport>,
     #[serde(default)]
     pub vocal_warmth_report: Option<VocalWarmthReport>,
+    #[serde(default)]
+    pub intonation_report: Option<VocalIntonationReport>,
     #[serde(default)]
     pub mix_profile: StudioMixProfile,
     pub qc: MasteringQcReport,
@@ -2776,6 +3013,7 @@ pub fn remix_vocal_with_backing_file(
     let eff_deesser_amount = prof_spec.map_or(req.deesser_amount, |s| s.deesser_amount);
     let eff_vocal_rider = prof_spec.map_or(req.vocal_rider, |s| s.vocal_rider);
     let eff_vocal_warmth = prof_spec.map_or(req.vocal_warmth, |s| s.vocal_warmth);
+    let eff_vocal_tuner = prof_spec.map_or(req.vocal_tuner, |s| s.vocal_tuner);
     let eff_stereo_doubler = prof_spec.map_or(req.stereo_doubler, |s| s.stereo_doubler);
     let eff_delay_throw = prof_spec.map_or(req.delay_throw, |s| s.delay_throw);
     let eff_delay_sync_mode = prof_spec.map_or(req.delay_sync_mode, |s| s.delay_sync_mode);
@@ -2808,6 +3046,22 @@ pub fn remix_vocal_with_backing_file(
     params.pocket_ducker.enabled = pocket_depth_db > 0.05;
     params.pocket_ducker.depth_db = pocket_depth_db;
     params.pocket_ducker.mid_only = eff_mid_side_pocket;
+
+    // Optional vibrato-preserving studio vocal intonation tuner on clean dry vocal
+    // before expression/harmony/warmth/space FX so harmony & effects track the tuned pitch.
+    let vocal_tuner_strength = if eff_vocal_tuner.is_finite() {
+        eff_vocal_tuner.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let intonation_report = if vocal_tuner_strength >= 1e-3 {
+        Some(apply_vocal_intonation_tuner_in_place(
+            &mut vocal_stereo,
+            vocal_tuner_strength,
+        ))
+    } else {
+        None
+    };
 
     let expr_params = VocalExpressionParams {
         breath_control: eff_breath_control,
@@ -2954,6 +3208,7 @@ pub fn remix_vocal_with_backing_file(
         pocket_depth_db,
         vocal_rider_report,
         vocal_warmth_report,
+        intonation_report,
         mix_profile: req.mix_profile,
         qc,
     })
@@ -3436,6 +3691,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -3503,6 +3759,7 @@ mod tests {
             pocket_depth_db: f32::NAN,
             vocal_rider: f32::NAN,
             vocal_warmth: f32::INFINITY,
+            vocal_tuner: f32::NAN,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -3629,6 +3886,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -3770,6 +4028,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -4148,6 +4407,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
@@ -4421,6 +4681,7 @@ mod tests {
             pocket_depth_db: 0.0,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::PopRadio,
         })
         .unwrap();
@@ -4428,6 +4689,7 @@ mod tests {
         assert_eq!(res.mix_profile, StudioMixProfile::PopRadio);
         assert!(res.vocal_rider_report.is_some(), "PopRadio should activate vocal rider");
         assert!(res.vocal_warmth_report.is_some(), "PopRadio should activate analog warmth");
+        assert!(res.intonation_report.is_some(), "PopRadio should activate studio vocal tuner");
         assert!(res.space_fx_report.is_some(), "PopRadio should activate doubler + delay");
         assert!(res.mid_side_pocket, "PopRadio should activate M/S pocket carving");
         assert!((res.pocket_depth_db - 3.0).abs() < 1e-4);
@@ -4494,5 +4756,88 @@ mod tests {
         let wrep = apply_vocal_warmth_exciter_in_place(&mut hot_v, 1.0);
         assert!(wrep.warmth > 0.99);
         assert!(hot_v.channels[0].iter().all(|&s| s.is_finite() && (-1.5..=1.5).contains(&s)));
+    }
+
+    #[test]
+    fn vocal_intonation_tuner_corrects_drift_preserves_vibrato_and_respects_deadzone() {
+        let sr = 48_000usize;
+        let n = sr * 3 / 2; // 1.5s
+        // 1. +32 cents sharp A4 (448.2 Hz) with 5.5 Hz ±16 cents natural vibrato
+        let mut phase = 0.0_f64;
+        let mut sharp_vib = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let vib_cents = 16.0 * (2.0 * std::f64::consts::PI * 5.5 * t).sin();
+            let freq = 440.0 * 2.0_f64.powf((32.0 + vib_cents) / 1200.0);
+            phase += 2.0 * std::f64::consts::PI * freq / sr as f64;
+            sharp_vib.push((0.35 * phase.sin()) as f32);
+        }
+        let mut vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![sharp_vib.clone(), sharp_vib],
+        };
+        let rep = apply_vocal_intonation_tuner_in_place(&mut vocal, 0.85);
+        assert!(rep.voiced_frames >= 40, "expected voiced frames, got {}", rep.voiced_frames);
+        assert!(rep.corrected_frames >= 30, "expected drift correction, got {}", rep.corrected_frames);
+        assert!(
+            rep.in_tune_after_pct > rep.in_tune_before_pct,
+            "expected intonation improvement: before={:.1}% after={:.1}%",
+            rep.in_tune_before_pct,
+            rep.in_tune_after_pct
+        );
+        assert!(rep.mean_abs_correction_cents >= 15.0 && rep.mean_abs_correction_cents <= 45.0);
+        assert!(vocal.channels.iter().flatten().all(|s| s.is_finite()));
+
+        // Verify actual output pitch moved closer to 440 Hz A4
+        let post_track = extract_f0_yin_fft(&vocal.channels[0], sr as u32, 960, 65.0, 1100.0);
+        let mut post_f0s: Vec<f32> = post_track
+            .f0_hz
+            .iter()
+            .zip(post_track.confidence.iter())
+            .filter(|(&f, &c)| f.is_finite() && f > 200.0 && c >= 0.4)
+            .map(|(&f, _)| f)
+            .collect();
+        assert!(!post_f0s.is_empty());
+        post_f0s.sort_by(|a, b| a.total_cmp(b));
+        let med_f0 = post_f0s[post_f0s.len() / 2];
+        let post_cents_from_a4 = 1200.0 * (med_f0 / 440.0).log2();
+        assert!(
+            post_cents_from_a4.abs() < 15.0,
+            "expected median tuned pitch within ±15 cents of A4, got {post_cents_from_a4:.1} cents ({med_f0:.1} Hz)"
+        );
+
+        // 2. Already in-tune 440 Hz sine stays inside ±8 cent deadzone with zero correction
+        let pure_a4: Vec<f32> = (0..sr)
+            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut clean_vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![pure_a4.clone()],
+        };
+        let clean_rep = apply_vocal_intonation_tuner_in_place(&mut clean_vocal, 0.9);
+        assert_eq!(clean_rep.corrected_frames, 0, "in-tune note should not be altered");
+        assert_eq!(clean_vocal.channels[0], pure_a4);
+    }
+
+    #[test]
+    fn vocal_intonation_tuner_bypass_is_bit_exact_and_nan_inf_safe() {
+        let orig: Vec<f32> = (0..2048).map(|i| ((i as f32) * 0.017).sin() * 0.3).collect();
+        let mut v = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![orig.clone()],
+        };
+        let rep0 = apply_vocal_intonation_tuner_in_place(&mut v, 0.0);
+        assert_eq!(rep0.strength, 0.0);
+        assert_eq!(v.channels[0], orig);
+
+        let rep_nan = apply_vocal_intonation_tuner_in_place(&mut v, f32::NAN);
+        assert_eq!(rep_nan.strength, 0.0);
+        assert_eq!(v.channels[0], orig);
+
+        // Non-finite samples sanitized when active
+        v.channels[0][50] = f32::NAN;
+        v.channels[0][100] = f32::INFINITY;
+        let _ = apply_vocal_intonation_tuner_in_place(&mut v, 0.7);
+        assert!(v.channels[0].iter().all(|s| s.is_finite()));
     }
 }

@@ -1098,6 +1098,9 @@ fn run_hunt(args: &[String]) {
         let deesser_amount = parse_arg(args, "--deesser")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.35);
+        let vocal_tuner = parse_arg(args, "--vocal-tuner")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
         let mix_profile = match parse_arg(args, "--mix-profile") {
             Some(raw) => StudioMixProfile::parse_str(&raw).unwrap_or_else(|e| {
                 eprintln!("{e}");
@@ -1128,6 +1131,7 @@ fn run_hunt(args: &[String]) {
             comp_amount,
             plosive_guard,
             deesser_amount,
+            vocal_tuner,
             mix_profile,
         };
         let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
@@ -2451,6 +2455,9 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let vocal_warmth = parse_arg(args, "--vocal-warmth")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
+    let vocal_tuner = parse_arg(args, "--vocal-tuner")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
     let mix_profile = match parse_arg(args, "--mix-profile") {
         Some(raw) => StudioMixProfile::parse_str(&raw)?,
         None => StudioMixProfile::Custom,
@@ -2490,6 +2497,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         pocket_depth_db,
         vocal_rider,
         vocal_warmth,
+        vocal_tuner,
         mix_profile,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
@@ -2581,13 +2589,26 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let tuner_desc = res
+            .intonation_report
+            .as_ref()
+            .map(|t| {
+                format!(
+                    " / tuner {:.0}% ({}, in-tune {:.0}%->{:.0}%)",
+                    t.strength * 100.0,
+                    t.detected_scale,
+                    t.in_tune_before_pct,
+                    t.in_tune_after_pct
+                )
+            })
+            .unwrap_or_default();
         let profile_desc = if res.mix_profile != StudioMixProfile::Custom {
             format!(" / profile {}", res.mix_profile.label())
         } else {
             String::new()
         };
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2603,6 +2624,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             pocket_desc,
             rider_desc,
             warmth_desc,
+            tuner_desc,
             profile_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,

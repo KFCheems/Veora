@@ -27,16 +27,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
     apply_auto_vocal_rider_in_place, apply_vocal_expression_in_place,
-    apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
-    configure_mix_rack_expression, decode_audio_file, estimate_tempo_bpm,
-    export_master_audio_file, export_wav, extract_f0_yin_fft, generate_studio_harmony_stem,
-    inspect_vocal_quality, normalize_master_lufs_true_peak, remix_vocal_with_backing_file,
-    render_master_offline, resample_buffer, segment_vocal_phrases, separate_stems_dsp, AudioBuffer,
-    CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset, MasterExportRequest,
-    MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport, StudioMixProfile,
-    VocalBackingRemixRequest, VocalExpressionParams, VocalExpressionReport, VocalQualityReport,
-    VocalRiderReport, VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, WavBitDepth,
-    INTERNAL_SAMPLE_RATE,
+    apply_vocal_intonation_tuner_in_place, apply_vocal_space_fx_in_place,
+    apply_vocal_warmth_exciter_in_place, configure_mix_rack_expression, decode_audio_file,
+    estimate_tempo_bpm, export_master_audio_file, export_wav, extract_f0_yin_fft,
+    generate_studio_harmony_stem, inspect_vocal_quality, normalize_master_lufs_true_peak,
+    remix_vocal_with_backing_file, render_master_offline, resample_buffer, segment_vocal_phrases,
+    separate_stems_dsp, AudioBuffer, CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset,
+    MasterExportRequest, MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport,
+    StudioMixProfile, VocalBackingRemixRequest, VocalExpressionParams, VocalExpressionReport,
+    VocalIntonationReport, VocalQualityReport, VocalRiderReport, VocalSpaceFxParams,
+    VocalSpaceFxReport, VocalWarmthReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -1932,6 +1932,9 @@ pub struct AutonomousCoverRequest {
     /// Adaptive split-band de-esser intensity (`0.0..=1.0`, default `0.35`).
     #[serde(default = "default_autonomous_deesser_amount")]
     pub deesser_amount: f32,
+    /// Optional vibrato-preserving studio vocal intonation tuner strength (`0.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub vocal_tuner: f32,
     /// Optional one-click studio mix archetype (`Custom` uses manual expression knobs;
     /// studio archetypes activate full vocal rider + 2x warmth + BPM-synced space FX + M/S pocket).
     #[serde(default)]
@@ -1967,6 +1970,8 @@ pub struct AutonomousCoverOutcome {
     pub vocal_rider_report: Option<VocalRiderReport>,
     #[serde(default)]
     pub vocal_warmth_report: Option<VocalWarmthReport>,
+    #[serde(default)]
+    pub intonation_report: Option<VocalIntonationReport>,
     #[serde(default)]
     pub space_fx_report: Option<VocalSpaceFxReport>,
     pub master_mix_path: Option<String>,
@@ -2562,6 +2567,7 @@ where
             mix_profile: req.mix_profile,
             vocal_rider_report: None,
             vocal_warmth_report: None,
+            intonation_report: None,
             space_fx_report: None,
             master_mix_path: None,
             master_qc: None,
@@ -2684,6 +2690,7 @@ where
             mix_profile: req.mix_profile,
             vocal_rider_report: None,
             vocal_warmth_report: None,
+            intonation_report: None,
             space_fx_report: None,
             master_mix_path: None,
             master_qc: None,
@@ -2823,6 +2830,20 @@ where
         default_autonomous_harmony_gain_db()
     };
     let prof_spec = req.mix_profile.spec();
+    let eff_vocal_tuner = prof_spec.map_or(req.vocal_tuner, |s| s.vocal_tuner);
+    let vocal_tuner_strength = if eff_vocal_tuner.is_finite() {
+        eff_vocal_tuner.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let intonation_report = if vocal_tuner_strength >= 1e-3 {
+        Some(apply_vocal_intonation_tuner_in_place(
+            &mut conv_aligned,
+            vocal_tuner_strength,
+        ))
+    } else {
+        None
+    };
     let mut mix_params = MixRackParams {
         harmony_gain_db,
         ..Default::default()
@@ -2979,6 +3000,7 @@ where
         mix_profile: req.mix_profile,
         vocal_rider_report,
         vocal_warmth_report,
+        intonation_report,
         space_fx_report,
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         master_qc: Some(master_qc),
@@ -3252,6 +3274,7 @@ where
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             pre_dereverb: req.pre_dereverb,
         };
@@ -4054,6 +4077,7 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 pocket_depth_db: 2.4,
                 vocal_rider: 0.0,
                 vocal_warmth: 0.0,
+                vocal_tuner: 0.0,
                 mix_profile: StudioMixProfile::Custom,
             })?;
             (Some(remix.output_path), Some(remix.qc))
@@ -4227,6 +4251,7 @@ where
         comp_amount: 0.35,
         plosive_guard: 0.0,
         deesser_amount: 0.35,
+        vocal_tuner: 0.0,
         mix_profile: StudioMixProfile::Custom,
     };
     let cover_a = execute_autonomous_cover_with_progress(&cover_a_req, data_dir, |ev| {
@@ -4278,6 +4303,7 @@ where
         comp_amount: 0.35,
         plosive_guard: 0.0,
         deesser_amount: 0.35,
+        vocal_tuner: 0.0,
         mix_profile: StudioMixProfile::Custom,
     };
     let cover_b = execute_autonomous_cover_with_progress(&cover_b_req, data_dir, |ev| {
@@ -4682,6 +4708,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -4727,6 +4754,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -4794,6 +4822,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -4865,6 +4894,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -5001,6 +5031,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
@@ -5238,6 +5269,7 @@ exit /b 0\r\n",
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             },
             &data_dir,
@@ -5441,6 +5473,7 @@ exit /b 0\r\n",
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_tuner: 0.0,
             mix_profile: StudioMixProfile::Custom,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,

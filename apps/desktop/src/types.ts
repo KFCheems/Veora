@@ -1095,6 +1095,7 @@ export interface AutonomousCoverRequest {
   comp_amount?: number;
   plosive_guard?: number;
   deesser_amount?: number;
+  vocal_tuner?: number;
   mix_profile?: StudioMixProfile;
 }
 
@@ -1219,6 +1220,19 @@ export interface VocalWarmthReport {
   auto_makeup_db: number;
 }
 
+export interface VocalIntonationReport {
+  strength: number;
+  detected_scale: string;
+  scale_confidence: number;
+  used_scale_snap: boolean;
+  voiced_frames: number;
+  corrected_frames: number;
+  in_tune_before_pct: number;
+  in_tune_after_pct: number;
+  mean_abs_correction_cents: number;
+  max_abs_correction_cents: number;
+}
+
 export interface VocalBackingRemixResult {
   output_path: string;
   format: ExportBitDepth;
@@ -1241,6 +1255,7 @@ export interface VocalBackingRemixResult {
   pocket_depth_db?: number;
   vocal_rider_report?: VocalRiderReport | null;
   vocal_warmth_report?: VocalWarmthReport | null;
+  intonation_report?: VocalIntonationReport | null;
   mix_profile?: StudioMixProfile;
   qc: MasteringQcReport;
 }
@@ -1461,6 +1476,7 @@ export interface AutonomousCoverOutcome {
   mix_profile?: StudioMixProfile;
   vocal_rider_report?: VocalRiderReport | null;
   vocal_warmth_report?: VocalWarmthReport | null;
+  intonation_report?: VocalIntonationReport | null;
   space_fx_report?: VocalSpaceFxReport | null;
   master_mix_path: string | null;
   master_qc?: MasteringQcReport | null;

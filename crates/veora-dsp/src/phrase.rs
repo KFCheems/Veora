@@ -92,6 +92,30 @@ impl DetectedScale {
         let src_snapped = tonic + octave * 12 + intervals[best_deg];
         (target_midi - src_snapped) as f32
     }
+
+    /// Snap a continuous MIDI note number to the nearest diatonic scale degree in this key.
+    pub fn nearest_scale_midi(&self, midi: f32) -> f32 {
+        if !midi.is_finite() {
+            return midi;
+        }
+        let intervals = self.intervals();
+        let tonic = self.tonic as i32;
+        let lo = midi.floor() as i32 - 2;
+        let hi = midi.ceil() as i32 + 2;
+        let mut best_midi = midi.round();
+        let mut best_dist = f32::INFINITY;
+        for cand in lo..=hi {
+            let pc = (cand - tonic).rem_euclid(12);
+            if intervals.contains(&pc) {
+                let d = (cand as f32 - midi).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    best_midi = cand as f32;
+                }
+            }
+        }
+        best_midi
+    }
 }
 
 fn pearson_correlation(a: &[f64; 12], b: &[f64; 12]) -> f64 {

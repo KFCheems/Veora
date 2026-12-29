@@ -186,6 +186,7 @@ export function ThreeModeStudioDrawer({
   const [remixPocketDepthDb, setRemixPocketDepthDb] = useState(2.4);
   const [remixVocalRider, setRemixVocalRider] = useState(0);
   const [remixVocalWarmth, setRemixVocalWarmth] = useState(0);
+  const [remixVocalTuner, setRemixVocalTuner] = useState(0);
   const [remixMixProfile, setRemixMixProfile] = useState<StudioMixProfile>("custom");
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
@@ -1854,6 +1855,7 @@ export function ThreeModeStudioDrawer({
           pocket_depth_db: remixPocketDepthDb,
           vocal_rider: remixVocalRider,
           vocal_warmth: remixVocalWarmth,
+          vocal_tuner: remixVocalTuner,
           mix_profile: remixMixProfile,
         },
       });
@@ -4357,13 +4359,13 @@ export function ThreeModeStudioDrawer({
                               setRemixMixProfile(p);
                               const recipes: Record<Exclude<StudioMixProfile, "custom">, {
                                 rev: number; breath: number; comp: number; pres: number; plos: number; deess: number;
-                                rider: number; warmth: number; dbl: number; dly: number; sync: DelaySyncMode; ms: boolean; pck: number;
+                                rider: number; warmth: number; tuner: number; dbl: number; dly: number; sync: DelaySyncMode; ms: boolean; pck: number;
                               }> = {
-                                clean_studio: { rev: 0.12, breath: 0.30, comp: 0.35, pres: 0.5, plos: 0.45, deess: 0.35, rider: 0.35, warmth: 0.20, dbl: 0.10, dly: 0.0, sync: "free_ms", ms: true, pck: 2.0 },
-                                pop_radio: { rev: 0.16, breath: 0.50, comp: 0.60, pres: 1.8, plos: 0.55, deess: 0.45, rider: 0.70, warmth: 0.45, dbl: 0.35, dly: 0.24, sync: "dotted_eighth", ms: true, pck: 3.0 },
-                                anime_jpop: { rev: 0.14, breath: 0.40, comp: 0.65, pres: 2.5, plos: 0.50, deess: 0.50, rider: 0.75, warmth: 0.35, dbl: 0.45, dly: 0.28, sync: "eighth", ms: true, pck: 3.4 },
-                                ballad_intimate: { rev: 0.26, breath: 0.15, comp: 0.30, pres: 0.6, plos: 0.50, deess: 0.30, rider: 0.45, warmth: 0.60, dbl: 0.15, dly: 0.22, sync: "quarter", ms: true, pck: 1.8 },
-                                rock_arena: { rev: 0.20, breath: 0.60, comp: 0.75, pres: 2.2, plos: 0.60, deess: 0.40, rider: 0.85, warmth: 0.70, dbl: 0.50, dly: 0.30, sync: "dotted_eighth", ms: true, pck: 4.0 },
+                                clean_studio: { rev: 0.12, breath: 0.30, comp: 0.35, pres: 0.5, plos: 0.45, deess: 0.35, rider: 0.35, warmth: 0.20, tuner: 0.0, dbl: 0.10, dly: 0.0, sync: "free_ms", ms: true, pck: 2.0 },
+                                pop_radio: { rev: 0.16, breath: 0.50, comp: 0.60, pres: 1.8, plos: 0.55, deess: 0.45, rider: 0.70, warmth: 0.45, tuner: 0.45, dbl: 0.35, dly: 0.24, sync: "dotted_eighth", ms: true, pck: 3.0 },
+                                anime_jpop: { rev: 0.14, breath: 0.40, comp: 0.65, pres: 2.5, plos: 0.50, deess: 0.50, rider: 0.75, warmth: 0.35, tuner: 0.55, dbl: 0.45, dly: 0.28, sync: "eighth", ms: true, pck: 3.4 },
+                                ballad_intimate: { rev: 0.26, breath: 0.15, comp: 0.30, pres: 0.6, plos: 0.50, deess: 0.30, rider: 0.45, warmth: 0.60, tuner: 0.25, dbl: 0.15, dly: 0.22, sync: "quarter", ms: true, pck: 1.8 },
+                                rock_arena: { rev: 0.20, breath: 0.60, comp: 0.75, pres: 2.2, plos: 0.60, deess: 0.40, rider: 0.85, warmth: 0.70, tuner: 0.35, dbl: 0.50, dly: 0.30, sync: "dotted_eighth", ms: true, pck: 4.0 },
                               };
                               if (p !== "custom") {
                                 const r = recipes[p];
@@ -4375,6 +4377,7 @@ export function ThreeModeStudioDrawer({
                                 setRemixDeesserAmount(r.deess);
                                 setRemixVocalRider(r.rider);
                                 setRemixVocalWarmth(r.warmth);
+                                setRemixVocalTuner(r.tuner);
                                 setRemixStereoDoubler(r.dbl);
                                 setRemixDelayThrow(r.dly);
                                 setRemixDelaySyncMode(r.sync);
@@ -4583,6 +4586,18 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 52 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="保留自然颤音的录音棚级音准微调 (0–100%)：自动识别调式、仅修正 ±55 音分内音高漂移（±8 音分死区无损），不破坏 4–7Hz 颤音与辅音">
+                          音准精修 <span className="mono">{Math.round(remixVocalTuner * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={remixVocalTuner}
+                            onChange={(e) => { setRemixVocalTuner(Number(e.target.value)); setRemixMixProfile("custom"); }}
+                            style={{ width: 52 }}
+                          />
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="可选参考曲目 1/3 倍频程母带音色均衡匹配（安全 ±4 dB 限幅）">
                           参考音色
                           <input
@@ -4633,6 +4648,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.pocket_depth_db && remixResult.pocket_depth_db > 0.05 ? ` · 伴奏避让 ${remixResult.mid_side_pocket ? "M/S" : "L/R"} -${remixResult.pocket_depth_db.toFixed(1)}dB` : ""}
                             {remixResult.vocal_rider_report ? ` · 推子骑乘 ${Math.round(remixResult.vocal_rider_report.strength * 100)}% (${remixResult.vocal_rider_report.max_boost_db >= 0 ? "+" : ""}${remixResult.vocal_rider_report.max_boost_db.toFixed(1)}/${remixResult.vocal_rider_report.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.vocal_warmth_report ? ` · 模拟暖声 ${Math.round(remixResult.vocal_warmth_report.warmth * 100)}% (谐波 ${remixResult.vocal_warmth_report.harmonic_level_db.toFixed(1)} dB)` : ""}
+                            {remixResult.intonation_report ? ` · 音准 ${Math.round(remixResult.intonation_report.strength * 100)}% (${remixResult.intonation_report.detected_scale}, ${Math.round(remixResult.intonation_report.in_tune_before_pct)}%→${Math.round(remixResult.intonation_report.in_tune_after_pct)}%)` : ""}
                             {remixResult.mix_profile && remixResult.mix_profile !== "custom" ? ` · 风格 ${remixResult.mix_profile}` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
