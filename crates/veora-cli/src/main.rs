@@ -24,7 +24,7 @@ use veora_dsp::{
     decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
     remix_vocal_with_backing_file, AcousticVenueParams, CurationConfig, DelaySyncMode,
     ExportBitDepth, LoudnessPreset, MasterExportRequest, StudioHarmonyMode, VenuePreset,
-    VocalBackingRemixRequest, WavBitDepth,
+    StudioMixProfile, VocalBackingRemixRequest, WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -1098,6 +1098,13 @@ fn run_hunt(args: &[String]) {
         let deesser_amount = parse_arg(args, "--deesser")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.35);
+        let mix_profile = match parse_arg(args, "--mix-profile") {
+            Some(raw) => StudioMixProfile::parse_str(&raw).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }),
+            None => StudioMixProfile::Custom,
+        };
         let auto_req = AutonomousCoverRequest {
             prompt: req.prompt,
             song_audio_path,
@@ -1121,6 +1128,7 @@ fn run_hunt(args: &[String]) {
             comp_amount,
             plosive_guard,
             deesser_amount,
+            mix_profile,
         };
         let outcome = execute_autonomous_cover(&auto_req, &data_dir).unwrap_or_else(|e| {
             eprintln!("Autonomous cover execution failed: {e}");
@@ -2443,6 +2451,10 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let vocal_warmth = parse_arg(args, "--vocal-warmth")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
+    let mix_profile = match parse_arg(args, "--mix-profile") {
+        Some(raw) => StudioMixProfile::parse_str(&raw)?,
+        None => StudioMixProfile::Custom,
+    };
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2478,6 +2490,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         pocket_depth_db,
         vocal_rider,
         vocal_warmth,
+        mix_profile,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2568,8 +2581,13 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let profile_desc = if res.mix_profile != StudioMixProfile::Custom {
+            format!(" / profile {}", res.mix_profile.label())
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2585,6 +2603,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             pocket_desc,
             rider_desc,
             warmth_desc,
+            profile_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant

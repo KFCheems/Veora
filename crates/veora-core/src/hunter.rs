@@ -26,13 +26,16 @@ use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
-    apply_vocal_expression_in_place, configure_mix_rack_expression, decode_audio_file,
+    apply_auto_vocal_rider_in_place, apply_vocal_expression_in_place,
+    apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
+    configure_mix_rack_expression, decode_audio_file, estimate_tempo_bpm,
     export_master_audio_file, export_wav, extract_f0_yin_fft, generate_studio_harmony_stem,
     inspect_vocal_quality, normalize_master_lufs_true_peak, remix_vocal_with_backing_file,
     render_master_offline, resample_buffer, segment_vocal_phrases, separate_stems_dsp, AudioBuffer,
-    CurationConfig, ExportBitDepth, LoudnessPreset, MasterExportRequest, MasteringQcReport,
-    MixRackParams, StudioHarmonyMode, StudioHarmonyReport, VocalBackingRemixRequest,
-    VocalExpressionParams, VocalExpressionReport, VocalQualityReport, WavBitDepth,
+    CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset, MasterExportRequest,
+    MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport, StudioMixProfile,
+    VocalBackingRemixRequest, VocalExpressionParams, VocalExpressionReport, VocalQualityReport,
+    VocalRiderReport, VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, WavBitDepth,
     INTERNAL_SAMPLE_RATE,
 };
 
@@ -1929,6 +1932,10 @@ pub struct AutonomousCoverRequest {
     /// Adaptive split-band de-esser intensity (`0.0..=1.0`, default `0.35`).
     #[serde(default = "default_autonomous_deesser_amount")]
     pub deesser_amount: f32,
+    /// Optional one-click studio mix archetype (`Custom` uses manual expression knobs;
+    /// studio archetypes activate full vocal rider + 2x warmth + BPM-synced space FX + M/S pocket).
+    #[serde(default)]
+    pub mix_profile: StudioMixProfile,
 }
 
 fn default_autonomous_comp_amount() -> f32 {
@@ -1954,6 +1961,14 @@ pub struct AutonomousCoverOutcome {
     pub harmony_report: Option<StudioHarmonyReport>,
     #[serde(default)]
     pub expression_report: Option<VocalExpressionReport>,
+    #[serde(default)]
+    pub mix_profile: StudioMixProfile,
+    #[serde(default)]
+    pub vocal_rider_report: Option<VocalRiderReport>,
+    #[serde(default)]
+    pub vocal_warmth_report: Option<VocalWarmthReport>,
+    #[serde(default)]
+    pub space_fx_report: Option<VocalSpaceFxReport>,
     pub master_mix_path: Option<String>,
     #[serde(default)]
     pub master_qc: Option<MasteringQcReport>,
@@ -2544,6 +2559,10 @@ where
             harmony_stem_path: None,
             harmony_report: None,
             expression_report: None,
+            mix_profile: req.mix_profile,
+            vocal_rider_report: None,
+            vocal_warmth_report: None,
+            space_fx_report: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2662,6 +2681,10 @@ where
             harmony_stem_path: None,
             harmony_report: None,
             expression_report: None,
+            mix_profile: req.mix_profile,
+            vocal_rider_report: None,
+            vocal_warmth_report: None,
+            space_fx_report: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2799,21 +2822,51 @@ where
     } else {
         default_autonomous_harmony_gain_db()
     };
+    let prof_spec = req.mix_profile.spec();
     let mut mix_params = MixRackParams {
         harmony_gain_db,
         ..Default::default()
     };
+    if let Some(spec) = prof_spec {
+        mix_params.reverb.enabled = spec.reverb_wet > 1e-4;
+        mix_params.reverb.mix = spec.reverb_wet;
+        mix_params.pocket_ducker.enabled = spec.pocket_depth_db > 0.05;
+        mix_params.pocket_ducker.depth_db = spec.pocket_depth_db;
+        mix_params.pocket_ducker.mid_only = spec.mid_side_pocket;
+    }
     let expr_params = VocalExpressionParams {
-        breath_control: req.breath_control,
-        comp_amount: req.comp_amount,
-        presence_db: 0.0,
-        plosive_guard: req.plosive_guard,
-        deesser_amount: req.deesser_amount,
+        breath_control: prof_spec.map_or(req.breath_control, |s| s.breath_control),
+        comp_amount: prof_spec.map_or(req.comp_amount, |s| s.comp_amount),
+        presence_db: prof_spec.map_or(0.0, |s| s.presence_db),
+        plosive_guard: prof_spec.map_or(req.plosive_guard, |s| s.plosive_guard),
+        deesser_amount: prof_spec.map_or(req.deesser_amount, |s| s.deesser_amount),
     }
     .sanitized();
     let comp_info = configure_mix_rack_expression(&mut mix_params, expr_params);
     let expression_report =
         apply_vocal_expression_in_place(&mut conv_aligned, expr_params, Some(comp_info));
+
+    let vocal_rider_report = prof_spec.and_then(|spec| {
+        if spec.vocal_rider >= 1e-3 {
+            Some(apply_auto_vocal_rider_in_place(
+                &mut conv_aligned,
+                &back_aligned,
+                spec.vocal_rider,
+            ))
+        } else {
+            None
+        }
+    });
+    let vocal_warmth_report = prof_spec.and_then(|spec| {
+        if spec.vocal_warmth >= 1e-3 {
+            Some(apply_vocal_warmth_exciter_in_place(
+                &mut conv_aligned,
+                spec.vocal_warmth,
+            ))
+        } else {
+            None
+        }
+    });
 
     let (harmony_buf, harmony_stem_path, harmony_report) = if req.harmony_mode.is_enabled() {
         let (hbuf, hrep) =
@@ -2835,6 +2888,34 @@ where
             None,
         )
     };
+
+    let space_fx_report = prof_spec.and_then(|spec| {
+        let mut sp = VocalSpaceFxParams {
+            stereo_doubler: spec.stereo_doubler,
+            delay_throw: spec.delay_throw,
+            delay_time_ms: 260.0,
+            delay_feedback: spec.delay_feedback,
+            delay_sync_mode: spec.delay_sync_mode,
+        }
+        .sanitized();
+        if !sp.is_active() {
+            return None;
+        }
+        let detected_bpm = if sp.delay_throw >= 1e-3 && sp.delay_sync_mode != DelaySyncMode::FreeMs {
+            let est = estimate_tempo_bpm(&back_aligned);
+            if est.bpm > 0.0 && est.confidence >= 0.12 {
+                sp.delay_time_ms = sp.delay_sync_mode.resolve_delay_ms(Some(est.bpm), sp.delay_time_ms);
+                Some(est.bpm)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut rep = apply_vocal_space_fx_in_place(&mut conv_aligned, sp);
+        rep.detected_bpm = detected_bpm;
+        Some(rep)
+    });
 
     emit(
         "master_mixdown",
@@ -2895,6 +2976,10 @@ where
         harmony_stem_path,
         harmony_report,
         expression_report: Some(expression_report),
+        mix_profile: req.mix_profile,
+        vocal_rider_report,
+        vocal_warmth_report,
+        space_fx_report,
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         master_qc: Some(master_qc),
         qc_report,
@@ -3167,6 +3252,7 @@ where
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             pre_dereverb: req.pre_dereverb,
         };
 
@@ -3968,6 +4054,7 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 pocket_depth_db: 2.4,
                 vocal_rider: 0.0,
                 vocal_warmth: 0.0,
+                mix_profile: StudioMixProfile::Custom,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {
@@ -4140,6 +4227,7 @@ where
         comp_amount: 0.35,
         plosive_guard: 0.0,
         deesser_amount: 0.35,
+        mix_profile: StudioMixProfile::Custom,
     };
     let cover_a = execute_autonomous_cover_with_progress(&cover_a_req, data_dir, |ev| {
         on_progress(&AutonomousProgressEvent {
@@ -4190,6 +4278,7 @@ where
         comp_amount: 0.35,
         plosive_guard: 0.0,
         deesser_amount: 0.35,
+        mix_profile: StudioMixProfile::Custom,
     };
     let cover_b = execute_autonomous_cover_with_progress(&cover_b_req, data_dir, |ev| {
         on_progress(&AutonomousProgressEvent {
@@ -4593,6 +4682,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
         )
@@ -4637,6 +4727,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
         )
@@ -4703,6 +4794,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
         )
@@ -4773,6 +4865,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
         )
@@ -4908,6 +5001,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             },
             &tmp,
         )
@@ -5144,6 +5238,7 @@ exit /b 0\r\n",
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             },
             &data_dir,
         )
@@ -5346,6 +5441,7 @@ exit /b 0\r\n",
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            mix_profile: StudioMixProfile::Custom,
             train_poll_interval_ms: None,
             train_max_wait_secs: None,
         };

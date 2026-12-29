@@ -61,9 +61,9 @@ pub use mixer::{
     remix_vocal_with_backing_file, render_master_offline, DelaySyncMode, LoudnessPreset,
     MasterExportRequest, MasterExportResult, MasteringMixer, MasteringQcReport, MixRackParams,
     MonitorMode, SpectralBandDelta, SpectralMatchReport, StudioHarmonyMode, StudioHarmonyReport,
-    VocalBackingRemixRequest, VocalBackingRemixResult, VocalExpressionParams,
-    VocalExpressionReport, VocalRiderReport, VocalSpaceFxParams, VocalSpaceFxReport,
-    VocalWarmthReport, SPECTRAL_MATCH_BANDS_HZ, SPECTRAL_MATCH_MAX_GAIN_DB,
+    StudioMixProfile, StudioMixProfileSpec, VocalBackingRemixRequest, VocalBackingRemixResult,
+    VocalExpressionParams, VocalExpressionReport, VocalRiderReport, VocalSpaceFxParams,
+    VocalSpaceFxReport, VocalWarmthReport, SPECTRAL_MATCH_BANDS_HZ, SPECTRAL_MATCH_MAX_GAIN_DB,
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{

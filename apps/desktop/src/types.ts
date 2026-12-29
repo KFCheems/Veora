@@ -1067,6 +1067,14 @@ export interface VocalExpressionReport {
   deesser_max_reduction_db?: number;
 }
 
+export type StudioMixProfile =
+  | "custom"
+  | "clean_studio"
+  | "pop_radio"
+  | "anime_jpop"
+  | "ballad_intimate"
+  | "rock_arena";
+
 export interface AutonomousCoverRequest {
   prompt: string;
   song_audio_path: string;
@@ -1087,6 +1095,7 @@ export interface AutonomousCoverRequest {
   comp_amount?: number;
   plosive_guard?: number;
   deesser_amount?: number;
+  mix_profile?: StudioMixProfile;
 }
 
 export interface CommunityDownloadOutcome {
@@ -1232,6 +1241,7 @@ export interface VocalBackingRemixResult {
   pocket_depth_db?: number;
   vocal_rider_report?: VocalRiderReport | null;
   vocal_warmth_report?: VocalWarmthReport | null;
+  mix_profile?: StudioMixProfile;
   qc: MasteringQcReport;
 }
 

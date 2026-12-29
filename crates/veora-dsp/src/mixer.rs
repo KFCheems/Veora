@@ -2347,6 +2347,158 @@ pub fn apply_vocal_warmth_exciter_in_place(
     }
 }
 
+/// Curated one-click studio mixing archetype for Mode 1 Remix & Mode 3 Autonomous Cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioMixProfile {
+    /// Manual per-knob control (default; preserves all explicit user slider values).
+    #[default]
+    Custom,
+    /// Transparent audiophile studio vocal chain (gentle leveling, subtle tube warmth, clean M/S pocket).
+    CleanStudio,
+    /// Polished commercial pop / streaming radio vocal (balanced rider, analog warmth, dotted-1/8 ducking delay).
+    PopRadio,
+    /// Crisp, airy, forward high-energy anime / J-Pop cover chain (bright presence, 1/8 synced delay, wide doubler).
+    AnimeJpop,
+    /// Warm, lush acoustic / piano ballad chain (rich tube warmth, intimate breath preserved, 1/4 delay, lush reverb).
+    BalladIntimate,
+    /// Punchy, saturated vocal cutting through dense distorted guitars (strong rider, heavy tube drive, deep M/S pocket).
+    RockArena,
+}
+
+/// Complete studio mixing chain recipe resolved from a non-`Custom` [`StudioMixProfile`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct StudioMixProfileSpec {
+    pub reverb_wet: f32,
+    pub breath_control: f32,
+    pub comp_amount: f32,
+    pub presence_db: f32,
+    pub plosive_guard: f32,
+    pub deesser_amount: f32,
+    pub vocal_rider: f32,
+    pub vocal_warmth: f32,
+    pub stereo_doubler: f32,
+    pub delay_throw: f32,
+    pub delay_sync_mode: DelaySyncMode,
+    pub delay_feedback: f32,
+    pub mid_side_pocket: bool,
+    pub pocket_depth_db: f32,
+}
+
+impl StudioMixProfile {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "custom" | "manual" => Ok(Self::Custom),
+            "clean" | "clean_studio" | "studio" => Ok(Self::CleanStudio),
+            "pop" | "pop_radio" | "radio" => Ok(Self::PopRadio),
+            "anime" | "jpop" | "anime_jpop" | "anisong" => Ok(Self::AnimeJpop),
+            "ballad" | "ballad_intimate" | "intimate" | "acoustic" => Ok(Self::BalladIntimate),
+            "rock" | "rock_arena" | "arena" => Ok(Self::RockArena),
+            other => Err(format!(
+                "unsupported mix profile '{other}' (expected custom|clean|pop|anime|ballad|rock)"
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::CleanStudio => "clean_studio",
+            Self::PopRadio => "pop_radio",
+            Self::AnimeJpop => "anime_jpop",
+            Self::BalladIntimate => "ballad_intimate",
+            Self::RockArena => "rock_arena",
+        }
+    }
+
+    /// Resolve curated studio parameters for preset archetypes; returns `None` for `Custom`.
+    pub fn spec(self) -> Option<StudioMixProfileSpec> {
+        match self {
+            Self::Custom => None,
+            Self::CleanStudio => Some(StudioMixProfileSpec {
+                reverb_wet: 0.12,
+                breath_control: 0.30,
+                comp_amount: 0.35,
+                presence_db: 0.5,
+                plosive_guard: 0.45,
+                deesser_amount: 0.35,
+                vocal_rider: 0.35,
+                vocal_warmth: 0.20,
+                stereo_doubler: 0.10,
+                delay_throw: 0.0,
+                delay_sync_mode: DelaySyncMode::FreeMs,
+                delay_feedback: 0.30,
+                mid_side_pocket: true,
+                pocket_depth_db: 2.0,
+            }),
+            Self::PopRadio => Some(StudioMixProfileSpec {
+                reverb_wet: 0.16,
+                breath_control: 0.50,
+                comp_amount: 0.60,
+                presence_db: 1.8,
+                plosive_guard: 0.55,
+                deesser_amount: 0.45,
+                vocal_rider: 0.70,
+                vocal_warmth: 0.45,
+                stereo_doubler: 0.35,
+                delay_throw: 0.24,
+                delay_sync_mode: DelaySyncMode::DottedEighth,
+                delay_feedback: 0.34,
+                mid_side_pocket: true,
+                pocket_depth_db: 3.0,
+            }),
+            Self::AnimeJpop => Some(StudioMixProfileSpec {
+                reverb_wet: 0.14,
+                breath_control: 0.40,
+                comp_amount: 0.65,
+                presence_db: 2.5,
+                plosive_guard: 0.50,
+                deesser_amount: 0.50,
+                vocal_rider: 0.75,
+                vocal_warmth: 0.35,
+                stereo_doubler: 0.45,
+                delay_throw: 0.28,
+                delay_sync_mode: DelaySyncMode::Eighth,
+                delay_feedback: 0.32,
+                mid_side_pocket: true,
+                pocket_depth_db: 3.4,
+            }),
+            Self::BalladIntimate => Some(StudioMixProfileSpec {
+                reverb_wet: 0.26,
+                breath_control: 0.15,
+                comp_amount: 0.30,
+                presence_db: 0.6,
+                plosive_guard: 0.50,
+                deesser_amount: 0.30,
+                vocal_rider: 0.45,
+                vocal_warmth: 0.60,
+                stereo_doubler: 0.15,
+                delay_throw: 0.22,
+                delay_sync_mode: DelaySyncMode::Quarter,
+                delay_feedback: 0.36,
+                mid_side_pocket: true,
+                pocket_depth_db: 1.8,
+            }),
+            Self::RockArena => Some(StudioMixProfileSpec {
+                reverb_wet: 0.20,
+                breath_control: 0.60,
+                comp_amount: 0.75,
+                presence_db: 2.2,
+                plosive_guard: 0.60,
+                deesser_amount: 0.40,
+                vocal_rider: 0.85,
+                vocal_warmth: 0.70,
+                stereo_doubler: 0.50,
+                delay_throw: 0.30,
+                delay_sync_mode: DelaySyncMode::DottedEighth,
+                delay_feedback: 0.38,
+                mid_side_pocket: true,
+                pocket_depth_db: 4.0,
+            }),
+        }
+    }
+}
+
 /// Request to remix a surgically patched vocal stem with its original backing track and export a
 /// loudness-verified lossless studio master (WAV24 / WAV32f / FLAC24).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2436,6 +2588,9 @@ pub struct VocalBackingRemixRequest {
     /// 2x-oversampled analog vocal warmth & harmonic exciter amount (`0.0..=1.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_warmth: f32,
+    /// Optional one-click studio mix archetype (`Custom` preserves explicit per-knob values).
+    #[serde(default)]
+    pub mix_profile: StudioMixProfile,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -2473,6 +2628,8 @@ pub struct VocalBackingRemixResult {
     pub vocal_rider_report: Option<VocalRiderReport>,
     #[serde(default)]
     pub vocal_warmth_report: Option<VocalWarmthReport>,
+    #[serde(default)]
+    pub mix_profile: StudioMixProfile,
     pub qc: MasteringQcReport,
 }
 
@@ -2566,11 +2723,6 @@ pub fn remix_vocal_with_backing_file(
     } else {
         0.0
     };
-    let reverb_wet = if req.reverb_wet.is_finite() {
-        req.reverb_wet.clamp(0.0, 0.45)
-    } else {
-        default_remix_reverb_wet()
-    };
 
     let (preset_lufs, preset_ceiling) = req.preset.target_lufs_and_ceiling();
     let target_lufs = req
@@ -2595,6 +2747,27 @@ pub fn remix_vocal_with_backing_file(
         default_remix_harmony_width()
     };
 
+    let prof_spec = req.mix_profile.spec();
+    let eff_reverb_wet = prof_spec.map_or(req.reverb_wet, |s| s.reverb_wet);
+    let eff_breath_control = prof_spec.map_or(req.breath_control, |s| s.breath_control);
+    let eff_comp_amount = prof_spec.map_or(req.comp_amount, |s| s.comp_amount);
+    let eff_presence_db = prof_spec.map_or(req.presence_db, |s| s.presence_db);
+    let eff_plosive_guard = prof_spec.map_or(req.plosive_guard, |s| s.plosive_guard);
+    let eff_deesser_amount = prof_spec.map_or(req.deesser_amount, |s| s.deesser_amount);
+    let eff_vocal_rider = prof_spec.map_or(req.vocal_rider, |s| s.vocal_rider);
+    let eff_vocal_warmth = prof_spec.map_or(req.vocal_warmth, |s| s.vocal_warmth);
+    let eff_stereo_doubler = prof_spec.map_or(req.stereo_doubler, |s| s.stereo_doubler);
+    let eff_delay_throw = prof_spec.map_or(req.delay_throw, |s| s.delay_throw);
+    let eff_delay_sync_mode = prof_spec.map_or(req.delay_sync_mode, |s| s.delay_sync_mode);
+    let eff_delay_feedback = prof_spec.map_or(req.delay_feedback, |s| s.delay_feedback);
+    let eff_mid_side_pocket = prof_spec.map_or(req.mid_side_pocket, |s| s.mid_side_pocket);
+    let eff_pocket_depth_db = prof_spec.map_or(req.pocket_depth_db, |s| s.pocket_depth_db);
+
+    let reverb_wet = if eff_reverb_wet.is_finite() {
+        eff_reverb_wet.clamp(0.0, 0.5)
+    } else {
+        0.12
+    };
     let mut params = MixRackParams {
         vocal_gain_db,
         backing_gain_db,
@@ -2607,21 +2780,21 @@ pub fn remix_vocal_with_backing_file(
     };
     params.reverb.enabled = reverb_wet > 1e-4;
     params.reverb.mix = reverb_wet;
-    let pocket_depth_db = if req.pocket_depth_db.is_finite() {
-        req.pocket_depth_db.clamp(0.0, 6.0)
+    let pocket_depth_db = if eff_pocket_depth_db.is_finite() {
+        eff_pocket_depth_db.clamp(0.0, 6.0)
     } else {
         default_pocket_depth_db()
     };
     params.pocket_ducker.enabled = pocket_depth_db > 0.05;
     params.pocket_ducker.depth_db = pocket_depth_db;
-    params.pocket_ducker.mid_only = req.mid_side_pocket;
+    params.pocket_ducker.mid_only = eff_mid_side_pocket;
 
     let expr_params = VocalExpressionParams {
-        breath_control: req.breath_control,
-        comp_amount: req.comp_amount,
-        presence_db: req.presence_db,
-        plosive_guard: req.plosive_guard,
-        deesser_amount: req.deesser_amount,
+        breath_control: eff_breath_control,
+        comp_amount: eff_comp_amount,
+        presence_db: eff_presence_db,
+        plosive_guard: eff_plosive_guard,
+        deesser_amount: eff_deesser_amount,
     }
     .sanitized();
     let comp_info = configure_mix_rack_expression(&mut params, expr_params);
@@ -2629,8 +2802,8 @@ pub fn remix_vocal_with_backing_file(
 
     // Optional studio automatic vocal-to-backing loudness rider (before harmony/space FX/comp)
     // so verse vs. chorus vocal balance stays steady without boosting breaths or silence.
-    let vocal_rider_strength = if req.vocal_rider.is_finite() {
-        req.vocal_rider.clamp(0.0, 1.0)
+    let vocal_rider_strength = if eff_vocal_rider.is_finite() {
+        eff_vocal_rider.clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -2646,8 +2819,8 @@ pub fn remix_vocal_with_backing_file(
 
     // Optional 2x-oversampled analog vocal warmth & harmonic exciter (after rider leveling,
     // before harmony/space FX/comp) for studio tube-tape harmonic density without loudness jump.
-    let vocal_warmth_strength = if req.vocal_warmth.is_finite() {
-        req.vocal_warmth.clamp(0.0, 1.0)
+    let vocal_warmth_strength = if eff_vocal_warmth.is_finite() {
+        eff_vocal_warmth.clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -2680,11 +2853,11 @@ pub fn remix_vocal_with_backing_file(
         )
     };
     let mut space_params = VocalSpaceFxParams {
-        stereo_doubler: req.stereo_doubler,
-        delay_throw: req.delay_throw,
+        stereo_doubler: eff_stereo_doubler,
+        delay_throw: eff_delay_throw,
         delay_time_ms: req.delay_time_ms,
-        delay_feedback: req.delay_feedback,
-        delay_sync_mode: req.delay_sync_mode,
+        delay_feedback: eff_delay_feedback,
+        delay_sync_mode: eff_delay_sync_mode,
     }
     .sanitized();
     let space_fx_report = if space_params.is_active() {
@@ -2757,10 +2930,11 @@ pub fn remix_vocal_with_backing_file(
         spectral_match,
         timing_alignment,
         space_fx_report,
-        mid_side_pocket: req.mid_side_pocket && params.pocket_ducker.enabled,
+        mid_side_pocket: eff_mid_side_pocket && params.pocket_ducker.enabled,
         pocket_depth_db,
         vocal_rider_report,
         vocal_warmth_report,
+        mix_profile: req.mix_profile,
         qc,
     })
 }
@@ -3242,6 +3416,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
 
@@ -3308,6 +3483,7 @@ mod tests {
             pocket_depth_db: f32::NAN,
             vocal_rider: f32::NAN,
             vocal_warmth: f32::INFINITY,
+            mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
 
@@ -3433,6 +3609,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
 
@@ -3573,6 +3750,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
 
@@ -3950,6 +4128,7 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            mix_profile: StudioMixProfile::Custom,
         })
         .unwrap();
 
@@ -4146,5 +4325,93 @@ mod tests {
         assert!(rep_active.auto_makeup_db.is_finite());
         assert!(vocal.channels[0].iter().all(|s| s.is_finite()));
         assert!(vocal.channels[1].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn studio_mix_profile_parser_and_remix_end_to_end_apply_full_chain() {
+        assert_eq!(StudioMixProfile::parse_str("pop").unwrap(), StudioMixProfile::PopRadio);
+        assert_eq!(StudioMixProfile::parse_str("anime_jpop").unwrap(), StudioMixProfile::AnimeJpop);
+        assert_eq!(StudioMixProfile::parse_str("ballad").unwrap(), StudioMixProfile::BalladIntimate);
+        assert_eq!(StudioMixProfile::parse_str("rock").unwrap(), StudioMixProfile::RockArena);
+        assert_eq!(StudioMixProfile::parse_str("clean").unwrap(), StudioMixProfile::CleanStudio);
+        assert!(StudioMixProfile::Custom.spec().is_none());
+        assert!(StudioMixProfile::parse_str("invalid_genre").is_err());
+
+        let sr = 48_000_usize;
+        let n = sr * 2;
+        let vocal = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![
+                (0..n).map(|i| 0.28 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin()).collect(),
+                (0..n).map(|i| 0.28 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin()).collect(),
+            ],
+        };
+        let backing = AudioBuffer {
+            sample_rate: sr as u32,
+            channels: vec![
+                (0..n).map(|i| 0.22 * (2.0 * std::f32::consts::PI * 110.0 * i as f32 / sr as f32).sin()).collect(),
+                (0..n).map(|i| 0.22 * (2.0 * std::f32::consts::PI * 110.0 * i as f32 / sr as f32).sin()).collect(),
+            ],
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "veora_mix_profile_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let v_path = tmp_dir.join("vocal.wav");
+        let b_path = tmp_dir.join("backing.wav");
+        let out_path = tmp_dir.join("pop_master.wav");
+        export_wav(&vocal, &v_path, WavBitDepth::Int24, sr as u32).unwrap();
+        export_wav(&backing, &b_path, WavBitDepth::Int24, sr as u32).unwrap();
+
+        let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
+            vocal_path: v_path.to_string_lossy().into_owned(),
+            backing_path: b_path.to_string_lossy().into_owned(),
+            output_path: out_path.to_string_lossy().into_owned(),
+            vocal_gain_db: 0.0,
+            backing_gain_db: 0.0,
+            reverb_wet: 0.0,
+            harmony_mode: StudioHarmonyMode::Off,
+            harmony_gain_db: -9.0,
+            harmony_width: 0.65,
+            breath_control: 0.0,
+            comp_amount: 0.0,
+            presence_db: 0.0,
+            plosive_guard: 0.0,
+            deesser_amount: 0.0,
+            format: ExportBitDepth::Wav24,
+            preset: LoudnessPreset::Spotify,
+            target_lufs_override: None,
+            true_peak_ceiling_override: None,
+            target_sample_rate: None,
+            reference_match_path: None,
+            reference_match_strength: 0.65,
+            timing_reference_vocal_path: None,
+            timing_max_shift_ms: 40.0,
+            stereo_doubler: 0.0,
+            delay_throw: 0.0,
+            delay_time_ms: 260.0,
+            delay_feedback: 0.35,
+            delay_sync_mode: DelaySyncMode::FreeMs,
+            mid_side_pocket: false,
+            pocket_depth_db: 0.0,
+            vocal_rider: 0.0,
+            vocal_warmth: 0.0,
+            mix_profile: StudioMixProfile::PopRadio,
+        })
+        .unwrap();
+
+        assert_eq!(res.mix_profile, StudioMixProfile::PopRadio);
+        assert!(res.vocal_rider_report.is_some(), "PopRadio should activate vocal rider");
+        assert!(res.vocal_warmth_report.is_some(), "PopRadio should activate analog warmth");
+        assert!(res.space_fx_report.is_some(), "PopRadio should activate doubler + delay");
+        assert!(res.mid_side_pocket, "PopRadio should activate M/S pocket carving");
+        assert!((res.pocket_depth_db - 3.0).abs() < 1e-4);
+        assert!(res.qc.compliant);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

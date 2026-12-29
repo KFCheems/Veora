@@ -34,7 +34,9 @@ import type {
   LyricLine,
   MasterExportResult,
   ParsedLyrics,
+  DelaySyncMode,
   StudioHarmonyMode,
+  StudioMixProfile,
   StudioSessionSnapshot,
   VocalBackingRemixResult,
   ModelTier,
@@ -184,6 +186,7 @@ export function ThreeModeStudioDrawer({
   const [remixPocketDepthDb, setRemixPocketDepthDb] = useState(2.4);
   const [remixVocalRider, setRemixVocalRider] = useState(0);
   const [remixVocalWarmth, setRemixVocalWarmth] = useState(0);
+  const [remixMixProfile, setRemixMixProfile] = useState<StudioMixProfile>("custom");
   const [remixRefTonePath, setRemixRefTonePath] = useState("");
   const [remixRefToneStrength, setRemixRefToneStrength] = useState(0.65);
   const [remixAlignRefVocalPath, setRemixAlignRefVocalPath] = useState("");
@@ -307,6 +310,7 @@ export function ThreeModeStudioDrawer({
   const [autoCompAmount, setAutoCompAmount] = useState(0.35);
   const [autoPlosiveGuard, setAutoPlosiveGuard] = useState(0);
   const [autoDeesserAmount, setAutoDeesserAmount] = useState(0.35);
+  const [autoMixProfile, setAutoMixProfile] = useState<StudioMixProfile>("custom");
   const [allowAutoTrain, setAllowAutoTrain] = useState(true);
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingRepo, setDownloadingRepo] = useState<string | null>(null);
@@ -1850,6 +1854,7 @@ export function ThreeModeStudioDrawer({
           pocket_depth_db: remixPocketDepthDb,
           vocal_rider: remixVocalRider,
           vocal_warmth: remixVocalWarmth,
+          mix_profile: remixMixProfile,
         },
       });
       setRemixResult(res);
@@ -2677,6 +2682,7 @@ export function ThreeModeStudioDrawer({
           comp_amount: autoCompAmount,
           plosive_guard: autoPlosiveGuard,
           deesser_amount: autoDeesserAmount,
+          mix_profile: autoMixProfile,
         },
       });
       setAutoOutcome(outcome);
@@ -4339,6 +4345,50 @@ export function ThreeModeStudioDrawer({
                             style={{ width: 58 }}
                           />
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="一键套用录音棚流派混音模板，自动联动推子骑乘、2x 模拟暖声、节拍同步延迟与 M/S 避让参数">
+                          风格预设
+                          <select
+                            value={remixMixProfile}
+                            onChange={(e) => {
+                              const p = e.target.value as StudioMixProfile;
+                              setRemixMixProfile(p);
+                              const recipes: Record<Exclude<StudioMixProfile, "custom">, {
+                                rev: number; breath: number; comp: number; pres: number; plos: number; deess: number;
+                                rider: number; warmth: number; dbl: number; dly: number; sync: DelaySyncMode; ms: boolean; pck: number;
+                              }> = {
+                                clean_studio: { rev: 0.12, breath: 0.30, comp: 0.35, pres: 0.5, plos: 0.45, deess: 0.35, rider: 0.35, warmth: 0.20, dbl: 0.10, dly: 0.0, sync: "free_ms", ms: true, pck: 2.0 },
+                                pop_radio: { rev: 0.16, breath: 0.50, comp: 0.60, pres: 1.8, plos: 0.55, deess: 0.45, rider: 0.70, warmth: 0.45, dbl: 0.35, dly: 0.24, sync: "dotted_eighth", ms: true, pck: 3.0 },
+                                anime_jpop: { rev: 0.14, breath: 0.40, comp: 0.65, pres: 2.5, plos: 0.50, deess: 0.50, rider: 0.75, warmth: 0.35, dbl: 0.45, dly: 0.28, sync: "eighth", ms: true, pck: 3.4 },
+                                ballad_intimate: { rev: 0.26, breath: 0.15, comp: 0.30, pres: 0.6, plos: 0.50, deess: 0.30, rider: 0.45, warmth: 0.60, dbl: 0.15, dly: 0.22, sync: "quarter", ms: true, pck: 1.8 },
+                                rock_arena: { rev: 0.20, breath: 0.60, comp: 0.75, pres: 2.2, plos: 0.60, deess: 0.40, rider: 0.85, warmth: 0.70, dbl: 0.50, dly: 0.30, sync: "dotted_eighth", ms: true, pck: 4.0 },
+                              };
+                              if (p !== "custom") {
+                                const r = recipes[p];
+                                setRemixReverbWet(r.rev);
+                                setRemixBreathControl(r.breath);
+                                setRemixCompAmount(r.comp);
+                                setRemixPresenceDb(r.pres);
+                                setRemixPlosiveGuard(r.plos);
+                                setRemixDeesserAmount(r.deess);
+                                setRemixVocalRider(r.rider);
+                                setRemixVocalWarmth(r.warmth);
+                                setRemixStereoDoubler(r.dbl);
+                                setRemixDelayThrow(r.dly);
+                                setRemixDelaySyncMode(r.sync);
+                                setRemixMidSidePocket(r.ms);
+                                setRemixPocketDepthDb(r.pck);
+                              }
+                            }}
+                            style={{ fontSize: 10.5, padding: "2px 4px" }}
+                          >
+                            <option value="custom">手动微调</option>
+                            <option value="clean_studio">录音棚原声</option>
+                            <option value="pop_radio">流行电台 Pop</option>
+                            <option value="anime_jpop">日系燃曲 Anime</option>
+                            <option value="ballad_intimate">抒情民谣 Ballad</option>
+                            <option value="rock_arena">摇滚现场 Rock</option>
+                          </select>
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           自动和声
                           <select
@@ -4579,6 +4629,7 @@ export function ThreeModeStudioDrawer({
                             {remixResult.pocket_depth_db && remixResult.pocket_depth_db > 0.05 ? ` · 伴奏避让 ${remixResult.mid_side_pocket ? "M/S" : "L/R"} -${remixResult.pocket_depth_db.toFixed(1)}dB` : ""}
                             {remixResult.vocal_rider_report ? ` · 推子骑乘 ${Math.round(remixResult.vocal_rider_report.strength * 100)}% (${remixResult.vocal_rider_report.max_boost_db >= 0 ? "+" : ""}${remixResult.vocal_rider_report.max_boost_db.toFixed(1)}/${remixResult.vocal_rider_report.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.vocal_warmth_report ? ` · 模拟暖声 ${Math.round(remixResult.vocal_warmth_report.warmth * 100)}% (谐波 ${remixResult.vocal_warmth_report.harmonic_level_db.toFixed(1)} dB)` : ""}
+                            {remixResult.mix_profile && remixResult.mix_profile !== "custom" ? ` · 风格 ${remixResult.mix_profile}` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}
                           </div>
                           {remixResult.spectral_match && renderSpectralDiffHud(remixResult.spectral_match)}
@@ -5588,6 +5639,21 @@ export function ThreeModeStudioDrawer({
                       onChange={(e) => setAutoDeesserAmount(Number(e.target.value))}
                       style={{ width: 48 }}
                     />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="全自动翻唱母带风格预设：一键开启推子骑乘 + 2x 模拟暖声 + BPM 同步延迟 + M/S 人声挖槽">
+                    风格预设
+                    <select
+                      value={autoMixProfile}
+                      onChange={(e) => setAutoMixProfile(e.target.value as StudioMixProfile)}
+                      style={{ fontSize: 10.5, padding: "2px 4px" }}
+                    >
+                      <option value="custom">手动</option>
+                      <option value="clean_studio">录音棚原声</option>
+                      <option value="pop_radio">流行电台 Pop</option>
+                      <option value="anime_jpop">日系燃曲 Anime</option>
+                      <option value="ballad_intimate">抒情民谣 Ballad</option>
+                      <option value="rock_arena">摇滚现场 Rock</option>
+                    </select>
                   </label>
                   <button className="cta-cyan" onClick={runAutonomousCover} disabled={autoBusy}>
                     <Sparkles size={12} /> {autoBusy ? "全自动编排执行中..." : "一键全自动寻声并翻唱"}
