@@ -9,7 +9,8 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use veora_audio::{LivingSceneAudioEngine, SceneMeterSnapshot};
 use veora_core::{
-    batch_auto_patch_vocal_buffer_with_node, build_ab_audition_window_from_paths,
+    align_wav_file_lyrics_local_onnx, batch_auto_patch_vocal_buffer_with_node,
+    build_ab_audition_window_from_paths,
     build_stem_audition_window_from_paths, build_waveform_peaks, build_waveform_pitch_overlay,
     cancel_neural_train, clear_local_onnx_session_pool, curate_dataset_files_with_options,
     diagnose_neural_node, download_community_rvc_model, encode_wav_window_pcm16_b64,
@@ -25,7 +26,7 @@ use veora_core::{
     CoverArchiveRequest, CoverArchiveResult, DatasetCurationOutcome, DirectionOutcome,
     DuetCoverOutcome, DuetCoverRequest, ExportRequest, ExportResult, GestureKeyframe,
     HardwareStatus, LiveVcChunkResult, LiveVcPreviewConfig, LiveVcSession, LivingScene,
-    LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxStatus,
+    LocalOnnxConfig, LocalOnnxCtcAlignResult, LocalOnnxExecutionProvider, LocalOnnxStatus,
     ModelRecord, NeuralDiagnosticsReport, NeuralNodeConfig, NeuralNodeStatus, NeuralTrainJobStatus,
     NeuralTrainRequest, OnnxSessionPoolStats, PipelineOrchestrator, RegisterAssetInput,
     SceneDirector, StemAuditionWindow, SurgicalPatchRequest, SurgicalPatchResult, TrainJobState,
@@ -1372,6 +1373,10 @@ pub struct ConfigureLocalOnnxPayload {
     pub bwe_model_path: Option<String>,
     #[serde(default)]
     pub bwe_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub ctc_align_model_path: Option<String>,
+    #[serde(default)]
+    pub ctc_vocab_path: Option<String>,
     pub execution_provider: LocalOnnxExecutionProvider,
 }
 
@@ -1417,6 +1422,8 @@ fn apply_local_onnx_payload(
         prefer_fp16,
         bwe_model_path: normalize_opt_path(payload.bwe_model_path),
         bwe_sample_rate,
+        ctc_align_model_path: normalize_opt_path(payload.ctc_align_model_path),
+        ctc_vocab_path: normalize_opt_path(payload.ctc_vocab_path),
         execution_provider: payload.execution_provider,
         ..base
     }
@@ -1430,6 +1437,22 @@ pub async fn get_local_onnx_status(
     tokio::task::spawn_blocking(move || {
         let cfg = LocalOnnxConfig::load(&data_dir).map_err(|e| e.to_string())?;
         Ok(probe_local_onnx(&cfg))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn align_lyrics_local_onnx_cmd(
+    state: State<'_, AppState>,
+    audio_path: String,
+    plain_lyrics: String,
+) -> Result<LocalOnnxCtcAlignResult, String> {
+    let data_dir = state.orch.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = LocalOnnxConfig::load(&data_dir).map_err(|e| e.to_string())?;
+        align_wav_file_lyrics_local_onnx(std::path::Path::new(&audio_path), &plain_lyrics, &cfg)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

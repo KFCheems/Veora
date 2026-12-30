@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veora_core::{
-    batch_auto_patch_vocal_buffer_with_node, cancel_neural_train, clear_local_onnx_session_pool,
+    align_wav_file_lyrics_local_onnx, batch_auto_patch_vocal_buffer_with_node, cancel_neural_train,
+    clear_local_onnx_session_pool,
     curate_dataset_files_with_options, default_data_dir, diagnose_neural_node,
     download_community_rvc_model, enhance_wav_file_bandwidth_local_onnx, execute_autonomous_cover,
     execute_batch_cover_queue_with_progress, execute_duet_cover_file, export_cover_archive_bundle,
@@ -1916,6 +1917,14 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
             if let Some(bwe) = parse_arg(args, "--bwe-model") {
                 cfg.bwe_model_path = if bwe.trim().is_empty() { None } else { Some(bwe) };
             }
+            if let Some(ctc_m) = parse_arg(args, "--ctc-model") {
+                cfg.ctc_align_model_path =
+                    if ctc_m.trim().is_empty() { None } else { Some(ctc_m) };
+            }
+            if let Some(ctc_v) = parse_arg(args, "--ctc-vocab") {
+                cfg.ctc_vocab_path =
+                    if ctc_v.trim().is_empty() { None } else { Some(ctc_v) };
+            }
             if let Some(sr_str) = parse_arg(args, "--bwe-sr") {
                 cfg.bwe_sample_rate = sr_str
                     .parse::<u32>()
@@ -2008,7 +2017,7 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 return serde_json::to_string_pretty(&status).map_err(|e| e.to_string());
             }
             Ok(format!(
-                "[Veora Local ONNX] Saved config -> enabled={} ep={} fp16={} pool_max_mb={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2} bwe_ready={}",
+                "[Veora Local ONNX] Saved config -> enabled={} ep={} fp16={} pool_max_mb={} dylib_exists={} separator_ready={} rmvpe_ready={} contentvec_ready={} rvc_ready={} rvc_index_ready={} index_rate={:.2} bwe_ready={} ctc_align_ready={}",
                 status.enabled,
                 status.execution_provider.as_str(),
                 status.prefer_fp16,
@@ -2020,7 +2029,8 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 status.rvc_model_ready,
                 status.rvc_index_ready,
                 status.rvc_index_rate,
-                status.bwe_model_ready
+                status.bwe_model_ready,
+                status.ctc_align_model_ready && status.ctc_vocab_ready
             ))
         }
         "bwe" => {
@@ -2058,6 +2068,48 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 res.elapsed_ms
             ))
         }
+        "align" => {
+            let audio = parse_arg(args, "--audio")
+                .or_else(|| parse_arg(args, "--input"))
+                .ok_or_else(|| {
+                    "missing --audio <vocal.wav> for `veora onnx align`".to_string()
+                })?;
+            let lyrics_raw = if let Some(lpath) = parse_arg(args, "--lyrics") {
+                std::fs::read_to_string(&lpath)
+                    .map_err(|e| format!("failed to read --lyrics '{lpath}': {e}"))?
+            } else if let Some(ltext) = parse_arg(args, "--lyrics-text") {
+                ltext
+            } else {
+                return Err(
+                    "missing --lyrics <plain.txt> or --lyrics-text <text> for `veora onnx align`"
+                        .to_string(),
+                );
+            };
+            let cfg = LocalOnnxConfig::load(data_dir).map_err(|e| e.to_string())?;
+            let res = align_wav_file_lyrics_local_onnx(Path::new(&audio), &lyrics_raw, &cfg)
+                .map_err(|e| e.to_string())?;
+            if let Some(out_lrc) = parse_arg(args, "--output-lrc") {
+                std::fs::write(&out_lrc, &res.lrc_text)
+                    .map_err(|e| format!("failed to write --output-lrc '{out_lrc}': {e}"))?;
+            }
+            if let Some(out_srt) = parse_arg(args, "--output-srt") {
+                std::fs::write(&out_srt, &res.srt_text)
+                    .map_err(|e| format!("failed to write --output-srt '{out_srt}': {e}"))?;
+            }
+            if as_json {
+                return serde_json::to_string_pretty(&res).map_err(|e| e.to_string());
+            }
+            Ok(format!(
+                "[Veora Local ONNX CTC Align] {} | backend={} | {} lines | {} tokens | {} consonant-mask spans | avg_conf={:.1}% in {} ms",
+                audio,
+                res.backend,
+                res.parsed_lyrics.lines.len(),
+                res.aligned_tokens.len(),
+                res.consonant_mask.len(),
+                res.avg_confidence * 100.0,
+                res.elapsed_ms
+            ))
+        }
         "clear-pool" => {
             let released = clear_local_onnx_session_pool();
             let stats = local_onnx_session_pool_stats();
@@ -2070,7 +2122,7 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
             ))
         }
         other => Err(format!(
-            "Unknown onnx subcommand '{other}'. Expected: status | configure | bwe | clear-pool"
+            "Unknown onnx subcommand '{other}'. Expected: status | configure | bwe | align | clear-pool"
         )),
     }
 }

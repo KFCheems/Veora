@@ -1316,8 +1316,40 @@ export interface LocalOnnxStatus {
   bwe_model_ready?: boolean;
   bwe_model_path?: string | null;
   bwe_sample_rate?: number;
+  ctc_align_model_ready?: boolean;
+  ctc_align_model_path?: string | null;
+  ctc_vocab_ready?: boolean;
+  ctc_vocab_path?: string | null;
   session_pool?: OnnxSessionPoolStats;
   warnings: string[];
+}
+
+export interface AlignedTokenSpan {
+  line_index: number;
+  token: string;
+  start_sec: number;
+  end_sec: number;
+  confidence: number;
+  is_unvoiced_consonant: boolean;
+}
+
+export interface ConsonantProtectionSpan {
+  start_sec: number;
+  end_sec: number;
+  token: string;
+  confidence: number;
+}
+
+export interface LocalOnnxCtcAlignResult {
+  parsed_lyrics: ParsedLyrics;
+  lrc_text: string;
+  srt_text: string;
+  aligned_tokens: AlignedTokenSpan[];
+  consonant_mask: ConsonantProtectionSpan[];
+  avg_confidence: number;
+  frames_processed: number;
+  elapsed_ms: number;
+  backend: string;
 }
 
 export interface ConfigureLocalOnnxPayload {
@@ -1333,6 +1365,8 @@ export interface ConfigureLocalOnnxPayload {
   prefer_fp16?: boolean;
   bwe_model_path?: string | null;
   bwe_sample_rate?: number;
+  ctc_align_model_path?: string | null;
+  ctc_vocab_path?: string | null;
   execution_provider: LocalOnnxExecutionProvider;
 }
 

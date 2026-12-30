@@ -10,6 +10,7 @@
 //! - When compiled with `--features local-onnx`, missing `libonnxruntime` or missing `.onnx`
 //!   checkpoints fail closed instead of pretending DSP output is neural inference.
 
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs;
 use std::io::{BufReader, Read};
@@ -81,6 +82,15 @@ fn default_bwe_chunk_secs() -> f32 {
 
 fn default_bwe_overlap_secs() -> f32 {
     1.0
+}
+
+/// Canonical sample rate for Wav2Vec2 / HuBERT / MMS CTC forced alignment ONNX models (16 kHz mono).
+pub const CTC_ALIGN_SAMPLE_RATE: u32 = 16_000;
+/// Maximum CTC vocabulary file size accepted (4 MiB).
+pub const MAX_CTC_VOCAB_BYTES: usize = 4 * 1024 * 1024;
+
+fn default_ctc_frame_stride_ms() -> f32 {
+    20.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -189,6 +199,15 @@ pub struct LocalOnnxConfig {
     /// Hann crossfade overlap duration in seconds between adjacent BWE chunks (default: 1.0s).
     #[serde(default = "default_bwe_overlap_secs")]
     pub bwe_overlap_secs: f32,
+    /// Optional local Wav2Vec2 / HuBERT / MMS CTC `.onnx` checkpoint for millisecond lyric forced alignment.
+    #[serde(default)]
+    pub ctc_align_model_path: Option<String>,
+    /// Vocabulary file (`vocab.json` or newline-delimited `vocab.txt`) paired with `ctc_align_model_path`.
+    #[serde(default)]
+    pub ctc_vocab_path: Option<String>,
+    /// Nominal CTC frame stride in milliseconds (default: 20.0 ms for standard 320-sample @ 16 kHz Wav2Vec2/HuBERT).
+    #[serde(default = "default_ctc_frame_stride_ms")]
+    pub ctc_frame_stride_ms: f32,
 }
 
 impl Default for LocalOnnxConfig {
@@ -217,6 +236,9 @@ impl Default for LocalOnnxConfig {
             bwe_sample_rate: default_bwe_sample_rate(),
             bwe_chunk_secs: default_bwe_chunk_secs(),
             bwe_overlap_secs: default_bwe_overlap_secs(),
+            ctc_align_model_path: None,
+            ctc_vocab_path: None,
+            ctc_frame_stride_ms: default_ctc_frame_stride_ms(),
         }
     }
 }
@@ -499,6 +521,14 @@ pub struct LocalOnnxStatus {
     #[serde(default = "default_bwe_sample_rate")]
     pub bwe_sample_rate: u32,
     #[serde(default)]
+    pub ctc_align_model_ready: bool,
+    #[serde(default)]
+    pub ctc_align_model_path: Option<String>,
+    #[serde(default)]
+    pub ctc_vocab_ready: bool,
+    #[serde(default)]
+    pub ctc_vocab_path: Option<String>,
+    #[serde(default)]
     pub session_pool: OnnxSessionPoolStats,
     pub warnings: Vec<String>,
 }
@@ -522,6 +552,14 @@ impl LocalOnnxStatus {
 
     pub fn can_run_bwe(&self) -> bool {
         self.compiled_in && self.enabled && self.ort_dylib_exists && self.bwe_model_ready
+    }
+
+    pub fn can_run_ctc_align(&self) -> bool {
+        self.compiled_in
+            && self.enabled
+            && self.ort_dylib_exists
+            && self.ctc_align_model_ready
+            && self.ctc_vocab_ready
     }
 
     pub fn can_run_rvc_with_override(&self, override_model_path: Option<&str>) -> bool {
@@ -588,6 +626,561 @@ pub struct LocalOnnxBweResult {
     pub chunks_processed: usize,
     pub input_cutoff_hz: f32,
     pub output_cutoff_hz: f32,
+}
+
+// ============================================================================
+// Pure-Rust CTC Forced Alignment & Unvoiced Consonant Protection Mask
+// ============================================================================
+
+/// Single aligned character/phoneme/word token emitted by monotonic CTC Viterbi decoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlignedTokenSpan {
+    pub line_index: usize,
+    pub token: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub confidence: f32,
+    pub is_unvoiced_consonant: bool,
+}
+
+/// Protected unvoiced consonant time span (sibilants/plosives/fricatives) derived from CTC
+/// forced alignment for pitch-tuner & surgical-patch articulation preservation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsonantProtectionSpan {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub token: String,
+    pub confidence: f32,
+}
+
+/// Complete output from Local ONNX CTC Forced Alignment (`Wav2Vec2` / `HuBERT` / `MMS`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalOnnxCtcAlignResult {
+    pub parsed_lyrics: crate::lyrics::ParsedLyrics,
+    pub lrc_text: String,
+    pub srt_text: String,
+    pub aligned_tokens: Vec<AlignedTokenSpan>,
+    pub consonant_mask: Vec<ConsonantProtectionSpan>,
+    pub avg_confidence: f32,
+    pub frames_processed: usize,
+    pub elapsed_ms: u64,
+    pub backend: String,
+}
+
+/// Pure-Rust CTC vocabulary table loaded from HuggingFace `vocab.json` or newline `vocab.txt`.
+#[derive(Debug, Clone)]
+pub struct CtcVocabulary {
+    pub blank_id: usize,
+    pub word_delim_id: Option<usize>,
+    pub vocab_size: usize,
+    token_to_id: HashMap<String, usize>,
+    id_to_token: Vec<String>,
+}
+
+/// Returns `true` for voiceless plosives, fricatives, and affricates across English/Latin,
+/// Pinyin/Romaji initials, and IPA symbols so pitch correction never smears crisp articulation.
+pub fn is_unvoiced_consonant_token(token: &str) -> bool {
+    let norm = token.trim().to_lowercase();
+    matches!(
+        norm.as_str(),
+        "p" | "t"
+            | "k"
+            | "f"
+            | "s"
+            | "h"
+            | "c"
+            | "q"
+            | "x"
+            | "sh"
+            | "ch"
+            | "th"
+            | "ph"
+            | "ts"
+            | "ʃ"
+            | "θ"
+            | "tʃ"
+            | "ɸ"
+            | "ɕ"
+            | "ʂ"
+            | "tɕ"
+            | "tʂ"
+            | "ʔ"
+    )
+}
+
+impl CtcVocabulary {
+    /// Parse a HuggingFace `vocab.json` (`{"<pad>": 0, "a": 7, "|": 4, ...}`) or plain
+    /// newline-delimited `vocab.txt` (1 token per line, 0-indexed).
+    pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
+        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Other("CTC vocabulary file is empty".to_string()));
+        }
+        let mut pairs: Vec<(String, usize)> = Vec::new();
+        if trimmed.starts_with('{') {
+            let map: HashMap<String, usize> = serde_json::from_str(trimmed)
+                .map_err(|e| CoreError::Other(format!("invalid CTC vocab.json: {e}")))?;
+            for (tok, id) in map {
+                pairs.push((tok, id));
+            }
+        } else {
+            for (id, line) in trimmed.lines().enumerate() {
+                let tok = line.trim_end_matches('\r').to_string();
+                pairs.push((tok, id));
+            }
+        }
+        if pairs.is_empty() {
+            return Err(CoreError::Other(
+                "CTC vocabulary contains zero tokens".to_string(),
+            ));
+        }
+        let max_id = pairs.iter().map(|(_, id)| *id).max().unwrap_or(0);
+        if max_id >= 65_536 {
+            return Err(CoreError::Other(format!(
+                "CTC vocabulary max token id {max_id} exceeds 65535 safety cap"
+            )));
+        }
+        let vocab_size = max_id + 1;
+        let mut id_to_token = vec![String::new(); vocab_size];
+        let mut token_to_id = HashMap::with_capacity(pairs.len() * 2);
+        let mut blank_id: Option<usize> = None;
+        let mut word_delim_id: Option<usize> = None;
+
+        for (tok, id) in pairs {
+            id_to_token[id] = tok.clone();
+            let lower = tok.to_lowercase();
+            if blank_id.is_none()
+                && matches!(
+                    lower.as_str(),
+                    "<pad>" | "<blank>" | "[pad]" | "[blank]" | "<eps>" | "-"
+                )
+            {
+                blank_id = Some(id);
+            }
+            if word_delim_id.is_none() && matches!(tok.as_str(), "|" | " " | "▁") {
+                word_delim_id = Some(id);
+            }
+            token_to_id.entry(tok).or_insert(id);
+            token_to_id.entry(lower).or_insert(id);
+        }
+
+        Ok(Self {
+            blank_id: blank_id.unwrap_or(0),
+            word_delim_id,
+            vocab_size,
+            token_to_id,
+            id_to_token,
+        })
+    }
+
+    /// Load a CTC vocabulary file from disk with a TOCTOU-free 4 MiB read cap.
+    pub fn load_file(path: &Path) -> Result<Self, CoreError> {
+        let file = fs::File::open(path)?;
+        let mut buf = Vec::new();
+        file.take((MAX_CTC_VOCAB_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_CTC_VOCAB_BYTES {
+            return Err(CoreError::Other(format!(
+                "CTC vocabulary '{}' exceeds {} byte cap",
+                path.display(),
+                MAX_CTC_VOCAB_BYTES
+            )));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|e| CoreError::Other(format!("CTC vocabulary is not valid UTF-8: {e}")))?;
+        Self::parse_str(&raw)
+    }
+
+    pub fn lookup(&self, tok: &str) -> Option<usize> {
+        self.token_to_id
+            .get(tok)
+            .copied()
+            .or_else(|| self.token_to_id.get(&tok.to_lowercase()).copied())
+    }
+
+    pub fn token_str(&self, id: usize) -> &str {
+        self.id_to_token.get(id).map(String::as_str).unwrap_or("")
+    }
+}
+
+/// Pure-Rust monotonic Viterbi CTC forced alignment over `[num_frames, vocab_size]` logits.
+///
+/// Aligns plain-text multi-line lyrics (preserving optional `[A]`/`[B]`/`[合]` speaker tags)
+/// into millisecond-accurate `ParsedLyrics`, LRC/SRT exports, per-token spans, and a merged
+/// unvoiced-consonant protection mask for Mode 1/3 pitch tuning and surgical repair.
+pub fn ctc_viterbi_forced_align(
+    logits: &[f32],
+    num_frames: usize,
+    vocab_size: usize,
+    frame_stride_ms: f32,
+    plain_lyrics: &str,
+    vocab: &CtcVocabulary,
+) -> Result<LocalOnnxCtcAlignResult, CoreError> {
+    if num_frames == 0 || vocab_size == 0 {
+        return Err(CoreError::Other(
+            "CTC forced alignment requires non-empty logits (num_frames > 0, vocab_size > 0)"
+                .to_string(),
+        ));
+    }
+    let expected_len = num_frames.saturating_mul(vocab_size);
+    if logits.len() < expected_len {
+        return Err(CoreError::Other(format!(
+            "CTC logits buffer too short: got {}, expected {} ({}x{})",
+            logits.len(),
+            expected_len,
+            num_frames,
+            vocab_size
+        )));
+    }
+    if vocab.blank_id >= vocab_size {
+        return Err(CoreError::Other(format!(
+            "CTC blank_id {} out of range for model vocab_size {}",
+            vocab.blank_id, vocab_size
+        )));
+    }
+    let stride_sec = if frame_stride_ms.is_finite() {
+        (frame_stride_ms.clamp(5.0, 100.0) as f64) / 1000.0
+    } else {
+        0.020
+    };
+
+    // 1. Parse non-empty lyric lines and tokenize against the CTC vocabulary.
+    struct TargetToken {
+        line_index: usize,
+        token_id: usize,
+        display: String,
+        is_delim: bool,
+    }
+    let mut clean_lines: Vec<(Option<crate::lyrics::LyricSpeakerTag>, String)> = Vec::new();
+    let mut targets: Vec<TargetToken> = Vec::new();
+
+    for raw_line in plain_lyrics
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(plain_lyrics)
+        .lines()
+    {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (speaker_tag, body) = crate::lyrics::extract_speaker_tag(trimmed);
+        if body.is_empty() {
+            continue;
+        }
+        let line_idx = clean_lines.len();
+        let start_tok_count = targets.len();
+        let words: Vec<&str> = body.split_whitespace().collect();
+        for (wi, word) in words.iter().enumerate() {
+            if wi > 0 {
+                if let Some(delim_id) = vocab.word_delim_id {
+                    if delim_id < vocab_size && delim_id != vocab.blank_id {
+                        targets.push(TargetToken {
+                            line_index: line_idx,
+                            token_id: delim_id,
+                            display: "|".to_string(),
+                            is_delim: true,
+                        });
+                    }
+                }
+            }
+            // Prefer exact multi-char / phoneme token match when present in vocab; otherwise
+            // tokenize character-by-character (standard Wav2Vec2 / HuBERT / MMS CTC).
+            if let Some(id) = vocab.lookup(word) {
+                if id < vocab_size && id != vocab.blank_id {
+                    targets.push(TargetToken {
+                        line_index: line_idx,
+                        token_id: id,
+                        display: (*word).to_string(),
+                        is_delim: false,
+                    });
+                    continue;
+                }
+            }
+            let mut ch_buf = [0u8; 4];
+            for ch in word.chars() {
+                if ch.is_control() || ch.is_ascii_punctuation() {
+                    continue;
+                }
+                let s = ch.encode_utf8(&mut ch_buf);
+                if let Some(id) = vocab.lookup(s) {
+                    if id < vocab_size && id != vocab.blank_id {
+                        targets.push(TargetToken {
+                            line_index: line_idx,
+                            token_id: id,
+                            display: s.to_string(),
+                            is_delim: false,
+                        });
+                    }
+                }
+            }
+        }
+        if targets.len() > start_tok_count {
+            clean_lines.push((speaker_tag, body));
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(CoreError::Other(
+            "No characters/tokens in plain_lyrics matched the configured CTC vocabulary"
+                .to_string(),
+        ));
+    }
+
+    // Minimum frames required for a valid CTC path = L + count(consecutive duplicate token_ids).
+    let mut min_frames = targets.len();
+    for w in targets.windows(2) {
+        if w[0].token_id == w[1].token_id {
+            min_frames += 1;
+        }
+    }
+    if num_frames < min_frames {
+        return Err(CoreError::Other(format!(
+            "Audio too short for CTC forced alignment: {num_frames} frames < minimum {min_frames} required for {} lyric tokens",
+            targets.len()
+        )));
+    }
+
+    // 2. Build expanded CTC state lattice: [blank, t_0, blank, t_1, ..., t_{L-1}, blank].
+    let num_states = 2 * targets.len() + 1;
+    let mut states = vec![vocab.blank_id; num_states];
+    for (k, tok) in targets.iter().enumerate() {
+        states[2 * k + 1] = tok.token_id;
+    }
+
+    // 3. Monotonic Viterbi DP with O(V) streaming log-softmax and compact 1-byte backpointers.
+    let neg_inf = f32::NEG_INFINITY;
+    let mut dp_prev = vec![neg_inf; num_states];
+    let mut dp_curr = vec![neg_inf; num_states];
+    let mut log_probs = vec![0.0_f32; vocab_size];
+    let mut backptr = vec![0u8; num_frames * num_states];
+    let mut frame_tok_lp: Vec<f32> = Vec::with_capacity(num_frames);
+
+    let compute_log_softmax = |row: &[f32], out: &mut [f32]| {
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in row {
+            let clean = if v.is_finite() { v } else { 0.0 };
+            if clean > max_v {
+                max_v = clean;
+            }
+        }
+        if !max_v.is_finite() {
+            max_v = 0.0;
+        }
+        let mut sum_exp = 0.0_f64;
+        for &v in row {
+            let clean = if v.is_finite() { v } else { 0.0 };
+            sum_exp += ((clean - max_v) as f64).exp();
+        }
+        let log_z = max_v + (sum_exp.max(1e-30).ln() as f32);
+        for (dst, &v) in out.iter_mut().zip(row.iter()) {
+            let clean = if v.is_finite() { v } else { 0.0 };
+            *dst = clean - log_z;
+        }
+    };
+
+    compute_log_softmax(&logits[0..vocab_size], &mut log_probs);
+    dp_prev[0] = log_probs[states[0]];
+    if num_states > 1 {
+        dp_prev[1] = log_probs[states[1]];
+    }
+
+    // Keep per-frame chosen log-prob after backtracking by storing only state path; we'll recompute
+    // exact confidence from the aligned frames in a single pass.
+    for t in 1..num_frames {
+        let row = &logits[t * vocab_size..(t + 1) * vocab_size];
+        compute_log_softmax(row, &mut log_probs);
+        dp_curr.fill(neg_inf);
+        let bp_row = &mut backptr[t * num_states..(t + 1) * num_states];
+
+        for s in 0..num_states {
+            let mut best = dp_prev[s];
+            let mut best_delta = 0u8;
+
+            if s >= 1 && dp_prev[s - 1] > best {
+                best = dp_prev[s - 1];
+                best_delta = 1;
+            }
+            if s >= 2
+                && states[s] != vocab.blank_id
+                && states[s] != states[s - 2]
+                && dp_prev[s - 2] > best
+            {
+                best = dp_prev[s - 2];
+                best_delta = 2;
+            }
+            if best.is_finite() {
+                dp_curr[s] = best + log_probs[states[s]];
+                bp_row[s] = best_delta;
+            }
+        }
+        std::mem::swap(&mut dp_prev, &mut dp_curr);
+    }
+
+    // 4. Backtrack optimal monotonic state path.
+    let end_s = if num_states >= 2 && dp_prev[num_states - 2] > dp_prev[num_states - 1] {
+        num_states - 2
+    } else {
+        num_states - 1
+    };
+    if !dp_prev[end_s].is_finite() {
+        return Err(CoreError::Other(
+            "CTC Viterbi forced alignment found no finite path".to_string(),
+        ));
+    }
+
+    let mut path = vec![0usize; num_frames];
+    let mut cur = end_s;
+    for t in (0..num_frames).rev() {
+        path[t] = cur;
+        if t > 0 {
+            let delta = backptr[t * num_states + cur] as usize;
+            cur = cur.saturating_sub(delta);
+        }
+    }
+
+    // Compute exact per-frame posterior probability on the optimal path.
+    for (t, &s) in path.iter().enumerate() {
+        let row = &logits[t * vocab_size..(t + 1) * vocab_size];
+        compute_log_softmax(row, &mut log_probs);
+        frame_tok_lp.push(log_probs[states[s]]);
+    }
+
+    // 5. Extract per-token millisecond spans & unvoiced consonant protection spans.
+    let mut tok_start: Vec<Option<usize>> = vec![None; targets.len()];
+    let mut tok_end: Vec<usize> = vec![0; targets.len()];
+    let mut tok_lp_sum: Vec<f64> = vec![0.0; targets.len()];
+    let mut tok_lp_cnt: Vec<usize> = vec![0; targets.len()];
+
+    for (t, &s) in path.iter().enumerate() {
+        if s % 2 == 1 {
+            let k = s / 2;
+            if tok_start[k].is_none() {
+                tok_start[k] = Some(t);
+            }
+            tok_end[k] = t + 1;
+            tok_lp_sum[k] += frame_tok_lp[t] as f64;
+            tok_lp_cnt[k] += 1;
+        }
+    }
+
+    let round_ms = |v: f64| -> f64 { (v.max(0.0) * 1000.0).round() / 1000.0 };
+    let mut aligned_tokens: Vec<AlignedTokenSpan> = Vec::with_capacity(targets.len());
+    let mut line_start: Vec<Option<f64>> = vec![None; clean_lines.len()];
+    let mut line_end: Vec<f64> = vec![0.0; clean_lines.len()];
+    let mut raw_consonants: Vec<ConsonantProtectionSpan> = Vec::new();
+    let mut conf_sum = 0.0_f64;
+    let mut conf_cnt = 0usize;
+
+    for (k, tok) in targets.iter().enumerate() {
+        if tok.is_delim {
+            continue;
+        }
+        let Some(sf) = tok_start[k] else {
+            continue;
+        };
+        let ef = tok_end[k].max(sf + 1);
+        let start_sec = round_ms(sf as f64 * stride_sec);
+        let end_sec = round_ms(ef as f64 * stride_sec);
+        let mean_lp = if tok_lp_cnt[k] > 0 {
+            tok_lp_sum[k] / tok_lp_cnt[k] as f64
+        } else {
+            -10.0
+        };
+        let confidence = (mean_lp.exp() as f32).clamp(0.0, 1.0);
+        conf_sum += confidence as f64;
+        conf_cnt += 1;
+
+        let is_unvoiced = is_unvoiced_consonant_token(&tok.display);
+        if is_unvoiced {
+            raw_consonants.push(ConsonantProtectionSpan {
+                start_sec: round_ms((start_sec - 0.010).max(0.0)),
+                end_sec: round_ms(end_sec + 0.010),
+                token: tok.display.clone(),
+                confidence,
+            });
+        }
+
+        let li = tok.line_index;
+        if line_start[li].is_none() {
+            line_start[li] = Some(start_sec);
+        }
+        if end_sec > line_end[li] {
+            line_end[li] = end_sec;
+        }
+
+        aligned_tokens.push(AlignedTokenSpan {
+            line_index: li,
+            token: tok.display.clone(),
+            start_sec,
+            end_sec,
+            confidence,
+            is_unvoiced_consonant: is_unvoiced,
+        });
+    }
+
+    // Merge overlapping padded consonant protection spans.
+    let mut consonant_mask: Vec<ConsonantProtectionSpan> = Vec::with_capacity(raw_consonants.len());
+    for span in raw_consonants {
+        if let Some(last) = consonant_mask.last_mut() {
+            if span.start_sec <= last.end_sec + 0.005 {
+                last.end_sec = last.end_sec.max(span.end_sec);
+                last.confidence = last.confidence.max(span.confidence);
+                if !last.token.ends_with(&span.token) && last.token.len() < 12 {
+                    last.token.push_str(&span.token);
+                }
+                continue;
+            }
+        }
+        consonant_mask.push(span);
+    }
+
+    // Assemble ParsedLyrics + LRC + SRT.
+    let total_dur = round_ms(num_frames as f64 * stride_sec);
+    let mut lyric_lines: Vec<crate::lyrics::LyricLine> = Vec::with_capacity(clean_lines.len());
+    let mut has_speaker_tags = false;
+    for (li, (speaker_tag, text)) in clean_lines.into_iter().enumerate() {
+        let Some(s_sec) = line_start[li] else {
+            continue;
+        };
+        if speaker_tag.is_some() {
+            has_speaker_tags = true;
+        }
+        let e_sec = line_end[li].max(round_ms(s_sec + stride_sec));
+        lyric_lines.push(crate::lyrics::LyricLine {
+            index: lyric_lines.len(),
+            start_sec: s_sec,
+            end_sec: e_sec,
+            text,
+            speaker_tag,
+        });
+    }
+
+    let parsed_lyrics = crate::lyrics::ParsedLyrics {
+        format: crate::lyrics::LyricFormat::Lrc,
+        offset_ms: 0,
+        duration_sec: total_dur,
+        has_speaker_tags,
+        lines: lyric_lines,
+    };
+    let lrc_text = crate::lyrics::format_parsed_lyrics_as_lrc(&parsed_lyrics);
+    let srt_text = crate::lyrics::format_parsed_lyrics_as_srt(&parsed_lyrics);
+    let avg_confidence = if conf_cnt > 0 {
+        (conf_sum / conf_cnt as f64) as f32
+    } else {
+        0.0
+    };
+
+    Ok(LocalOnnxCtcAlignResult {
+        parsed_lyrics,
+        lrc_text,
+        srt_text,
+        aligned_tokens,
+        consonant_mask,
+        avg_confidence,
+        frames_processed: num_frames,
+        elapsed_ms: 0,
+        backend: "pure-rust:ctc-viterbi".to_string(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,6 +1299,18 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         .map(Path::new)
         .map(non_empty_file_exists)
         .unwrap_or(false);
+    let ctc_align_ready = cfg
+        .ctc_align_model_path
+        .as_deref()
+        .map(Path::new)
+        .map(non_empty_file_exists)
+        .unwrap_or(false);
+    let ctc_vocab_ready = cfg
+        .ctc_vocab_path
+        .as_deref()
+        .map(Path::new)
+        .map(non_empty_file_exists)
+        .unwrap_or(false);
     let rvc_index_rate = if cfg.rvc_index_rate.is_finite() {
         cfg.rvc_index_rate.clamp(0.0, 1.0)
     } else {
@@ -756,6 +1361,24 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
                 .to_string(),
         );
     }
+    if cfg.ctc_align_model_path.is_some() && !ctc_align_ready {
+        warnings.push(
+            "Configured CTC forced-alignment (Wav2Vec2 / HuBERT) `.onnx` checkpoint does not exist or is empty."
+                .to_string(),
+        );
+    }
+    if cfg.ctc_vocab_path.is_some() && !ctc_vocab_ready {
+        warnings.push(
+            "Configured CTC vocabulary (`vocab.json` / `vocab.txt`) does not exist or is empty."
+                .to_string(),
+        );
+    }
+    if ctc_align_ready && !ctc_vocab_ready {
+        warnings.push(
+            "CTC alignment `.onnx` model is set, but `ctc_vocab_path` is missing; configure `--ctc-vocab <vocab.json>`."
+                .to_string(),
+        );
+    }
 
     let session_pool_max_mb = cfg.session_pool_max_mb.min(16_384);
     let mut session_pool = local_onnx_session_pool_stats();
@@ -786,6 +1409,10 @@ pub fn probe_local_onnx(cfg: &LocalOnnxConfig) -> LocalOnnxStatus {
         bwe_model_ready: bwe_ready,
         bwe_model_path: cfg.bwe_model_path.clone(),
         bwe_sample_rate: cfg.bwe_sample_rate.clamp(16_000, 96_000),
+        ctc_align_model_ready: ctc_align_ready,
+        ctc_align_model_path: cfg.ctc_align_model_path.clone(),
+        ctc_vocab_ready,
+        ctc_vocab_path: cfg.ctc_vocab_path.clone(),
         session_pool,
         warnings,
     }
@@ -2691,13 +3318,191 @@ mod runtime {
         export_wav(&res.audio, output_path, WavBitDepth::Int24, res.audio.sample_rate)?;
         Ok(res)
     }
+
+    /// Run pure-Rust Local ONNX Wav2Vec2 / HuBERT / MMS CTC forced alignment on an in-memory
+    /// vocal [`AudioBuffer`] and plain-text lyrics (with optional `[A]`/`[B]`/`[合]` tags).
+    ///
+    /// Returns millisecond-accurate `ParsedLyrics`, LRC/SRT text, per-token spans, and a merged
+    /// unvoiced-consonant protection mask for Mode 1/3 pitch tuning & surgical repair.
+    pub fn align_lyrics_local_onnx(
+        vocal: &AudioBuffer,
+        plain_lyrics: &str,
+        cfg: &LocalOnnxConfig,
+    ) -> Result<LocalOnnxCtcAlignResult, CoreError> {
+        let t0 = Instant::now();
+        if !cfg.enabled {
+            return Err(CoreError::Other(
+                "local ONNX backend is disabled; enable via `veora onnx configure --enable`"
+                    .to_string(),
+            ));
+        }
+        let model_path = cfg.ctc_align_model_path.as_deref().ok_or_else(|| {
+            CoreError::ModelNotFound(
+                "local_onnx.ctc_align_model_path is not configured (configure a Wav2Vec2/HuBERT CTC `.onnx` checkpoint)"
+                    .to_string(),
+            )
+        })?;
+        let vocab_path = cfg.ctc_vocab_path.as_deref().ok_or_else(|| {
+            CoreError::ModelNotFound(
+                "local_onnx.ctc_vocab_path is not configured (configure matching `vocab.json` or `vocab.txt`)"
+                    .to_string(),
+            )
+        })?;
+        if vocal.num_frames() == 0 {
+            return Err(CoreError::Other(
+                "cannot run CTC forced alignment on empty vocal buffer".to_string(),
+            ));
+        }
+        if plain_lyrics.trim().is_empty() {
+            return Err(CoreError::Other(
+                "cannot run CTC forced alignment on empty lyrics".to_string(),
+            ));
+        }
+
+        let vocab = CtcVocabulary::load_file(Path::new(vocab_path))?;
+        let resampled_16k = if vocal.sample_rate != CTC_ALIGN_SAMPLE_RATE {
+            Some(resample_buffer(vocal, CTC_ALIGN_SAMPLE_RATE)?)
+        } else {
+            None
+        };
+        let work_buf = resampled_16k.as_ref().unwrap_or(vocal);
+        let n_16k = work_buf.num_frames();
+        let mut mono_16k = vec![0.0_f32; n_16k];
+        if work_buf.channels.len() >= 2 {
+            let l = &work_buf.channels[0];
+            let r = &work_buf.channels[1];
+            for i in 0..n_16k {
+                let s = 0.5 * (l[i] + r[i]);
+                mono_16k[i] = if s.is_finite() { s } else { 0.0 };
+            }
+        } else if let Some(ch0) = work_buf.channels.first() {
+            for (dst, &s) in mono_16k.iter_mut().zip(ch0.iter()) {
+                *dst = if s.is_finite() { s } else { 0.0 };
+            }
+        }
+        drop(resampled_16k);
+
+        // Wav2Vec2 / HuBERT canonical zero-mean unit-variance waveform normalization.
+        let mean = mono_16k.iter().map(|&x| x as f64).sum::<f64>() / (n_16k.max(1) as f64);
+        let var = mono_16k
+            .iter()
+            .map(|&x| {
+                let d = x as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (n_16k.max(1) as f64);
+        let inv_std = (1.0 / (var + 1e-7).sqrt()) as f32;
+        let mean_f = mean as f32;
+        for s in &mut mono_16k {
+            *s = (*s - mean_f) * inv_std;
+        }
+
+        let env = get_or_init_ort_env(cfg)?;
+        let (session_arc, ep_label) = acquire_cached_session(&env, Path::new(model_path), cfg)?;
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| CoreError::Other("local ONNX CTC session mutex poisoned".to_string()))?;
+
+        // Process in bounded 30-second chunks to avoid O(T^2) self-attention memory blowup on long songs.
+        let chunk_samples = 30 * CTC_ALIGN_SAMPLE_RATE as usize;
+        let mut all_logits: Vec<f32> = Vec::new();
+        let mut total_frames: usize = 0;
+        let mut detected_vocab: usize = 0;
+
+        let mut offset = 0usize;
+        while offset < n_16k {
+            let end = (offset + chunk_samples).min(n_16k);
+            let chunk = mono_16k[offset..end].to_vec();
+            let chunk_len = chunk.len();
+            if chunk_len < 400 {
+                break;
+            }
+            let tensor = Tensor::from_array(([1usize, chunk_len], chunk))
+                .map_err(|e| CoreError::Other(format!("ort CTC input tensor failed: {e}")))?;
+            let outputs = session
+                .run(ort::inputs![tensor])
+                .map_err(|e| CoreError::Other(format!("ort CTC inference failed: {e}")))?;
+            if outputs.len() == 0 {
+                return Err(CoreError::Other(
+                    "CTC ONNX model returned zero outputs".to_string(),
+                ));
+            }
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| CoreError::Other(format!("ort CTC output extract failed: {e}")))?;
+            let (t_chunk, v_chunk) = match shape.len() {
+                3 => (shape[1].max(0) as usize, shape[2].max(0) as usize),
+                2 => (shape[0].max(0) as usize, shape[1].max(0) as usize),
+                other => {
+                    return Err(CoreError::Other(format!(
+                        "unexpected CTC ONNX output rank {other} (expected [1, T, V] or [T, V])"
+                    )));
+                }
+            };
+            if t_chunk == 0 || v_chunk == 0 || data.len() < t_chunk * v_chunk {
+                return Err(CoreError::Other(format!(
+                    "malformed CTC ONNX logits shape [{t_chunk}, {v_chunk}] (len={})",
+                    data.len()
+                )));
+            }
+            if detected_vocab == 0 {
+                detected_vocab = v_chunk;
+            } else if detected_vocab != v_chunk {
+                return Err(CoreError::Other(format!(
+                    "inconsistent CTC vocab dim across chunks: {detected_vocab} vs {v_chunk}"
+                )));
+            }
+            all_logits.extend_from_slice(&data[..t_chunk * v_chunk]);
+            total_frames += t_chunk;
+            offset = end;
+        }
+        drop(session);
+        drop(mono_16k);
+
+        if total_frames == 0 || detected_vocab == 0 {
+            return Err(CoreError::Other(
+                "CTC ONNX model produced zero alignment frames".to_string(),
+            ));
+        }
+        let actual_stride_ms = ((n_16k as f64 / CTC_ALIGN_SAMPLE_RATE as f64) * 1000.0
+            / total_frames as f64) as f32;
+        let stride_ms = if actual_stride_ms.is_finite() && (5.0..=100.0).contains(&actual_stride_ms) {
+            actual_stride_ms
+        } else {
+            cfg.ctc_frame_stride_ms
+        };
+
+        let mut res = ctc_viterbi_forced_align(
+            &all_logits,
+            total_frames,
+            detected_vocab,
+            stride_ms,
+            plain_lyrics,
+            &vocab,
+        )?;
+        res.elapsed_ms = t0.elapsed().as_millis() as u64;
+        res.backend = format!("local-onnx:ctc-align:{ep_label}");
+        Ok(res)
+    }
+
+    /// Decode a vocal audio file and run local ONNX CTC forced alignment against plain-text lyrics.
+    pub fn align_wav_file_lyrics_local_onnx(
+        audio_path: &Path,
+        plain_lyrics: &str,
+        cfg: &LocalOnnxConfig,
+    ) -> Result<LocalOnnxCtcAlignResult, CoreError> {
+        let buf = decode_audio_file(audio_path)?;
+        align_lyrics_local_onnx(&buf, plain_lyrics, cfg)
+    }
 }
 
 #[cfg(feature = "local-onnx")]
 pub use runtime::{
-    convert_vocal_rvc_local_onnx, enhance_bandwidth_local_onnx,
-    enhance_wav_file_bandwidth_local_onnx, extract_contentvec_local_onnx,
-    extract_f0_rmvpe_local_onnx, separate_stems_local_onnx, separate_wav_file_local_onnx,
+    align_lyrics_local_onnx, align_wav_file_lyrics_local_onnx, convert_vocal_rvc_local_onnx,
+    enhance_bandwidth_local_onnx, enhance_wav_file_bandwidth_local_onnx,
+    extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx, separate_stems_local_onnx,
+    separate_wav_file_local_onnx,
 };
 
 #[cfg(not(feature = "local-onnx"))]
@@ -2777,6 +3582,30 @@ pub fn enhance_wav_file_bandwidth_local_onnx(
 ) -> Result<LocalOnnxBweResult, CoreError> {
     Err(CoreError::Other(
         "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` and configure an Apollo/FlashSR `.onnx` checkpoint for neural bandwidth extension."
+            .to_string(),
+    ))
+}
+
+#[cfg(not(feature = "local-onnx"))]
+pub fn align_lyrics_local_onnx(
+    _vocal: &AudioBuffer,
+    _plain_lyrics: &str,
+    _cfg: &LocalOnnxConfig,
+) -> Result<LocalOnnxCtcAlignResult, CoreError> {
+    Err(CoreError::Other(
+        "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` and configure a Wav2Vec2/HuBERT CTC `.onnx` checkpoint + `vocab.json` for forced lyric alignment."
+            .to_string(),
+    ))
+}
+
+#[cfg(not(feature = "local-onnx"))]
+pub fn align_wav_file_lyrics_local_onnx(
+    _audio_path: &Path,
+    _plain_lyrics: &str,
+    _cfg: &LocalOnnxConfig,
+) -> Result<LocalOnnxCtcAlignResult, CoreError> {
+    Err(CoreError::Other(
+        "local-onnx feature is not compiled into this binary; rebuild with `--features local-onnx` and configure a Wav2Vec2/HuBERT CTC `.onnx` checkpoint + `vocab.json` for forced lyric alignment."
             .to_string(),
     ))
 }
@@ -3328,5 +4157,101 @@ mod tests {
         assert_eq!(short_reconciled, vec![0.5, 0.0, 1.5, 0.0, 0.0]);
         let long_reconciled = reconcile_bwe_chunk_output(&[0.1, -0.2, 0.3, 0.4], 2);
         assert_eq!(long_reconciled, vec![0.1, -0.2]);
+    }
+
+    #[test]
+    fn ctc_viterbi_forced_alignment_recovers_exact_spans_speaker_tags_and_consonant_mask() {
+        let vocab_json = r#"{"<pad>":0,"|":1,"s":2,"t":3,"a":4,"r":5,"o":6,"p":7}"#;
+        let vocab = CtcVocabulary::parse_str(vocab_json).unwrap();
+        assert_eq!(vocab.blank_id, 0);
+        assert_eq!(vocab.word_delim_id, Some(1));
+
+        // 20 frames @ 20 ms = 0.400 s
+        // Line 1: "[A] star" -> s(2), t(3), a(4), r(5) at frames [2..4], [4..6], [6..8], [8..10]
+        // Line 2: "[B] pop"  -> p(7), o(6), p(7)       at frames [12..14], [14..16], [16..18]
+        let num_frames = 20usize;
+        let vocab_size = 8usize;
+        let mut logits = vec![-6.0_f32; num_frames * vocab_size];
+        let mut set_peak = |frame: usize, tok: usize| {
+            logits[frame * vocab_size + tok] = 6.0;
+        };
+        for f in [0, 1, 10, 11, 18, 19] {
+            set_peak(f, 0);
+        }
+        for f in 2..4 {
+            set_peak(f, 2); // s
+        }
+        for f in 4..6 {
+            set_peak(f, 3); // t
+        }
+        for f in 6..8 {
+            set_peak(f, 4); // a
+        }
+        for f in 8..10 {
+            set_peak(f, 5); // r
+        }
+        for f in 12..14 {
+            set_peak(f, 7); // p
+        }
+        for f in 14..16 {
+            set_peak(f, 6); // o
+        }
+        for f in 16..18 {
+            set_peak(f, 7); // p
+        }
+
+        let res = ctc_viterbi_forced_align(
+            &logits,
+            num_frames,
+            vocab_size,
+            20.0,
+            "[A] star\n[B] pop",
+            &vocab,
+        )
+        .unwrap();
+
+        assert_eq!(res.parsed_lyrics.lines.len(), 2);
+        assert!(res.parsed_lyrics.has_speaker_tags);
+        assert_eq!(
+            res.parsed_lyrics.lines[0].speaker_tag,
+            Some(crate::lyrics::LyricSpeakerTag::LeadA)
+        );
+        assert!((res.parsed_lyrics.lines[0].start_sec - 0.04).abs() <= 0.021);
+        assert!((res.parsed_lyrics.lines[0].end_sec - 0.20).abs() <= 0.021);
+        assert_eq!(
+            res.parsed_lyrics.lines[1].speaker_tag,
+            Some(crate::lyrics::LyricSpeakerTag::LeadB)
+        );
+        assert!((res.parsed_lyrics.lines[1].start_sec - 0.24).abs() <= 0.021);
+        assert!(res.avg_confidence > 0.90);
+        // Unvoiced consonants s+t (merged), p, p must produce consonant protection spans.
+        assert!(
+            res.consonant_mask.len() >= 3,
+            "expected >= 3 consonant protection spans (st, p, p), got {:?}",
+            res.consonant_mask
+        );
+        // LRC and SRT roundtrip cleanly through lyrics::parse_lyrics_text.
+        let reparsed_lrc = crate::lyrics::parse_lyrics_text(&res.lrc_text, None).unwrap();
+        assert_eq!(reparsed_lrc.lines.len(), 2);
+        let reparsed_srt = crate::lyrics::parse_lyrics_text(&res.srt_text, None).unwrap();
+        assert_eq!(reparsed_srt.lines.len(), 2);
+    }
+
+    #[test]
+    fn ctc_alignment_handles_nan_logits_and_fails_closed_when_unconfigured() {
+        let vocab = CtcVocabulary::parse_str("<pad>\na\ns\n").unwrap();
+        let mut logits = vec![0.0_f32; 6 * 3];
+        logits[1] = f32::NAN;
+        logits[5] = f32::INFINITY;
+        let res = ctc_viterbi_forced_align(&logits, 6, 3, 20.0, "as", &vocab).unwrap();
+        assert_eq!(res.parsed_lyrics.lines.len(), 1);
+        assert!(res.avg_confidence.is_finite());
+
+        let broken = LocalOnnxConfig::default();
+        let dummy = AudioBuffer {
+            sample_rate: 16_000,
+            channels: vec![vec![0.1_f32; 1600]],
+        };
+        assert!(align_lyrics_local_onnx(&dummy, "hello", &broken).is_err());
     }
 }

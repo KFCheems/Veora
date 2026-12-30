@@ -66,6 +66,7 @@ import type {
   AutonomousDuetRequest,
   CoverArchiveResult,
   LiveVcChunkResult,
+  LocalOnnxCtcAlignResult,
   LocalOnnxExecutionProvider,
   LocalOnnxStatus,
   VoiceHuntPlan,
@@ -397,8 +398,14 @@ export function ThreeModeStudioDrawer({
     prefer_fp16: true,
     bwe_model_path: null,
     bwe_sample_rate: 48000,
+    ctc_align_model_path: null,
+    ctc_vocab_path: null,
     execution_provider: "auto",
   });
+  const [ctcPlainTextOpen, setCtcPlainTextOpen] = useState(false);
+  const [ctcPlainText, setCtcPlainText] = useState("");
+  const [ctcAlignBusy, setCtcAlignBusy] = useState(false);
+  const [ctcAlignSummary, setCtcAlignSummary] = useState<string | null>(null);
 
   // Mode 1: Realtime Live VC Preview (pure-Rust ring buffer + VAD gate + warm ONNX RVC v2)
   const [liveVcExpanded, setLiveVcExpanded] = useState(false);
@@ -1029,6 +1036,8 @@ export function ThreeModeStudioDrawer({
           prefer_fp16: s.prefer_fp16 ?? true,
           bwe_model_path: s.bwe_model_path ?? null,
           bwe_sample_rate: s.bwe_sample_rate ?? 48000,
+          ctc_align_model_path: s.ctc_align_model_path ?? null,
+          ctc_vocab_path: s.ctc_vocab_path ?? null,
           execution_provider: s.execution_provider,
         });
       })
@@ -1043,7 +1052,9 @@ export function ThreeModeStudioDrawer({
       | "contentvec_model_path"
       | "rvc_model_path"
       | "rvc_index_path"
-      | "bwe_model_path",
+      | "bwe_model_path"
+      | "ctc_align_model_path"
+      | "ctc_vocab_path",
   ) => {
     try {
       const selected = await open({
@@ -1053,7 +1064,9 @@ export function ThreeModeStudioDrawer({
             ? [{ name: "ONNX Runtime Library", extensions: ["so", "dll", "dylib"] }]
             : field === "rvc_index_path"
               ? [{ name: "RVC Feature Index", extensions: ["veora_index", "npy"] }]
-              : [{ name: "ONNX Checkpoint", extensions: ["onnx"] }],
+              : field === "ctc_vocab_path"
+                ? [{ name: "CTC Vocabulary", extensions: ["json", "txt"] }]
+                : [{ name: "ONNX Checkpoint", extensions: ["onnx"] }],
       });
       if (typeof selected === "string" && selected.trim()) {
         setOnnxForm((prev) => ({ ...prev, [field]: selected }));
@@ -3364,6 +3377,42 @@ export function ThreeModeStudioDrawer({
               </button>
             </div>
 
+            <div className="tm-row" style={{ gap: 6 }}>
+              <input
+                type="text"
+                placeholder="可选 CTC 歌词强迫对齐权重 (Wav2Vec2 / HuBERT .onnx，纯文本自动打轴)"
+                value={onnxForm.ctc_align_model_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, ctc_align_model_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("ctc_align_model_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选 CTC 模型
+              </button>
+            </div>
+
+            <div className="tm-row" style={{ gap: 6 }}>
+              <input
+                type="text"
+                placeholder="配套 CTC 词表 (vocab.json / vocab.txt)"
+                value={onnxForm.ctc_vocab_path ?? ""}
+                onChange={(e) =>
+                  setOnnxForm({ ...onnxForm, ctc_vocab_path: e.target.value || null })
+                }
+                style={{ flex: 1, padding: "4px 6px" }}
+              />
+              <button
+                onClick={() => pickOnnxPath("ctc_vocab_path")}
+                style={{ fontSize: 10.5, padding: "3px 7px" }}
+              >
+                选词表
+              </button>
+            </div>
+
             <div className="tm-row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <label
                 className="mono"
@@ -3845,6 +3894,19 @@ export function ThreeModeStudioDrawer({
                         >
                           {mode1Lyrics ? `歌词 ${mode1Lyrics.lines.length} 句` : "+ 载入 .lrc/.srt 歌词"}
                         </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          style={{ padding: "2px 7px", fontSize: 10 }}
+                          onClick={() => setCtcPlainTextOpen((v) => !v)}
+                        >
+                          {ctcPlainTextOpen ? "收起 CTC 打轴" : "CTC 纯文本打轴"}
+                        </button>
+                        {ctcAlignSummary && (
+                          <span className="mono" style={{ fontSize: 10, color: "#34d399" }}>
+                            {ctcAlignSummary}
+                          </span>
+                        )}
                         {mode1Lyrics && (
                           <button
                             type="button"
@@ -3853,6 +3915,7 @@ export function ThreeModeStudioDrawer({
                             onClick={() => {
                               setMode1LyricsPath("");
                               setMode1Lyrics(null);
+                              setCtcAlignSummary(null);
                             }}
                           >
                             清除歌词
@@ -3861,6 +3924,71 @@ export function ThreeModeStudioDrawer({
                       </div>
                     </div>
                   </div>
+
+                  {ctcPlainTextOpen && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: 8,
+                        border: "1px solid rgba(52,211,153,0.28)",
+                        borderRadius: 6,
+                        background: "rgba(15,23,42,0.55)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <textarea
+                        rows={3}
+                        placeholder="粘贴纯文本歌词（支持每行开头 [A]/[B]/[合] 标签），本地 Wav2Vec2/HuBERT CTC ONNX 自动生成毫秒级时间轴与清辅音保护掩码..."
+                        value={ctcPlainText}
+                        onChange={(e) => setCtcPlainText(e.target.value)}
+                        style={{
+                          width: "100%",
+                          fontSize: 11,
+                          padding: "5px 7px",
+                          background: "rgba(2,6,23,0.7)",
+                          color: "#e2e8f0",
+                          border: "1px solid rgba(148,163,184,0.25)",
+                          borderRadius: 4,
+                        }}
+                      />
+                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                        <button
+                          type="button"
+                          disabled={ctcAlignBusy || !vocalPath.trim() || !ctcPlainText.trim()}
+                          style={{ fontSize: 10.5, padding: "3px 9px" }}
+                          onClick={async () => {
+                            setCtcAlignBusy(true);
+                            try {
+                              const res = await invoke<LocalOnnxCtcAlignResult>(
+                                "align_lyrics_local_onnx_cmd",
+                                {
+                                  audioPath: vocalPath,
+                                  plainLyrics: ctcPlainText,
+                                },
+                              );
+                              setMode1Lyrics(res.parsed_lyrics);
+                              setMode1LyricsPath("(local-onnx:ctc)");
+                              setCtcAlignSummary(
+                                `CTC ${Math.round(res.avg_confidence * 100)}% · 清辅音掩码 ${res.consonant_mask.length} 段`,
+                              );
+                              setCtcPlainTextOpen(false);
+                              onToast(
+                                `CTC 打轴完成：${res.parsed_lyrics.lines.length} 句 / ${res.consonant_mask.length} 段清辅音保护掩码 (${res.elapsed_ms} ms)`,
+                              );
+                            } catch (err) {
+                              onToast(`CTC 自动打轴失败：${String(err)}`, true);
+                            } finally {
+                              setCtcAlignBusy(false);
+                            }
+                          }}
+                        >
+                          {ctcAlignBusy ? "对齐中..." : "执行本地 CTC 强迫对齐"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {mode1Lyrics && mode1Lyrics.lines.length > 0 && (
                     <div

@@ -2406,6 +2406,19 @@ pub fn apply_vocal_intonation_tuner_in_place(
     vocal: &mut AudioBuffer,
     strength: f32,
 ) -> VocalIntonationReport {
+    apply_vocal_intonation_tuner_with_mask_in_place(vocal, strength, None)
+}
+
+/// Vibrato-preserving studio vocal intonation tuner with optional unvoiced-consonant protection
+/// mask (`(start_sec, end_sec)` spans from Local ONNX CTC Forced Alignment).
+///
+/// Any frame falling inside a protected consonant span is held at unity pitch ratio so voiceless
+/// plosives/fricatives (`p/t/k/s/sh/ch/f/h`) retain crisp articulation without pitch-shift smearing.
+pub fn apply_vocal_intonation_tuner_with_mask_in_place(
+    vocal: &mut AudioBuffer,
+    strength: f32,
+    consonant_mask: Option<&[(f64, f64)]>,
+) -> VocalIntonationReport {
     let strength = if strength.is_finite() {
         strength.clamp(0.0, 1.0)
     } else {
@@ -2500,7 +2513,17 @@ pub fn apply_vocal_intonation_tuner_in_place(
     let mut max_abs_corr_cents: f32 = 0.0;
 
     for i in 0..n_hops {
-        if let Some(m_i) = midi_frames[i] {
+        let frame_sec = (i as f64) * (dt as f64);
+        let in_consonant_mask = consonant_mask.is_some_and(|spans| {
+            spans
+                .iter()
+                .any(|&(s, e)| s.is_finite() && e.is_finite() && frame_sec >= s && frame_sec <= e)
+        });
+        if in_consonant_mask {
+            // Protect unvoiced consonants / plosive attacks from pitch-shift smearing.
+            smoothed_semi += alpha_retune * (0.0 - smoothed_semi);
+            frame_ratios.push(2.0_f32.powf(smoothed_semi / 12.0));
+        } else if let Some(m_i) = midi_frames[i] {
             // Vibrato-preserving note-center estimate: average nearby voiced frames belonging
             // to the same note (±1.2 semitones) over ~180 ms (~1 full vibrato cycle).
             let lo = i.saturating_sub(4);
@@ -5224,5 +5247,34 @@ mod tests {
         v.channels[0][200] = f32::NEG_INFINITY;
         let _ = apply_vocal_formant_shift_in_place(&mut v, -1.8, false, 0.0);
         assert!(v.channels[0].iter().all(|&s| s.is_finite() && (-1.5..=1.5).contains(&s)));
+    }
+
+    #[test]
+    fn vocal_intonation_tuner_consonant_mask_protects_masked_region_from_retune() {
+        let sr = 48_000u32;
+        let frames = sr as usize; // 1.0 s slightly flat A4 (432 Hz, ~-31 cents)
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * 432.0 * i as f32 / sr as f32).sin() * 0.35)
+            .collect();
+        let mut unmasked = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![samples.clone()],
+        };
+        let mut fully_masked = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![samples.clone()],
+        };
+        let r_open = apply_vocal_intonation_tuner_with_mask_in_place(&mut unmasked, 0.85, None);
+        let r_mask = apply_vocal_intonation_tuner_with_mask_in_place(
+            &mut fully_masked,
+            0.85,
+            Some(&[(0.0, 1.5)]),
+        );
+        assert!(r_open.corrected_frames > 0, "unmasked drift should be corrected");
+        assert_eq!(
+            r_mask.corrected_frames, 0,
+            "fully consonant-masked region must skip pitch correction"
+        );
+        assert_eq!(fully_masked.channels[0], samples);
     }
 }

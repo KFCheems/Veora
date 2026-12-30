@@ -89,7 +89,7 @@ fn sanitize_lyric_text(raw: &str) -> String {
 
 /// Extract an optional leading duet speaker role tag (`[A]`, `[B]`, `[合]`, `[合唱]`, `[All]`,
 /// `[Both]`, `A:`, `B:`, `合:`) and return `(tag, remaining_text)`.
-fn extract_speaker_tag(text: &str) -> (Option<LyricSpeakerTag>, String) {
+pub(crate) fn extract_speaker_tag(text: &str) -> (Option<LyricSpeakerTag>, String) {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some(close_idx) = rest.find(']') {
@@ -396,6 +396,73 @@ pub fn parse_lyrics_text(
         ));
     }
     Ok(parsed)
+}
+
+fn format_speaker_prefix(tag: Option<LyricSpeakerTag>) -> &'static str {
+    match tag {
+        Some(LyricSpeakerTag::LeadA) => "[A] ",
+        Some(LyricSpeakerTag::LeadB) => "[B] ",
+        Some(LyricSpeakerTag::BothDuet) => "[合] ",
+        None => "",
+    }
+}
+
+/// Format [`ParsedLyrics`] into canonical `[mm:ss.xx]` LRC text, preserving duet speaker tags.
+pub fn format_parsed_lyrics_as_lrc(parsed: &ParsedLyrics) -> String {
+    let mut out = String::new();
+    for line in &parsed.lines {
+        let secs = if line.start_sec.is_finite() {
+            line.start_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let total_cs = (secs * 100.0).round() as u64;
+        let mins = total_cs / 6000;
+        let rem_cs = total_cs % 6000;
+        let whole_s = rem_cs / 100;
+        let cs = rem_cs % 100;
+        let prefix = format_speaker_prefix(line.speaker_tag);
+        out.push_str(&format!(
+            "[{mins:02}:{whole_s:02}.{cs:02}]{prefix}{}\n",
+            line.text
+        ));
+    }
+    out
+}
+
+/// Format [`ParsedLyrics`] into canonical SubRip (`.srt`) text, preserving duet speaker tags.
+pub fn format_parsed_lyrics_as_srt(parsed: &ParsedLyrics) -> String {
+    fn fmt_srt_ts(sec: f64) -> String {
+        let s = if sec.is_finite() { sec.max(0.0) } else { 0.0 };
+        let total_ms = (s * 1000.0).round() as u64;
+        let h = total_ms / 3_600_000;
+        let m = (total_ms % 3_600_000) / 60_000;
+        let sec_whole = (total_ms % 60_000) / 1000;
+        let ms = total_ms % 1000;
+        format!("{h:02}:{m:02}:{sec_whole:02},{ms:03}")
+    }
+    let mut out = String::new();
+    for (idx, line) in parsed.lines.iter().enumerate() {
+        let start = if line.start_sec.is_finite() {
+            line.start_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let end = if line.end_sec.is_finite() && line.end_sec > start {
+            line.end_sec
+        } else {
+            start + 0.25
+        };
+        let prefix = format_speaker_prefix(line.speaker_tag);
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{prefix}{}\n\n",
+            idx + 1,
+            fmt_srt_ts(start),
+            fmt_srt_ts(end),
+            line.text
+        ));
+    }
+    out
 }
 
 /// Load and parse an `.lrc` or `.srt` file from disk with strict bounded-read size capping

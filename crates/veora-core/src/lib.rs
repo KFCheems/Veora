@@ -66,20 +66,23 @@ pub use live_vc::{
     MAX_LIVE_VC_CHUNK_SAMPLES,
 };
 pub use local_onnx::{
-    clear_local_onnx_session_pool, compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx,
+    align_lyrics_local_onnx, align_wav_file_lyrics_local_onnx, clear_local_onnx_session_pool,
+    compute_rmvpe_log_mel, convert_vocal_rvc_local_onnx, ctc_viterbi_forced_align,
     decode_rmvpe_salience, enhance_bandwidth_local_onnx, enhance_wav_file_bandwidth_local_onnx,
-    extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx, local_onnx_session_pool_stats,
-    normalize_overlap_add_in_place, overlap_add_rvc_chunk, plan_rvc_chunk_windows,
-    prepare_bwe_chunk_input, prepare_rvc_pitch_tensors, probe_local_onnx, quantize_rvc_f0_coarse,
-    reconcile_bwe_chunk_output, resample_f0_contour_to_grid, resolve_ort_dylib_path,
-    separate_stems_local_onnx, separate_wav_file_local_onnx, upsample_contentvec_2x,
-    LocalOnnxBweResult, LocalOnnxConfig, LocalOnnxExecutionProvider, LocalOnnxF0Result,
-    LocalOnnxRvcRequest, LocalOnnxRvcResult, LocalOnnxStatus, OnnxSessionKey, OnnxSessionPool,
-    OnnxSessionPoolStats, RvcChunkWindow, RvcFeatureIndex,
+    extract_contentvec_local_onnx, extract_f0_rmvpe_local_onnx, is_unvoiced_consonant_token,
+    local_onnx_session_pool_stats, normalize_overlap_add_in_place, overlap_add_rvc_chunk,
+    plan_rvc_chunk_windows, prepare_bwe_chunk_input, prepare_rvc_pitch_tensors, probe_local_onnx,
+    quantize_rvc_f0_coarse, reconcile_bwe_chunk_output, resample_f0_contour_to_grid,
+    resolve_ort_dylib_path, separate_stems_local_onnx, separate_wav_file_local_onnx,
+    upsample_contentvec_2x, AlignedTokenSpan, ConsonantProtectionSpan, CtcVocabulary,
+    LocalOnnxBweResult, LocalOnnxConfig, LocalOnnxCtcAlignResult, LocalOnnxExecutionProvider,
+    LocalOnnxF0Result, LocalOnnxRvcRequest, LocalOnnxRvcResult, LocalOnnxStatus, OnnxSessionKey,
+    OnnxSessionPool, OnnxSessionPoolStats, RvcChunkWindow, RvcFeatureIndex,
 };
 pub use lyrics::{
-    annotate_defects_with_lyrics, parse_lyrics_file, parse_lyrics_text, AnnotatedDefect,
-    LyricFormat, LyricLine, LyricSpeakerTag, ParsedLyrics, MAX_LYRICS_FILE_BYTES, MAX_LYRIC_LINES,
+    annotate_defects_with_lyrics, format_parsed_lyrics_as_lrc, format_parsed_lyrics_as_srt,
+    parse_lyrics_file, parse_lyrics_text, AnnotatedDefect, LyricFormat, LyricLine, LyricSpeakerTag,
+    ParsedLyrics, MAX_LYRICS_FILE_BYTES, MAX_LYRIC_LINES,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{
