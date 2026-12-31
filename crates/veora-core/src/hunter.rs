@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
-    apply_auto_vocal_rider_in_place, apply_vocal_expression_in_place,
+    apply_auto_vocal_rider_in_place, apply_vocal_deharsh_in_place, apply_vocal_expression_in_place,
     apply_vocal_formant_shift_in_place, apply_vocal_intonation_tuner_in_place,
     apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
     configure_mix_rack_expression, decode_audio_file, estimate_tempo_bpm,
@@ -35,9 +35,10 @@ use veora_dsp::{
     remix_vocal_with_backing_file, render_master_offline, resample_buffer, segment_vocal_phrases,
     separate_stems_dsp, AudioBuffer, CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset,
     MasterExportRequest, MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport,
-    StudioMixProfile, VocalBackingRemixRequest, VocalExpressionParams, VocalExpressionReport,
-    VocalFormantReport, VocalIntonationReport, VocalQualityReport, VocalRiderReport,
-    VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
+    StudioMixProfile, VocalBackingRemixRequest, VocalDeharshReport, VocalExpressionParams,
+    VocalExpressionReport, VocalFormantReport, VocalIntonationReport, VocalQualityReport,
+    VocalRiderReport, VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, WavBitDepth,
+    INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -1933,6 +1934,9 @@ pub struct AutonomousCoverRequest {
     /// Adaptive split-band de-esser intensity (`0.0..=1.0`, default `0.35`).
     #[serde(default = "default_autonomous_deesser_amount")]
     pub deesser_amount: f32,
+    /// Optional Soothe-style dynamic spectral vocal resonance / de-harshness suppressor (`0.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub vocal_deharsh: f32,
     /// Optional vibrato-preserving studio vocal intonation tuner strength (`0.0..=1.0`, default `0.0`).
     #[serde(default)]
     pub vocal_tuner: f32,
@@ -1979,6 +1983,8 @@ pub struct AutonomousCoverOutcome {
     pub vocal_rider_report: Option<VocalRiderReport>,
     #[serde(default)]
     pub vocal_warmth_report: Option<VocalWarmthReport>,
+    #[serde(default)]
+    pub vocal_deharsh_report: Option<VocalDeharshReport>,
     #[serde(default)]
     pub intonation_report: Option<VocalIntonationReport>,
     #[serde(default)]
@@ -2578,6 +2584,7 @@ where
             mix_profile: req.mix_profile,
             vocal_rider_report: None,
             vocal_warmth_report: None,
+            vocal_deharsh_report: None,
             intonation_report: None,
             formant_report: None,
             space_fx_report: None,
@@ -2702,6 +2709,7 @@ where
             mix_profile: req.mix_profile,
             vocal_rider_report: None,
             vocal_warmth_report: None,
+            vocal_deharsh_report: None,
             intonation_report: None,
             formant_report: None,
             space_fx_report: None,
@@ -2914,6 +2922,20 @@ where
             None
         }
     });
+    let eff_vocal_deharsh = prof_spec.map_or(req.vocal_deharsh, |s| s.vocal_deharsh);
+    let vocal_deharsh_amount = if eff_vocal_deharsh.is_finite() {
+        eff_vocal_deharsh.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vocal_deharsh_report = if vocal_deharsh_amount >= 1e-3 {
+        Some(apply_vocal_deharsh_in_place(
+            &mut conv_aligned,
+            vocal_deharsh_amount,
+        ))
+    } else {
+        None
+    };
     let vocal_warmth_report = prof_spec.and_then(|spec| {
         if spec.vocal_warmth >= 1e-3 {
             Some(apply_vocal_warmth_exciter_in_place(
@@ -3047,6 +3069,7 @@ where
         mix_profile: req.mix_profile,
         vocal_rider_report,
         vocal_warmth_report,
+        vocal_deharsh_report,
         intonation_report,
         formant_report,
         space_fx_report,
@@ -3322,6 +3345,7 @@ where
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -4127,7 +4151,9 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 pocket_depth_db: 2.4,
                 vocal_rider: 0.0,
                 vocal_warmth: 0.0,
+                vocal_deharsh: 0.0,
                 vocal_tuner: 0.0,
+                consonant_protection_spans: Vec::new(),
                 vocal_formant_shift: 0.0,
                 mix_profile: StudioMixProfile::Custom,
             })?;
@@ -4302,6 +4328,7 @@ where
         comp_amount: 0.35,
         plosive_guard: 0.0,
         deesser_amount: 0.35,
+        vocal_deharsh: 0.0,
         vocal_tuner: 0.0,
         vocal_formant_shift: 0.0,
         auto_formant_guard: true,
@@ -4356,6 +4383,7 @@ where
         comp_amount: 0.35,
         plosive_guard: 0.0,
         deesser_amount: 0.35,
+        vocal_deharsh: 0.0,
         vocal_tuner: 0.0,
         vocal_formant_shift: 0.0,
         auto_formant_guard: true,
@@ -4763,6 +4791,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -4811,6 +4840,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -4881,6 +4911,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -4955,6 +4986,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -5094,6 +5126,7 @@ mod tests {
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -5334,6 +5367,7 @@ exit /b 0\r\n",
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,
@@ -5540,6 +5574,7 @@ exit /b 0\r\n",
             comp_amount: 0.35,
             plosive_guard: 0.0,
             deesser_amount: 0.35,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
             vocal_formant_shift: 0.0,
             auto_formant_guard: true,

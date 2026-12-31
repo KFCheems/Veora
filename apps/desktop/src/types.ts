@@ -1095,6 +1095,7 @@ export interface AutonomousCoverRequest {
   comp_amount?: number;
   plosive_guard?: number;
   deesser_amount?: number;
+  vocal_deharsh?: number;
   vocal_tuner?: number;
   vocal_formant_shift?: number;
   auto_formant_guard?: boolean;
@@ -1222,6 +1223,16 @@ export interface VocalWarmthReport {
   auto_makeup_db: number;
 }
 
+export interface VocalDeharshReport {
+  applied: boolean;
+  amount: number;
+  tamed_frames: number;
+  avg_reduction_db: number;
+  max_reduction_db: number;
+  peak_resonance_hz: number;
+  auto_makeup_db: number;
+}
+
 export interface VocalIntonationReport {
   strength: number;
   detected_scale: string;
@@ -1266,6 +1277,7 @@ export interface VocalBackingRemixResult {
   pocket_depth_db?: number;
   vocal_rider_report?: VocalRiderReport | null;
   vocal_warmth_report?: VocalWarmthReport | null;
+  vocal_deharsh_report?: VocalDeharshReport | null;
   intonation_report?: VocalIntonationReport | null;
   formant_report?: VocalFormantReport | null;
   mix_profile?: StudioMixProfile;
@@ -1522,6 +1534,7 @@ export interface AutonomousCoverOutcome {
   mix_profile?: StudioMixProfile;
   vocal_rider_report?: VocalRiderReport | null;
   vocal_warmth_report?: VocalWarmthReport | null;
+  vocal_deharsh_report?: VocalDeharshReport | null;
   intonation_report?: VocalIntonationReport | null;
   formant_report?: VocalFormantReport | null;
   space_fx_report?: VocalSpaceFxReport | null;

@@ -2921,6 +2921,308 @@ pub fn apply_vocal_formant_shift_in_place(
     }
 }
 
+/// Telemetry from Soothe-style zero-phase dynamic spectral vocal resonance suppression
+/// ([`apply_vocal_deharsh_in_place`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocalDeharshReport {
+    pub applied: bool,
+    pub amount: f32,
+    pub tamed_frames: usize,
+    pub avg_reduction_db: f32,
+    pub max_reduction_db: f32,
+    pub peak_resonance_hz: f32,
+    pub auto_makeup_db: f32,
+}
+
+/// Soothe-style zero-phase dynamic spectral resonance & vocoder de-harshness suppressor.
+///
+/// Targets narrowband metallic/nasal resonances in 1.0–9.5 kHz (typical RVC v2 / NSF-HiFiGAN
+/// vocoder ringing and high-belt harshness) without dulling broadband vocal tone or air:
+/// - Streams in-place via 2048-pt 75% Hann OLA with 3 pre-roll hops (exact COLA = 1.5, O(1) RAM).
+/// - Computes an O(N) prefix-sum ERB-proportional local spectral envelope excluding the ±1-bin
+///   center peak, detects narrowband prominence above threshold, applies 3-tap frequency smoothing
+///   and 18 ms attack / 75 ms release per-bin temporal damping (up to -10 dB), and scales conjugate-
+///   symmetric FFT bins with zero phase distortion.
+/// - Bit-exact zero-allocation bypass when `amount < 1e-3`; sanitizes NaN/Inf when active.
+pub fn apply_vocal_deharsh_in_place(vocal: &mut AudioBuffer, amount: f32) -> VocalDeharshReport {
+    let amount = if amount.is_finite() {
+        amount.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let frames = vocal.num_frames();
+    if amount < 1.0e-3 || frames == 0 || vocal.num_channels() == 0 {
+        return VocalDeharshReport {
+            applied: false,
+            amount: 0.0,
+            tamed_frames: 0,
+            avg_reduction_db: 0.0,
+            max_reduction_db: 0.0,
+            peak_resonance_hz: 0.0,
+            auto_makeup_db: 0.0,
+        };
+    }
+
+    const FFT_SIZE: usize = 2048;
+    const HOP: usize = 512; // 75% overlap -> Hann^2 COLA = 1.5
+    const HALF: usize = FFT_SIZE / 2 + 1;
+    const OLA_NORM: f32 = 1.5;
+
+    let sr = vocal.sample_rate.max(8_000) as f32;
+    let bin_hz = sr / FFT_SIZE as f32;
+    let nyq_guard = sr * 0.45;
+    let hi_taper_end = 9_600.0_f32.min(nyq_guard);
+    let hi_taper_start = 8_200.0_f32.min((hi_taper_end - 400.0).max(1_400.0));
+
+    let mut hann = [0.0_f32; FFT_SIZE];
+    for (i, w) in hann.iter_mut().enumerate() {
+        *w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos());
+    }
+
+    // Smooth raised-cosine active band mask covering 0.9–9.6 kHz vocal harshness / ringing zone.
+    let mut band_w = [0.0_f32; HALF];
+    let mut first_active_bin = HALF;
+    let mut last_active_bin = 0usize;
+    for (k, w) in band_w.iter_mut().enumerate().skip(1).take(HALF - 2) {
+        let f = k as f32 * bin_hz;
+        let weight = if f <= 900.0 || f >= hi_taper_end {
+            0.0
+        } else if f < 1_300.0 {
+            let t = (f - 900.0) / 400.0;
+            0.5 * (1.0 - (std::f32::consts::PI * t).cos())
+        } else if f <= hi_taper_start {
+            1.0
+        } else {
+            let denom = (hi_taper_end - hi_taper_start).max(1.0);
+            let t = (f - hi_taper_start) / denom;
+            0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+        };
+        *w = weight;
+        if weight > 0.0 {
+            if first_active_bin == HALF {
+                first_active_bin = k;
+            }
+            last_active_bin = k;
+        }
+    }
+
+    if first_active_bin >= last_active_bin {
+        sanitize_non_finite_in_place(vocal);
+        return VocalDeharshReport {
+            applied: false,
+            amount,
+            tamed_frames: 0,
+            avg_reduction_db: 0.0,
+            max_reduction_db: 0.0,
+            peak_resonance_hz: 0.0,
+            auto_makeup_db: 0.0,
+        };
+    }
+
+    let thresh_db = 5.0 - 2.6 * amount;
+    let ratio = 0.35 + 0.55 * amount;
+    let max_cut_db = 10.0 * amount;
+    let hop_sec = HOP as f32 / sr;
+    let atk_coeff = 1.0 - (-hop_sec / 0.018).exp();
+    let rel_coeff = 1.0 - (-hop_sec / 0.075).exp();
+    let rel_decay = 1.0 - rel_coeff;
+    let inv_fft = 1.0_f32 / FFT_SIZE as f32;
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(FFT_SIZE);
+    let ifft = planner.plan_fft_inverse(FFT_SIZE);
+
+    let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
+    let mut log_db = [0.0_f32; HALF];
+    let mut prefix = [0.0_f32; HALF + 1];
+    let mut raw_cut_db = [0.0_f32; HALF];
+    let mut env_cut_db = [0.0_f32; HALF];
+    let mut bin_cut_energy = [0.0_f64; HALF];
+    let mut in_ring = [0.0_f32; FFT_SIZE];
+    let mut ola_acc = [0.0_f32; FFT_SIZE];
+
+    let mut dry_sum_sq = 0.0_f64;
+    let mut out_sum_sq = 0.0_f64;
+    let mut tamed_frames = 0usize;
+    let mut sum_frame_cut_db = 0.0_f64;
+    let mut deepest_cut_db = 0.0_f32;
+
+    let total_hops = frames.div_ceil(HOP) + 3;
+
+    for ch_buf in &mut vocal.channels {
+        in_ring.fill(0.0);
+        ola_acc.fill(0.0);
+        env_cut_db.fill(0.0);
+        let mut read_cursor = 0usize;
+
+        for h in 0..total_hops {
+            in_ring.copy_within(HOP..FFT_SIZE, 0);
+            for slot in &mut in_ring[FFT_SIZE - HOP..FFT_SIZE] {
+                if read_cursor < frames {
+                    let s = ch_buf[read_cursor];
+                    let clean = if s.is_finite() { s } else { 0.0 };
+                    dry_sum_sq += (clean as f64) * (clean as f64);
+                    *slot = clean;
+                    read_cursor += 1;
+                } else {
+                    *slot = 0.0;
+                }
+            }
+
+            let mut frame_sq = 0.0_f32;
+            for i in 0..FFT_SIZE {
+                let ws = in_ring[i] * hann[i];
+                frame_sq += ws * ws;
+                fft_buf[i] = Complex::new(ws, 0.0);
+            }
+
+            if frame_sq > 1.0e-9 {
+                fft.process(&mut fft_buf);
+
+                prefix[0] = 0.0;
+                for k in 0..HALF {
+                    let db = 10.0 * (fft_buf[k].norm_sqr() + 1.0e-14_f32).log10();
+                    log_db[k] = db;
+                    prefix[k + 1] = prefix[k] + db;
+                }
+
+                raw_cut_db.fill(0.0);
+                for k in first_active_bin..=last_active_bin {
+                    let bw = band_w[k];
+                    if bw <= 0.0 {
+                        continue;
+                    }
+                    let rad = (k / 7).clamp(4, 28);
+                    let lo = k.saturating_sub(rad).max(1);
+                    let hi = (k + rad).min(HALF - 2);
+                    let ex_lo = k.saturating_sub(1).max(lo);
+                    let ex_hi = (k + 1).min(hi);
+                    let outer_cnt = ((hi + 1 - lo).saturating_sub(ex_hi + 1 - ex_lo)).max(1);
+                    let outer_sum =
+                        (prefix[hi + 1] - prefix[lo]) - (prefix[ex_hi + 1] - prefix[ex_lo]);
+                    let baseline_db = outer_sum / outer_cnt as f32;
+                    let prominence_db = (log_db[k] - baseline_db).max(0.0);
+                    if prominence_db > thresh_db {
+                        raw_cut_db[k] =
+                            ((prominence_db - thresh_db) * ratio * bw).min(max_cut_db);
+                    }
+                }
+
+                let mut frame_cut_sum = 0.0_f64;
+                let mut frame_cut_bins = 0usize;
+                for k in first_active_bin..=last_active_bin {
+                    let smooth_cut =
+                        0.25 * raw_cut_db[k - 1] + 0.5 * raw_cut_db[k] + 0.25 * raw_cut_db[k + 1];
+                    let prev = env_cut_db[k];
+                    let coeff = if smooth_cut > prev {
+                        atk_coeff
+                    } else {
+                        rel_coeff
+                    };
+                    let cut = (prev + coeff * (smooth_cut - prev)).clamp(0.0, max_cut_db);
+                    env_cut_db[k] = cut;
+                    if cut > 0.05 {
+                        let gain = 10.0_f32.powf(-cut * 0.05);
+                        fft_buf[k] *= gain;
+                        fft_buf[FFT_SIZE - k] *= gain;
+                        frame_cut_sum += cut as f64;
+                        frame_cut_bins += 1;
+                        bin_cut_energy[k] += cut as f64;
+                        if cut > deepest_cut_db {
+                            deepest_cut_db = cut;
+                        }
+                    }
+                }
+                if frame_cut_bins > 0 {
+                    tamed_frames += 1;
+                    sum_frame_cut_db += frame_cut_sum / frame_cut_bins as f64;
+                }
+
+                ifft.process(&mut fft_buf);
+                for i in 0..FFT_SIZE {
+                    ola_acc[i] += fft_buf[i].re * inv_fft * hann[i];
+                }
+            } else {
+                for cut in &mut env_cut_db[first_active_bin..=last_active_bin] {
+                    *cut *= rel_decay;
+                }
+                for i in 0..FFT_SIZE {
+                    ola_acc[i] += in_ring[i] * hann[i] * hann[i];
+                }
+            }
+
+            if h >= 3 {
+                let out_start = (h - 3) * HOP;
+                let out_end = (out_start + HOP).min(ch_buf.len());
+                for i in 0..(out_end - out_start) {
+                    let y = (ola_acc[i] / OLA_NORM).clamp(-1.5, 1.5);
+                    out_sum_sq += (y as f64) * (y as f64);
+                    ch_buf[out_start + i] = y;
+                }
+            }
+            ola_acc.copy_within(HOP..FFT_SIZE, 0);
+            ola_acc[FFT_SIZE - HOP..FFT_SIZE].fill(0.0);
+        }
+    }
+
+    let mut peak_bin = 0usize;
+    let mut peak_energy = 0.0_f64;
+    for (k, &e) in bin_cut_energy
+        .iter()
+        .enumerate()
+        .take(last_active_bin + 1)
+        .skip(first_active_bin)
+    {
+        if e > peak_energy {
+            peak_energy = e;
+            peak_bin = k;
+        }
+    }
+
+    let n_total = (frames * vocal.num_channels()).max(1) as f64;
+    let dry_rms = (dry_sum_sq / n_total).sqrt();
+    let out_rms = (out_sum_sq / n_total).sqrt();
+    let makeup_lin = if deepest_cut_db > 0.1 && dry_rms > 1.0e-5 && out_rms > 1.0e-5 {
+        (dry_rms / out_rms).clamp(0.85, 1.35)
+    } else {
+        1.0
+    };
+    let raw_makeup_db = (20.0 * makeup_lin.log10()) as f32;
+    let auto_makeup_db = if raw_makeup_db.abs() > 0.05 {
+        let g = makeup_lin as f32;
+        for ch_buf in &mut vocal.channels {
+            for sample in ch_buf.iter_mut() {
+                *sample = (*sample * g).clamp(-1.5, 1.5);
+            }
+        }
+        raw_makeup_db
+    } else {
+        0.0
+    };
+
+    VocalDeharshReport {
+        applied: true,
+        amount,
+        tamed_frames,
+        avg_reduction_db: if tamed_frames > 0 {
+            -((sum_frame_cut_db / tamed_frames as f64) as f32)
+        } else {
+            0.0
+        },
+        max_reduction_db: if deepest_cut_db > 0.0 {
+            -deepest_cut_db
+        } else {
+            0.0
+        },
+        peak_resonance_hz: if peak_bin > 0 {
+            peak_bin as f32 * bin_hz
+        } else {
+            0.0
+        },
+        auto_makeup_db,
+    }
+}
+
 /// Curated one-click studio mixing archetype for Mode 1 Remix & Mode 3 Autonomous Cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2951,6 +3253,7 @@ pub struct StudioMixProfileSpec {
     pub deesser_amount: f32,
     pub vocal_rider: f32,
     pub vocal_warmth: f32,
+    pub vocal_deharsh: f32,
     pub vocal_tuner: f32,
     pub stereo_doubler: f32,
     pub delay_throw: f32,
@@ -2999,6 +3302,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.35,
                 vocal_rider: 0.35,
                 vocal_warmth: 0.20,
+                vocal_deharsh: 0.20,
                 vocal_tuner: 0.0,
                 stereo_doubler: 0.10,
                 delay_throw: 0.0,
@@ -3016,6 +3320,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.45,
                 vocal_rider: 0.70,
                 vocal_warmth: 0.45,
+                vocal_deharsh: 0.35,
                 vocal_tuner: 0.45,
                 stereo_doubler: 0.35,
                 delay_throw: 0.24,
@@ -3033,6 +3338,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.50,
                 vocal_rider: 0.75,
                 vocal_warmth: 0.35,
+                vocal_deharsh: 0.45,
                 vocal_tuner: 0.55,
                 stereo_doubler: 0.45,
                 delay_throw: 0.28,
@@ -3050,6 +3356,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.30,
                 vocal_rider: 0.45,
                 vocal_warmth: 0.60,
+                vocal_deharsh: 0.25,
                 vocal_tuner: 0.25,
                 stereo_doubler: 0.15,
                 delay_throw: 0.22,
@@ -3067,6 +3374,7 @@ impl StudioMixProfile {
                 deesser_amount: 0.40,
                 vocal_rider: 0.85,
                 vocal_warmth: 0.70,
+                vocal_deharsh: 0.30,
                 vocal_tuner: 0.35,
                 stereo_doubler: 0.50,
                 delay_throw: 0.30,
@@ -3168,9 +3476,16 @@ pub struct VocalBackingRemixRequest {
     /// 2x-oversampled analog vocal warmth & harmonic exciter amount (`0.0..=1.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_warmth: f32,
+    /// Soothe-style zero-phase dynamic spectral vocal resonance / de-harshness suppressor (`0.0..=1.0`, default `0.0` = Off).
+    #[serde(default)]
+    pub vocal_deharsh: f32,
     /// Vibrato-preserving studio vocal intonation & pitch-drift tuner strength (`0.0..=1.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_tuner: f32,
+    /// Optional unvoiced consonant protection spans `(start_sec, end_sec)` from CTC forced alignment;
+    /// when non-empty, intonation tuning holds these spans at unity pitch ratio.
+    #[serde(default)]
+    pub consonant_protection_spans: Vec<(f64, f64)>,
     /// Zero-phase real-cepstrum vocal formant shift in semitones (`-4.0..=+4.0`, default `0.0` = Off).
     #[serde(default)]
     pub vocal_formant_shift: f32,
@@ -3214,6 +3529,8 @@ pub struct VocalBackingRemixResult {
     pub vocal_rider_report: Option<VocalRiderReport>,
     #[serde(default)]
     pub vocal_warmth_report: Option<VocalWarmthReport>,
+    #[serde(default)]
+    pub vocal_deharsh_report: Option<VocalDeharshReport>,
     #[serde(default)]
     pub intonation_report: Option<VocalIntonationReport>,
     #[serde(default)]
@@ -3346,6 +3663,7 @@ pub fn remix_vocal_with_backing_file(
     let eff_deesser_amount = prof_spec.map_or(req.deesser_amount, |s| s.deesser_amount);
     let eff_vocal_rider = prof_spec.map_or(req.vocal_rider, |s| s.vocal_rider);
     let eff_vocal_warmth = prof_spec.map_or(req.vocal_warmth, |s| s.vocal_warmth);
+    let eff_vocal_deharsh = prof_spec.map_or(req.vocal_deharsh, |s| s.vocal_deharsh);
     let eff_vocal_tuner = prof_spec.map_or(req.vocal_tuner, |s| s.vocal_tuner);
     let eff_stereo_doubler = prof_spec.map_or(req.stereo_doubler, |s| s.stereo_doubler);
     let eff_delay_throw = prof_spec.map_or(req.delay_throw, |s| s.delay_throw);
@@ -3388,9 +3706,15 @@ pub fn remix_vocal_with_backing_file(
         0.0
     };
     let intonation_report = if vocal_tuner_strength >= 1e-3 {
-        Some(apply_vocal_intonation_tuner_in_place(
+        let mask_opt = if req.consonant_protection_spans.is_empty() {
+            None
+        } else {
+            Some(req.consonant_protection_spans.as_slice())
+        };
+        Some(apply_vocal_intonation_tuner_with_mask_in_place(
             &mut vocal_stereo,
             vocal_tuner_strength,
+            mask_opt,
         ))
     } else {
         None
@@ -3437,6 +3761,22 @@ pub fn remix_vocal_with_backing_file(
             &mut vocal_stereo,
             &backing_stereo,
             vocal_rider_strength,
+        ))
+    } else {
+        None
+    };
+
+    // Optional Soothe-style zero-phase dynamic spectral vocal resonance suppressor (before warmth
+    // exciter so metallic vocoder peaks are tamed before harmonic saturation).
+    let vocal_deharsh_amount = if eff_vocal_deharsh.is_finite() {
+        eff_vocal_deharsh.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vocal_deharsh_report = if vocal_deharsh_amount >= 1e-3 {
+        Some(apply_vocal_deharsh_in_place(
+            &mut vocal_stereo,
+            vocal_deharsh_amount,
         ))
     } else {
         None
@@ -3559,6 +3899,7 @@ pub fn remix_vocal_with_backing_file(
         pocket_depth_db,
         vocal_rider_report,
         vocal_warmth_report,
+        vocal_deharsh_report,
         intonation_report,
         formant_report,
         mix_profile: req.mix_profile,
@@ -4043,7 +4384,9 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
+            consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
@@ -4112,7 +4455,9 @@ mod tests {
             pocket_depth_db: f32::NAN,
             vocal_rider: f32::NAN,
             vocal_warmth: f32::INFINITY,
+            vocal_deharsh: f32::NAN,
             vocal_tuner: f32::NAN,
+            consonant_protection_spans: Vec::new(),
             vocal_formant_shift: f32::NAN,
             mix_profile: StudioMixProfile::Custom,
         })
@@ -4240,7 +4585,9 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
+            consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
@@ -4383,7 +4730,9 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
+            consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
@@ -4763,7 +5112,9 @@ mod tests {
             pocket_depth_db: 2.4,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
+            consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
         })
@@ -5038,7 +5389,9 @@ mod tests {
             pocket_depth_db: 0.0,
             vocal_rider: 0.0,
             vocal_warmth: 0.0,
+            vocal_deharsh: 0.0,
             vocal_tuner: 0.0,
+            consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::PopRadio,
         })
@@ -5325,5 +5678,93 @@ mod tests {
         );
         assert_eq!(rep.corrected_frames, 0);
         assert!(buf.channels[0].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn vocal_deharsh_tames_narrowband_metallic_resonance_while_preserving_broadband_body() {
+        let sr = 48_000u32;
+        let frames = sr as usize; // 1.0 s
+        let mut dry = Vec::with_capacity(frames);
+        // Synthetic vocal: broadband warm body (220/440/660/880 Hz + light pink-ish harmonics)
+        // plus a piercing narrowband 3800 Hz metallic vocoder resonance.
+        let mut lcg = 0x1234_5678_u64;
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = (((lcg >> 33) as f32 / (u32::MAX as f32)) - 0.5) * 0.06;
+            let body = 0.24 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                + 0.14 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.08 * (2.0 * std::f32::consts::PI * 660.0 * t).sin();
+            let harsh_ring = 0.26 * (2.0 * std::f32::consts::PI * 3800.0 * t).sin();
+            dry.push(body + harsh_ring + noise);
+        }
+
+        let measure_tone_rms = |sig: &[f32], freq_hz: f32| -> f32 {
+            let start = frames / 4;
+            let end = (frames * 3) / 4;
+            let n = (end - start) as f32;
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (idx, &s) in sig[start..end].iter().enumerate() {
+                let phase = 2.0 * std::f64::consts::PI * freq_hz as f64 * (start + idx) as f64
+                    / sr as f64;
+                re += s as f64 * phase.cos();
+                im += s as f64 * phase.sin();
+            }
+            ((re * re + im * im).sqrt() / n as f64) as f32
+        };
+
+        let before_220 = measure_tone_rms(&dry, 220.0);
+        let before_3800 = measure_tone_rms(&dry, 3800.0);
+
+        let mut buf = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![dry],
+        };
+        let rep = apply_vocal_deharsh_in_place(&mut buf, 0.85);
+        assert!(rep.applied);
+        assert!(rep.tamed_frames > 10, "expected tamed frames, got {}", rep.tamed_frames);
+        assert!(
+            rep.max_reduction_db <= -2.5,
+            "expected >= 2.5 dB cut on 3.8 kHz resonance, got {} dB",
+            rep.max_reduction_db
+        );
+        assert!(
+            (3_400.0..=4_200.0).contains(&rep.peak_resonance_hz),
+            "expected peak_resonance_hz near 3800 Hz, got {} Hz",
+            rep.peak_resonance_hz
+        );
+
+        let after_220 = measure_tone_rms(&buf.channels[0], 220.0);
+        let after_3800 = measure_tone_rms(&buf.channels[0], 3800.0);
+        // 3800 Hz metallic peak must drop noticeably relative to 220 Hz vocal body.
+        let ratio_before = before_3800 / before_220.max(1e-6);
+        let ratio_after = after_3800 / after_220.max(1e-6);
+        assert!(
+            ratio_after < ratio_before * 0.65,
+            "expected 3.8kHz/220Hz ratio to drop sharply: before={ratio_before:.3}, after={ratio_after:.3}"
+        );
+    }
+
+    #[test]
+    fn vocal_deharsh_bypass_is_bit_exact_and_nan_inf_safe() {
+        let orig = vec![0.1, -0.2, 0.35, -0.15, 0.05, 0.25];
+        let mut v = AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![orig.clone()],
+        };
+        let r0 = apply_vocal_deharsh_in_place(&mut v, 0.0);
+        assert!(!r0.applied);
+        assert_eq!(v.channels[0], orig);
+
+        let r_nan = apply_vocal_deharsh_in_place(&mut v, f32::NAN);
+        assert!(!r_nan.applied);
+        assert_eq!(v.channels[0], orig);
+
+        v.channels[0][1] = f32::NAN;
+        v.channels[0][3] = f32::INFINITY;
+        let r_active = apply_vocal_deharsh_in_place(&mut v, 0.6);
+        assert!(r_active.applied);
+        assert!(v.channels[0].iter().all(|s| s.is_finite()));
     }
 }

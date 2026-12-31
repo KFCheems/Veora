@@ -1099,6 +1099,9 @@ fn run_hunt(args: &[String]) {
         let deesser_amount = parse_arg(args, "--deesser")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.35);
+        let vocal_deharsh = parse_arg(args, "--vocal-deharsh")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
         let vocal_tuner = parse_arg(args, "--vocal-tuner")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.0);
@@ -1136,6 +1139,7 @@ fn run_hunt(args: &[String]) {
             comp_amount,
             plosive_guard,
             deesser_amount,
+            vocal_deharsh,
             vocal_tuner,
             vocal_formant_shift,
             auto_formant_guard,
@@ -2513,6 +2517,9 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
     let vocal_warmth = parse_arg(args, "--vocal-warmth")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
+    let vocal_deharsh = parse_arg(args, "--vocal-deharsh")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
     let vocal_tuner = parse_arg(args, "--vocal-tuner")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
@@ -2558,7 +2565,9 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         pocket_depth_db,
         vocal_rider,
         vocal_warmth,
+        vocal_deharsh,
         vocal_tuner,
+        consonant_protection_spans: Vec::new(),
         vocal_formant_shift,
         mix_profile,
     })
@@ -2675,13 +2684,26 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
                 )
             })
             .unwrap_or_default();
+        let deharsh_desc = res
+            .vocal_deharsh_report
+            .as_ref()
+            .filter(|d| d.applied)
+            .map(|d| {
+                format!(
+                    " / deharsh {:.0}% ({:.1} dB @ {:.0} Hz)",
+                    d.amount * 100.0,
+                    d.max_reduction_db,
+                    d.peak_resonance_hz
+                )
+            })
+            .unwrap_or_default();
         let profile_desc = if res.mix_profile != StudioMixProfile::Custom {
             format!(" / profile {}", res.mix_profile.label())
         } else {
             String::new()
         };
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2697,6 +2719,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             pocket_desc,
             rider_desc,
             warmth_desc,
+            deharsh_desc,
             tuner_desc,
             formant_desc,
             profile_desc,

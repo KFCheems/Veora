@@ -53,7 +53,7 @@ pub use limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 pub use live_pitch::LivePitchShifter;
 pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
 pub use mixer::{
-    apply_auto_vocal_rider_in_place, apply_vocal_expression_in_place,
+    apply_auto_vocal_rider_in_place, apply_vocal_deharsh_in_place, apply_vocal_expression_in_place,
     apply_vocal_formant_shift_in_place, apply_vocal_intonation_tuner_in_place,
     apply_vocal_intonation_tuner_with_mask_in_place,
     apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
@@ -64,7 +64,7 @@ pub use mixer::{
     DelaySyncMode, LoudnessPreset, MasterExportRequest, MasterExportResult, MasteringMixer,
     MasteringQcReport, MixRackParams, MonitorMode, SpectralBandDelta, SpectralMatchReport,
     StudioHarmonyMode, StudioHarmonyReport, StudioMixProfile, StudioMixProfileSpec,
-    VocalBackingRemixRequest, VocalBackingRemixResult, VocalExpressionParams,
+    VocalBackingRemixRequest, VocalBackingRemixResult, VocalDeharshReport, VocalExpressionParams,
     VocalExpressionReport, VocalFormantReport, VocalIntonationReport, VocalRiderReport,
     VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, SPECTRAL_MATCH_BANDS_HZ,
     SPECTRAL_MATCH_MAX_GAIN_DB,
