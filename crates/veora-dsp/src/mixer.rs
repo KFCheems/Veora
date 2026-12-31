@@ -2512,13 +2512,32 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
     let mut sum_abs_corr_cents: f64 = 0.0;
     let mut max_abs_corr_cents: f32 = 0.0;
 
+    // Normalize & sort valid finite consonant protection spans once so frame lookup is O(N + M).
+    let sorted_mask: Vec<(f64, f64)> = consonant_mask
+        .map(|spans| {
+            let mut v: Vec<(f64, f64)> = spans
+                .iter()
+                .filter_map(|&(s, e)| {
+                    if s.is_finite() && e.is_finite() {
+                        Some((s.min(e), s.max(e)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        })
+        .unwrap_or_default();
+    let mut mask_cursor = 0usize;
+
     for i in 0..n_hops {
         let frame_sec = (i as f64) * (dt as f64);
-        let in_consonant_mask = consonant_mask.is_some_and(|spans| {
-            spans
-                .iter()
-                .any(|&(s, e)| s.is_finite() && e.is_finite() && frame_sec >= s && frame_sec <= e)
-        });
+        while mask_cursor < sorted_mask.len() && sorted_mask[mask_cursor].1 < frame_sec {
+            mask_cursor += 1;
+        }
+        let in_consonant_mask =
+            mask_cursor < sorted_mask.len() && frame_sec >= sorted_mask[mask_cursor].0;
         if in_consonant_mask {
             // Protect unvoiced consonants / plosive attacks from pitch-shift smearing.
             smoothed_semi += alpha_retune * (0.0 - smoothed_semi);
@@ -2795,9 +2814,17 @@ pub fn apply_vocal_formant_shift_in_place(
             if frame_sq > 1.0e-9 {
                 fft.process(&mut fft_buf);
 
-                for k in 0..FFT_SIZE {
-                    cep_buf[k] = Complex::new((fft_buf[k].norm() + 1.0e-7_f32).ln(), 0.0);
+                // Exploit conjugate symmetry of real-input FFT: half the log/norm ops and zero sqrt.
+                cep_buf[0] =
+                    Complex::new(0.5 * (fft_buf[0].norm_sqr() + 1.0e-14_f32).ln(), 0.0);
+                for k in 1..HALF - 1 {
+                    let log_mag = 0.5 * (fft_buf[k].norm_sqr() + 1.0e-14_f32).ln();
+                    let c = Complex::new(log_mag, 0.0);
+                    cep_buf[k] = c;
+                    cep_buf[FFT_SIZE - k] = c;
                 }
+                cep_buf[HALF - 1] =
+                    Complex::new(0.5 * (fft_buf[HALF - 1].norm_sqr() + 1.0e-14_f32).ln(), 0.0);
                 ifft.process(&mut cep_buf);
                 for q in 0..FFT_SIZE {
                     cep_buf[q] *= lifter[q];
@@ -2847,7 +2874,7 @@ pub fn apply_vocal_formant_shift_in_place(
             // Once 3 pre-roll hops have accumulated, emit completed HOP samples in-place.
             if h >= 3 {
                 let out_start = (h - 3) * HOP;
-                let out_end = (out_start + HOP).min(frames);
+                let out_end = (out_start + HOP).min(ch_buf.len());
                 for i in 0..(out_end - out_start) {
                     let y = (ola_acc[i] / OLA_NORM).clamp(-1.5, 1.5);
                     out_sum_sq += (y as f64) * (y as f64);
@@ -5276,5 +5303,27 @@ mod tests {
             "fully consonant-masked region must skip pitch correction"
         );
         assert_eq!(fully_masked.channels[0], samples);
+    }
+
+    #[test]
+    fn red_team_intonation_tuner_mask_handles_inverted_nan_spans_and_sanitizes_nan_audio() {
+        let sr = 48_000u32;
+        let frames = sr as usize;
+        let mut samples: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * 432.0 * i as f32 / sr as f32).sin() * 0.35)
+            .collect();
+        samples[123] = f32::NAN;
+        let mut buf = AudioBuffer {
+            sample_rate: sr,
+            channels: vec![samples],
+        };
+        // Inverted span (1.5, 0.0) + NaN span must still normalize cleanly and mask the region.
+        let rep = apply_vocal_intonation_tuner_with_mask_in_place(
+            &mut buf,
+            0.9,
+            Some(&[(f64::NAN, 0.5), (1.5, 0.0)]),
+        );
+        assert_eq!(rep.corrected_frames, 0);
+        assert!(buf.channels[0].iter().all(|v| v.is_finite()));
     }
 }

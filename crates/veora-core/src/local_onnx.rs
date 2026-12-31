@@ -88,6 +88,8 @@ fn default_bwe_overlap_secs() -> f32 {
 pub const CTC_ALIGN_SAMPLE_RATE: u32 = 16_000;
 /// Maximum CTC vocabulary file size accepted (4 MiB).
 pub const MAX_CTC_VOCAB_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum packed 2-bit CTC Viterbi backpointer table size (64 MiB = 256M state-frame cells).
+pub const MAX_CTC_BACKPTR_BYTES: usize = 64 * 1024 * 1024;
 
 fn default_ctc_frame_stride_ms() -> f32 {
     20.0
@@ -869,9 +871,36 @@ pub fn ctc_viterbi_forced_align(
         }
         let line_idx = clean_lines.len();
         let start_tok_count = targets.len();
+        let mut emitted_word_in_line = false;
         let words: Vec<&str> = body.split_whitespace().collect();
-        for (wi, word) in words.iter().enumerate() {
-            if wi > 0 {
+        for word in words {
+            let word_start_idx = targets.len();
+            let mut word_tokens: Vec<(usize, String)> = Vec::new();
+            // Prefer exact multi-char / phoneme token match when present in vocab; otherwise
+            // tokenize character-by-character (standard Wav2Vec2 / HuBERT / MMS CTC).
+            if let Some(id) = vocab.lookup(word) {
+                if id < vocab_size && id != vocab.blank_id {
+                    word_tokens.push((id, word.to_string()));
+                }
+            }
+            if word_tokens.is_empty() {
+                let mut ch_buf = [0u8; 4];
+                for ch in word.chars() {
+                    if ch.is_control() || ch.is_ascii_punctuation() {
+                        continue;
+                    }
+                    let s = ch.encode_utf8(&mut ch_buf);
+                    if let Some(id) = vocab.lookup(s) {
+                        if id < vocab_size && id != vocab.blank_id {
+                            word_tokens.push((id, s.to_string()));
+                        }
+                    }
+                }
+            }
+            if word_tokens.is_empty() {
+                continue;
+            }
+            if emitted_word_in_line {
                 if let Some(delim_id) = vocab.word_delim_id {
                     if delim_id < vocab_size && delim_id != vocab.blank_id {
                         targets.push(TargetToken {
@@ -883,35 +912,16 @@ pub fn ctc_viterbi_forced_align(
                     }
                 }
             }
-            // Prefer exact multi-char / phoneme token match when present in vocab; otherwise
-            // tokenize character-by-character (standard Wav2Vec2 / HuBERT / MMS CTC).
-            if let Some(id) = vocab.lookup(word) {
-                if id < vocab_size && id != vocab.blank_id {
-                    targets.push(TargetToken {
-                        line_index: line_idx,
-                        token_id: id,
-                        display: (*word).to_string(),
-                        is_delim: false,
-                    });
-                    continue;
-                }
+            for (id, disp) in word_tokens {
+                targets.push(TargetToken {
+                    line_index: line_idx,
+                    token_id: id,
+                    display: disp,
+                    is_delim: false,
+                });
             }
-            let mut ch_buf = [0u8; 4];
-            for ch in word.chars() {
-                if ch.is_control() || ch.is_ascii_punctuation() {
-                    continue;
-                }
-                let s = ch.encode_utf8(&mut ch_buf);
-                if let Some(id) = vocab.lookup(s) {
-                    if id < vocab_size && id != vocab.blank_id {
-                        targets.push(TargetToken {
-                            line_index: line_idx,
-                            token_id: id,
-                            display: s.to_string(),
-                            is_delim: false,
-                        });
-                    }
-                }
+            if targets.len() > word_start_idx {
+                emitted_word_in_line = true;
             }
         }
         if targets.len() > start_tok_count {
@@ -947,13 +957,23 @@ pub fn ctc_viterbi_forced_align(
         states[2 * k + 1] = tok.token_id;
     }
 
-    // 3. Monotonic Viterbi DP with O(V) streaming log-softmax and compact 1-byte backpointers.
+    // 3. Monotonic Viterbi DP with O(V) streaming log-softmax and packed 2-bit backpointers
+    // (4x smaller than u8/cell, bounded by MAX_CTC_BACKPTR_BYTES to prevent OOM on huge inputs).
+    let total_cells = num_frames.checked_mul(num_states).ok_or_else(|| {
+        CoreError::Other("CTC forced alignment lattice dimensions overflowed usize".to_string())
+    })?;
+    let packed_bytes = total_cells.div_ceil(4);
+    if packed_bytes > MAX_CTC_BACKPTR_BYTES {
+        return Err(CoreError::Other(format!(
+            "CTC forced alignment lattice ({num_frames} frames x {num_states} states = {packed_bytes} bytes packed) exceeds {} byte safety cap",
+            MAX_CTC_BACKPTR_BYTES
+        )));
+    }
     let neg_inf = f32::NEG_INFINITY;
     let mut dp_prev = vec![neg_inf; num_states];
     let mut dp_curr = vec![neg_inf; num_states];
     let mut log_probs = vec![0.0_f32; vocab_size];
-    let mut backptr = vec![0u8; num_frames * num_states];
-    let mut frame_tok_lp: Vec<f32> = Vec::with_capacity(num_frames);
+    let mut backptr = vec![0u8; packed_bytes];
 
     let compute_log_softmax = |row: &[f32], out: &mut [f32]| {
         let mut max_v = f32::NEG_INFINITY;
@@ -990,7 +1010,7 @@ pub fn ctc_viterbi_forced_align(
         let row = &logits[t * vocab_size..(t + 1) * vocab_size];
         compute_log_softmax(row, &mut log_probs);
         dp_curr.fill(neg_inf);
-        let bp_row = &mut backptr[t * num_states..(t + 1) * num_states];
+        let row_base = t * num_states;
 
         for s in 0..num_states {
             let mut best = dp_prev[s];
@@ -1010,7 +1030,8 @@ pub fn ctc_viterbi_forced_align(
             }
             if best.is_finite() {
                 dp_curr[s] = best + log_probs[states[s]];
-                bp_row[s] = best_delta;
+                let cell = row_base + s;
+                backptr[cell >> 2] |= (best_delta & 0x03) << ((cell & 0x03) << 1);
             }
         }
         std::mem::swap(&mut dp_prev, &mut dp_curr);
@@ -1033,19 +1054,15 @@ pub fn ctc_viterbi_forced_align(
     for t in (0..num_frames).rev() {
         path[t] = cur;
         if t > 0 {
-            let delta = backptr[t * num_states + cur] as usize;
+            let cell = t * num_states + cur;
+            let delta = ((backptr[cell >> 2] >> ((cell & 0x03) << 1)) & 0x03) as usize;
             cur = cur.saturating_sub(delta);
         }
     }
+    drop(backptr);
 
-    // Compute exact per-frame posterior probability on the optimal path.
-    for (t, &s) in path.iter().enumerate() {
-        let row = &logits[t * vocab_size..(t + 1) * vocab_size];
-        compute_log_softmax(row, &mut log_probs);
-        frame_tok_lp.push(log_probs[states[s]]);
-    }
-
-    // 5. Extract per-token millisecond spans & unvoiced consonant protection spans.
+    // 5. Extract per-token millisecond spans & unvoiced consonant protection spans,
+    // computing log-softmax only on non-blank aligned frames (skips ~50-70% blank frames).
     let mut tok_start: Vec<Option<usize>> = vec![None; targets.len()];
     let mut tok_end: Vec<usize> = vec![0; targets.len()];
     let mut tok_lp_sum: Vec<f64> = vec![0.0; targets.len()];
@@ -1054,11 +1071,13 @@ pub fn ctc_viterbi_forced_align(
     for (t, &s) in path.iter().enumerate() {
         if s % 2 == 1 {
             let k = s / 2;
+            let row = &logits[t * vocab_size..(t + 1) * vocab_size];
+            compute_log_softmax(row, &mut log_probs);
             if tok_start[k].is_none() {
                 tok_start[k] = Some(t);
             }
             tok_end[k] = t + 1;
-            tok_lp_sum[k] += frame_tok_lp[t] as f64;
+            tok_lp_sum[k] += log_probs[states[s]] as f64;
             tok_lp_cnt[k] += 1;
         }
     }
@@ -4253,5 +4272,31 @@ mod tests {
             channels: vec![vec![0.1_f32; 1600]],
         };
         assert!(align_lyrics_local_onnx(&dummy, "hello", &broken).is_err());
+    }
+
+    #[test]
+    fn red_team_ctc_alignment_drops_oov_only_lines_without_stray_delims() {
+        let vocab = CtcVocabulary::parse_str(r#"{"<pad>":0,"|":1,"a":2,"s":3}"#).unwrap();
+        let num_frames = 10usize;
+        let vocab_size = 4usize;
+        let mut logits = vec![-4.0_f32; num_frames * vocab_size];
+        for f in 0..num_frames {
+            logits[f * vocab_size] = 2.0; // blank default
+        }
+        logits[2 * vocab_size + 2] = 5.0; // a
+        logits[5 * vocab_size + 3] = 5.0; // s
+        // First line has two OOV-only words ("123 456"): must NOT emit a stray '|' delimiter token.
+        let res = ctc_viterbi_forced_align(
+            &logits,
+            num_frames,
+            vocab_size,
+            20.0,
+            "123 456\nas",
+            &vocab,
+        )
+        .unwrap();
+        assert_eq!(res.parsed_lyrics.lines.len(), 1);
+        assert_eq!(res.parsed_lyrics.lines[0].text, "as");
+        assert_eq!(res.aligned_tokens.len(), 2);
     }
 }
