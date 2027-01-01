@@ -4,6 +4,7 @@
 //! at real physiological breath and silence valleys (1.4–4.2 s) and extracts musical tonality so
 //! harmonic twins always lock cleanly to the song's scale.
 
+use rustfft::{num_complex::Complex, FftPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::AudioBuffer;
@@ -590,6 +591,295 @@ pub fn estimate_tempo_bpm(audio: &AudioBuffer) -> TempoEstimate {
     }
 }
 
+/// Polyphonic backing-track harmonic key and concert-pitch (A4) analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackingKeyAnalysis {
+    /// Detected musical scale (tonic, major/minor, confidence, label).
+    pub scale: DetectedScale,
+    /// Estimated concert pitch reference for A4 in Hz (`430.0..=450.0`, default `440.0`).
+    pub a4_hz: f32,
+    /// Concert pitch deviation relative to A4 = 440 Hz in cents (`-40.0..=+40.0`, default `0.0`).
+    pub tuning_offset_cents: f32,
+    /// Confidence of the concert-pitch A4 estimate (`0.0..=1.0`).
+    pub tuning_confidence: f32,
+    /// Normalized 12-bin pitch-class chromagram (`C..B`).
+    pub chroma: [f32; 12],
+    /// Number of active tonal STFT frames analyzed.
+    pub analyzed_frames: usize,
+}
+
+impl Default for BackingKeyAnalysis {
+    fn default() -> Self {
+        Self {
+            scale: DetectedScale::default(),
+            a4_hz: 440.0,
+            tuning_offset_cents: 0.0,
+            tuning_confidence: 0.0,
+            chroma: [0.0; 12],
+            analyzed_frames: 0,
+        }
+    }
+}
+
+/// Analyze a polyphonic backing track in O(1) streaming memory (<= 90 s centered window,
+/// zero full-buffer clone) to extract its true harmonic key (Krumhansl-Schmuckler 24-key
+/// correlation over a tuning-compensated 120-bin pitch-class histogram) and exact concert-pitch
+/// A4 reference (`430..=450 Hz`) via parabolic spectral-peak interpolation.
+pub fn detect_backing_key_and_tuning(buffer: &AudioBuffer) -> BackingKeyAnalysis {
+    let total_frames = buffer.num_frames();
+    let sr = buffer.sample_rate;
+    if total_frames < 4096 || buffer.num_channels() == 0 || sr < 8_000 {
+        return BackingKeyAnalysis::default();
+    }
+
+    let fft_len: usize = if sr >= 32_000 { 8192 } else { 4096 };
+    if total_frames < fft_len {
+        return BackingKeyAnalysis::default();
+    }
+
+    // Cap analysis to a centered 90-second window and <= 280 evenly spaced frames for <10 ms latency.
+    let max_window_frames = (sr as usize).saturating_mul(90);
+    let (start_frame, end_frame) = if total_frames > max_window_frames {
+        let trim = (total_frames - max_window_frames) / 2;
+        (trim, trim + max_window_frames)
+    } else {
+        (0, total_frames)
+    };
+    let span = end_frame - start_frame;
+    let max_steps = 280usize;
+    let raw_steps = (span.saturating_sub(fft_len)) / (fft_len / 2) + 1;
+    let hop = if raw_steps > max_steps {
+        (span - fft_len) / max_steps.max(1)
+    } else {
+        fft_len / 2
+    }
+    .max(1);
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_len);
+    let mut hann = Vec::with_capacity(fft_len);
+    for i in 0..fft_len {
+        let phase = 2.0 * std::f32::consts::PI * i as f32 / fft_len as f32;
+        hann.push(0.5 - 0.5 * phase.cos());
+    }
+
+    let nyq_bins = fft_len / 2;
+    let bin_hz = sr as f64 / fft_len as f64;
+    let min_bin = ((65.0 / bin_hz).floor() as usize).max(2);
+    let max_bin = ((2400.0 / bin_hz).ceil() as usize).min(nyq_bins.saturating_sub(2));
+    if max_bin <= min_bin + 2 {
+        return BackingKeyAnalysis::default();
+    }
+
+    let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); fft_len];
+    let mut mag = vec![0.0_f32; max_bin + 2];
+    // 120-bin (10-cent resolution) circular pitch-class accumulator on stack.
+    let mut fine_chroma = [0.0_f64; 120];
+    let mut cos_tune = 0.0_f64;
+    let mut sin_tune = 0.0_f64;
+    let mut tune_weight = 0.0_f64;
+    let mut analyzed_frames = 0usize;
+
+    let ch_count = buffer.num_channels();
+    let ch0 = &buffer.channels[0];
+    let ch1 = if ch_count >= 2 {
+        Some(&buffer.channels[1])
+    } else {
+        None
+    };
+
+    let mut pos = start_frame;
+    while pos + fft_len <= end_frame {
+        let mut energy_sum = 0.0_f64;
+        for i in 0..fft_len {
+            let s = match ch1 {
+                Some(r) => 0.5 * (ch0[pos + i] + r[pos + i]),
+                None => ch0[pos + i],
+            };
+            let clean = if s.is_finite() { s } else { 0.0 };
+            energy_sum += (clean as f64) * (clean as f64);
+            fft_buf[i] = Complex::new(clean * hann[i], 0.0);
+        }
+        let rms = (energy_sum / fft_len as f64).sqrt();
+        if rms < 1.0e-4 {
+            pos += hop;
+            continue;
+        }
+
+        fft.process(&mut fft_buf);
+
+        let mut frame_max_mag = 0.0_f32;
+        for k in (min_bin - 1)..=(max_bin + 1) {
+            let c = fft_buf[k];
+            let m = (c.re * c.re + c.im * c.im).sqrt();
+            mag[k] = m;
+            if k >= min_bin && k <= max_bin && m > frame_max_mag {
+                frame_max_mag = m;
+            }
+        }
+        if frame_max_mag <= 1.0e-6 {
+            pos += hop;
+            continue;
+        }
+
+        let peak_floor = frame_max_mag * 0.035;
+        let mut frame_had_peaks = false;
+
+        for k in min_bin..=max_bin {
+            let m1 = mag[k];
+            if m1 < peak_floor {
+                continue;
+            }
+            let m0 = mag[k - 1];
+            let m2 = mag[k + 1];
+            if m1 <= m0 || m1 < m2 {
+                continue;
+            }
+
+            // Parabolic interpolation in log-magnitude domain for sub-cent peak frequency accuracy.
+            let y0 = (m0.max(1.0e-12) as f64).ln();
+            let y1 = (m1 as f64).ln();
+            let y2 = (m2.max(1.0e-12) as f64).ln();
+            let denom = y0 - 2.0 * y1 + y2;
+            let delta = if denom.abs() > 1.0e-12 {
+                (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let freq_hz = (k as f64 + delta) * bin_hz;
+            if !(65.0..=2400.0).contains(&freq_hz) {
+                continue;
+            }
+
+            let midi = 69.0 + 12.0 * (freq_hz / 440.0).log2();
+            if !midi.is_finite() {
+                continue;
+            }
+
+            // Sublinear amplitude weighting + gentle mid-register emphasis (110..1400 Hz).
+            let register_w = if (110.0..=1400.0).contains(&freq_hz) {
+                1.0
+            } else {
+                0.65
+            };
+            let w = (m1 as f64).sqrt() * register_w;
+
+            // Accumulate into 120-bin (10-cent) circular pitch-class histogram.
+            let fine_pos = midi.rem_euclid(12.0) * 10.0;
+            let idx0 = (fine_pos.floor() as usize) % 120;
+            let idx1 = (idx0 + 1) % 120;
+            let frac = fine_pos - fine_pos.floor();
+            fine_chroma[idx0] += w * (1.0 - frac);
+            fine_chroma[idx1] += w * frac;
+            frame_had_peaks = true;
+
+            // Concert pitch A4 deviation estimation from sharper mid-high harmonic peaks (180..1800 Hz).
+            if (180.0..=1800.0).contains(&freq_hz) {
+                let dev_cents = (midi - midi.round()) * 100.0; // [-50, +50]
+                let angle = dev_cents * (std::f64::consts::PI / 50.0);
+                cos_tune += w * angle.cos();
+                sin_tune += w * angle.sin();
+                tune_weight += w;
+            }
+        }
+
+        if frame_had_peaks {
+            analyzed_frames += 1;
+        }
+        pos += hop;
+    }
+
+    if analyzed_frames == 0 {
+        return BackingKeyAnalysis::default();
+    }
+
+    let (tuning_offset_cents, tuning_confidence, a4_hz) = if tune_weight > 1.0e-9 {
+        let r = (cos_tune * cos_tune + sin_tune * sin_tune).sqrt() / tune_weight;
+        let conf = r.clamp(0.0, 1.0) as f32;
+        if conf >= 0.25 {
+            let raw_cents = sin_tune.atan2(cos_tune) * (50.0 / std::f64::consts::PI);
+            let clamped = raw_cents.clamp(-40.0, 40.0);
+            let hz = (440.0 * 2.0_f64.powf(clamped / 1200.0)).clamp(430.0, 450.0);
+            (clamped as f32, conf, hz as f32)
+        } else {
+            (0.0, conf, 440.0)
+        }
+    } else {
+        (0.0, 0.0, 440.0)
+    };
+
+    // Fold 120-bin pitch-class histogram into 12 pitch classes compensated by tuning_offset_cents.
+    let shift_bins = (tuning_offset_cents as f64) / 10.0;
+    let mut chroma_f64 = [0.0_f64; 12];
+    for (bin, &val) in fine_chroma.iter().enumerate() {
+        if val <= 0.0 {
+            continue;
+        }
+        let comp = (bin as f64 - shift_bins).rem_euclid(120.0);
+        let nearest_pc = ((comp / 10.0).round() as usize) % 12;
+        let center = (nearest_pc as f64) * 10.0;
+        let mut dist = (comp - center).abs();
+        if dist > 60.0 {
+            dist = 120.0 - dist;
+        }
+        // Raised-cosine weighting within ±35 cents around semitone center suppresses off-pitch noise.
+        if dist <= 3.5 {
+            let kernel = 0.5 * (1.0 + (std::f64::consts::PI * dist / 3.5).cos());
+            chroma_f64[nearest_pc] += val * kernel;
+        }
+    }
+
+    let chroma_sum: f64 = chroma_f64.iter().sum();
+    if chroma_sum <= 1.0e-12 {
+        return BackingKeyAnalysis::default();
+    }
+
+    let mut best_tonic = 0u8;
+    let mut best_mode = MusicalMode::Major;
+    let mut best_corr = -2.0_f64;
+    for tonic in 0..12usize {
+        let mut rotated = [0.0_f64; 12];
+        for i in 0..12 {
+            rotated[i] = chroma_f64[(i + tonic) % 12];
+        }
+        let corr_maj = pearson_correlation(&rotated, &KS_MAJOR);
+        if corr_maj > best_corr {
+            best_corr = corr_maj;
+            best_tonic = tonic as u8;
+            best_mode = MusicalMode::Major;
+        }
+        let corr_min = pearson_correlation(&rotated, &KS_MINOR);
+        if corr_min > best_corr {
+            best_corr = corr_min;
+            best_tonic = tonic as u8;
+            best_mode = MusicalMode::Minor;
+        }
+    }
+
+    let mut chroma = [0.0_f32; 12];
+    for i in 0..12 {
+        chroma[i] = (chroma_f64[i] / chroma_sum) as f32;
+    }
+    let mode_label = match best_mode {
+        MusicalMode::Major => "Major",
+        MusicalMode::Minor => "Minor",
+    };
+
+    BackingKeyAnalysis {
+        scale: DetectedScale {
+            tonic: best_tonic,
+            mode: best_mode,
+            confidence: best_corr.clamp(0.0, 1.0) as f32,
+            label: format!("{} {}", NOTE_NAMES[best_tonic as usize], mode_label),
+        },
+        a4_hz,
+        tuning_offset_cents,
+        tuning_confidence,
+        chroma,
+        analyzed_frames,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,5 +942,88 @@ mod tests {
         let est = estimate_tempo_bpm(&nan_poisoned);
         assert!(est.bpm.is_finite() && (est.bpm - 128.0).abs() < 2.5, "got {:?}", est);
         assert!(est.confidence.is_finite() && est.confidence > 0.25);
+    }
+
+    fn synth_chord_progression(sr: u32, chords: &[&[f32]], a4_hz: f32) -> AudioBuffer {
+        let chord_frames = sr as usize; // 1 second per chord
+        let total = chord_frames * chords.len();
+        let mut l = vec![0.0_f32; total];
+        for (ci, notes) in chords.iter().enumerate() {
+            let start = ci * chord_frames;
+            for i in 0..chord_frames {
+                let t = i as f32 / sr as f32;
+                let mut sum = 0.0_f32;
+                for &midi in *notes {
+                    let freq = a4_hz * 2.0_f32.powf((midi - 69.0) / 12.0);
+                    sum += (2.0 * std::f32::consts::PI * freq * t).sin()
+                        + 0.35 * (2.0 * std::f32::consts::PI * (freq * 2.0) * t).sin();
+                }
+                l[start + i] = sum / (notes.len() as f32 * 1.6);
+            }
+        }
+        AudioBuffer::from_planar(sr, vec![l.clone(), l]).unwrap()
+    }
+
+    #[test]
+    fn detect_backing_key_and_tuning_recovers_d_major_a442_and_a_minor_a440() {
+        // D Major progression: D - G - A - D at A4 = 442.5 Hz (+9.81 cents).
+        let d_maj_chords: &[&[f32]] = &[
+            &[50.0, 62.0, 66.0, 69.0], // D4 F#4 A4
+            &[55.0, 62.0, 67.0, 71.0], // G4 B4 D4
+            &[57.0, 61.0, 64.0, 69.0], // A4 C#4 E4
+            &[50.0, 62.0, 66.0, 69.0], // D4 F#4 A4
+        ];
+        let backing_d = synth_chord_progression(48_000, d_maj_chords, 442.5);
+        let res_d = detect_backing_key_and_tuning(&backing_d);
+        assert_eq!(res_d.scale.label, "D Major", "got {:?}", res_d);
+        assert!(res_d.scale.confidence > 0.65, "got {:?}", res_d);
+        assert!(
+            (res_d.a4_hz - 442.5).abs() < 0.8,
+            "expected A4 ~442.5 Hz, got {:?}",
+            res_d
+        );
+        assert!(
+            (res_d.tuning_offset_cents - 9.8).abs() < 3.0,
+            "expected ~+9.8 cents, got {:?}",
+            res_d
+        );
+        assert!(res_d.tuning_confidence > 0.8);
+
+        // A Minor progression: Am - Dm - E7 - Am at A4 = 440.0 Hz.
+        let a_min_chords: &[&[f32]] = &[
+            &[45.0, 57.0, 60.0, 64.0], // A C E
+            &[50.0, 57.0, 62.0, 65.0], // D F A
+            &[52.0, 59.0, 64.0, 68.0], // E G# B
+            &[45.0, 57.0, 60.0, 64.0], // A C E
+        ];
+        let backing_am = synth_chord_progression(48_000, a_min_chords, 440.0);
+        let res_am = detect_backing_key_and_tuning(&backing_am);
+        assert_eq!(res_am.scale.label, "A Minor", "got {:?}", res_am);
+        assert!(res_am.scale.confidence > 0.60, "got {:?}", res_am);
+        assert!((res_am.a4_hz - 440.0).abs() < 0.8, "got {:?}", res_am);
+    }
+
+    #[test]
+    fn red_team_detect_backing_key_handles_silence_tiny_and_nan_poisoned_audio() {
+        let silent = AudioBuffer::zeros(48_000, 2, 48_000 * 2).unwrap();
+        let r0 = detect_backing_key_and_tuning(&silent);
+        assert_eq!(r0.analyzed_frames, 0);
+        assert_eq!(r0.a4_hz, 440.0);
+        assert_eq!(r0.scale.confidence, 0.0);
+
+        let tiny = AudioBuffer::zeros(48_000, 1, 512).unwrap();
+        assert_eq!(detect_backing_key_and_tuning(&tiny).analyzed_frames, 0);
+
+        let mut poisoned = synth_chord_progression(
+            48_000,
+            &[&[48.0, 60.0, 64.0, 67.0], &[53.0, 60.0, 65.0, 69.0]],
+            436.0,
+        );
+        poisoned.channels[0][100] = f32::NAN;
+        poisoned.channels[1][2048] = f32::INFINITY;
+        let r_p = detect_backing_key_and_tuning(&poisoned);
+        assert!(r_p.a4_hz.is_finite() && (r_p.a4_hz - 436.0).abs() < 1.2, "got {:?}", r_p);
+        assert!(r_p.tuning_offset_cents.is_finite() && r_p.tuning_offset_cents < -10.0);
+        assert!(r_p.chroma.iter().all(|v| v.is_finite()));
     }
 }

@@ -18,7 +18,10 @@ use crate::fft_meter::{SpectrumAnalyzer, StereoCorrelationMeter, SPECTRUM_BANDS}
 use crate::limiter::{measure_true_peak_dbtp, TruePeakLimiter};
 use crate::live_pitch::LivePitchShifter;
 use crate::loudness::{measure_loudness, RealtimeLoudnessTracker};
-use crate::phrase::{detect_musical_scale, estimate_tempo_bpm};
+use crate::phrase::{
+    detect_backing_key_and_tuning, detect_musical_scale, estimate_tempo_bpm, BackingKeyAnalysis,
+    DetectedScale,
+};
 use crate::pitch::extract_f0_yin_fft;
 use crate::resampler::resample_buffer;
 use crate::reverb::{HadamardFdnReverb, ReverbParams};
@@ -1406,6 +1409,9 @@ pub struct StudioHarmonyReport {
     pub scale_confidence: f32,
     pub harmony_gain_db: f32,
     pub stereo_width: f32,
+    /// Whether the harmony diatonic scale was locked to the backing track's polyphonic key.
+    #[serde(default)]
+    pub locked_to_backing: bool,
 }
 
 /// Generate a scale-locked stereo studio harmony stem (diatonic 3rd / octave double / chorus stack)
@@ -1418,6 +1424,18 @@ pub fn generate_studio_harmony_stem(
     mode: StudioHarmonyMode,
     harmony_gain_db: f32,
     stereo_width: f32,
+) -> Result<(AudioBuffer, StudioHarmonyReport), DspError> {
+    generate_studio_harmony_stem_with_scale(lead_vocal, mode, harmony_gain_db, stereo_width, None)
+}
+
+/// Generate a stereo studio harmony stem with an optional backing-track [`DetectedScale`] override
+/// so diatonic 3rd harmonies lock strictly to the backing chords rather than vocal-only heuristics.
+pub fn generate_studio_harmony_stem_with_scale(
+    lead_vocal: &AudioBuffer,
+    mode: StudioHarmonyMode,
+    harmony_gain_db: f32,
+    stereo_width: f32,
+    scale_override: Option<&DetectedScale>,
 ) -> Result<(AudioBuffer, StudioHarmonyReport), DspError> {
     let sr = lead_vocal.sample_rate;
     let frames = lead_vocal.num_frames();
@@ -1447,6 +1465,7 @@ pub fn generate_studio_harmony_stem(
                 scale_confidence: 0.0,
                 harmony_gain_db: clean_gain_db,
                 stereo_width: width,
+                locked_to_backing: false,
             },
         ));
     }
@@ -1473,12 +1492,16 @@ pub fn generate_studio_harmony_stem(
             | StudioHarmonyMode::ThirdAndOctave
     );
     let hop = ((sr as f32 * 0.020).round() as usize).clamp(160, 1024);
-    let (pitch_track, detected_scale) = if needs_scale {
+    let (pitch_track, detected_scale, locked_to_backing) = if needs_scale {
         let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
-        let scale = detect_musical_scale(&track.f0_hz);
-        (Some(track), scale)
+        if let Some(backing_scale) = scale_override.filter(|s| s.confidence >= 0.22) {
+            (Some(track), backing_scale.clone(), true)
+        } else {
+            let scale = detect_musical_scale(&track.f0_hz);
+            (Some(track), scale, false)
+        }
     } else {
-        (None, crate::phrase::DetectedScale::default())
+        (None, DetectedScale::default(), false)
     };
 
     // Precompute per-frame diatonic shift ratio for 3rd voice (with hold-last-ratio on brief unvoiced gaps).
@@ -1617,6 +1640,7 @@ pub fn generate_studio_harmony_stem(
             scale_confidence: scale_conf,
             harmony_gain_db: clean_gain_db,
             stereo_width: width,
+            locked_to_backing,
         },
     ))
 }
@@ -2391,6 +2415,20 @@ pub struct VocalIntonationReport {
     pub mean_abs_correction_cents: f32,
     /// Peak absolute pitch correction applied (cents).
     pub max_abs_correction_cents: f32,
+    /// Whether the scale and concert-pitch reference were locked to the backing track.
+    #[serde(default)]
+    pub locked_to_backing: bool,
+    /// Concert-pitch A4 reference used during tuning (`440.0` Hz standard, or backing track A4).
+    #[serde(default = "default_a4_hz")]
+    pub reference_a4_hz: f32,
+}
+
+fn default_a4_hz() -> f32 {
+    440.0
+}
+
+fn default_lock_key_to_backing() -> bool {
+    true
 }
 
 /// Pure-Rust studio vibrato-preserving vocal intonation & pitch-drift corrector operating in-place.
@@ -2419,11 +2457,30 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
     strength: f32,
     consonant_mask: Option<&[(f64, f64)]>,
 ) -> VocalIntonationReport {
+    apply_vocal_intonation_tuner_with_guide_in_place(vocal, strength, consonant_mask, None, 0.0)
+}
+
+/// Vibrato-preserving studio vocal intonation tuner with optional CTC consonant protection mask,
+/// optional backing-track [`DetectedScale`] override, and concert-pitch A4 offset (`-40..=+40` cents)
+/// so the tuned vocal locks to non-440 Hz backing masters (e.g. J-Pop/orchestral A4=442 Hz).
+pub fn apply_vocal_intonation_tuner_with_guide_in_place(
+    vocal: &mut AudioBuffer,
+    strength: f32,
+    consonant_mask: Option<&[(f64, f64)]>,
+    scale_override: Option<&DetectedScale>,
+    tuning_offset_cents: f32,
+) -> VocalIntonationReport {
     let strength = if strength.is_finite() {
         strength.clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let clean_tuning_cents = if tuning_offset_cents.is_finite() {
+        tuning_offset_cents.clamp(-40.0, 40.0)
+    } else {
+        0.0
+    };
+    let reference_a4_hz = (440.0 * 2.0_f64.powf(clean_tuning_cents as f64 / 1200.0)) as f32;
     let frames = vocal.num_frames();
     if strength < 1e-3 || frames == 0 || vocal.num_channels() == 0 {
         return VocalIntonationReport {
@@ -2437,6 +2494,8 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
             in_tune_after_pct: 100.0,
             mean_abs_correction_cents: 0.0,
             max_abs_correction_cents: 0.0,
+            locked_to_backing: false,
+            reference_a4_hz,
         };
     }
 
@@ -2459,7 +2518,13 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
     let track = extract_f0_yin_fft(&mono, sr, hop, 65.0, 1100.0);
     drop(mono);
 
-    let scale = detect_musical_scale(&track.f0_hz);
+    let (scale, locked_to_backing) = if let Some(backing_scale) =
+        scale_override.filter(|s| s.confidence >= 0.22)
+    {
+        (backing_scale.clone(), true)
+    } else {
+        (detect_musical_scale(&track.f0_hz), false)
+    };
     let used_scale_snap = scale.confidence >= 0.18;
     let detected_scale = if used_scale_snap {
         scale.label.clone()
@@ -2499,6 +2564,8 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
             in_tune_after_pct: 100.0,
             mean_abs_correction_cents: 0.0,
             max_abs_correction_cents: 0.0,
+            locked_to_backing,
+            reference_a4_hz,
         };
     }
 
@@ -2562,11 +2629,14 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
             } else {
                 m_i
             };
-            let target_midi = if used_scale_snap {
-                scale.nearest_scale_midi(center_midi)
+            let tuning_semi = clean_tuning_cents / 100.0;
+            let ref_center = center_midi - tuning_semi;
+            let snapped_midi = if used_scale_snap {
+                scale.nearest_scale_midi(ref_center)
             } else {
-                center_midi.round()
+                ref_center.round()
             };
+            let target_midi = snapped_midi + tuning_semi;
             let drift_semi = target_midi - center_midi;
             if drift_semi.abs() * 100.0 <= 15.0 {
                 in_tune_before += 1;
@@ -2632,6 +2702,8 @@ pub fn apply_vocal_intonation_tuner_with_mask_in_place(
             0.0
         },
         max_abs_correction_cents: max_abs_corr_cents,
+        locked_to_backing,
+        reference_a4_hz,
     }
 }
 
@@ -3492,6 +3564,10 @@ pub struct VocalBackingRemixRequest {
     /// Optional one-click studio mix archetype (`Custom` preserves explicit per-knob values).
     #[serde(default)]
     pub mix_profile: StudioMixProfile,
+    /// When true (default), lock intonation tuner & diatonic harmony to the backing track's
+    /// polyphonic key and exact A4 concert pitch (e.g. A4 = 442 Hz J-Pop/orchestral masters).
+    #[serde(default = "default_lock_key_to_backing")]
+    pub lock_key_to_backing: bool,
 }
 
 /// Verified outcome of [`remix_vocal_with_backing_file`].
@@ -3537,6 +3613,9 @@ pub struct VocalBackingRemixResult {
     pub formant_report: Option<VocalFormantReport>,
     #[serde(default)]
     pub mix_profile: StudioMixProfile,
+    /// Polyphonic harmonic key and A4 concert-pitch analysis of the backing track.
+    #[serde(default)]
+    pub backing_key: Option<BackingKeyAnalysis>,
     pub qc: MasteringQcReport,
 }
 
@@ -3698,6 +3777,30 @@ pub fn remix_vocal_with_backing_file(
     params.pocket_ducker.depth_db = pocket_depth_db;
     params.pocket_ducker.mid_only = eff_mid_side_pocket;
 
+    // Analyze backing track's polyphonic harmonic key and A4 concert pitch in O(1) streaming RAM.
+    let backing_key_analysis = detect_backing_key_and_tuning(&backing_stereo);
+    let backing_key = if backing_key_analysis.analyzed_frames > 0 {
+        Some(backing_key_analysis)
+    } else {
+        None
+    };
+    let backing_scale_override = if req.lock_key_to_backing {
+        backing_key
+            .as_ref()
+            .filter(|bk| bk.scale.confidence >= 0.22)
+            .map(|bk| &bk.scale)
+    } else {
+        None
+    };
+    let backing_tuning_cents = if req.lock_key_to_backing {
+        backing_key
+            .as_ref()
+            .filter(|bk| bk.tuning_confidence >= 0.25)
+            .map_or(0.0, |bk| bk.tuning_offset_cents)
+    } else {
+        0.0
+    };
+
     // Optional vibrato-preserving studio vocal intonation tuner on clean dry vocal
     // before expression/harmony/warmth/space FX so harmony & effects track the tuned pitch.
     let vocal_tuner_strength = if eff_vocal_tuner.is_finite() {
@@ -3711,10 +3814,12 @@ pub fn remix_vocal_with_backing_file(
         } else {
             Some(req.consonant_protection_spans.as_slice())
         };
-        Some(apply_vocal_intonation_tuner_with_mask_in_place(
+        Some(apply_vocal_intonation_tuner_with_guide_in_place(
             &mut vocal_stereo,
             vocal_tuner_strength,
             mask_opt,
+            backing_scale_override,
+            backing_tuning_cents,
         ))
     } else {
         None
@@ -3801,11 +3906,12 @@ pub fn remix_vocal_with_backing_file(
     // Generate optional studio harmony stem (or zero-allocation empty buffer when Off)
     // before vocal space FX so YIN-FFT pitch tracking operates on the clean dry vocal.
     let (harmony_buf, harmony_report) = if req.harmony_mode.is_enabled() {
-        let (buf, report) = generate_studio_harmony_stem(
+        let (buf, report) = generate_studio_harmony_stem_with_scale(
             &vocal_stereo,
             req.harmony_mode,
             harmony_gain_db,
             harmony_width,
+            backing_scale_override,
         )?;
         (buf, Some(report))
     } else {
@@ -3903,6 +4009,7 @@ pub fn remix_vocal_with_backing_file(
         intonation_report,
         formant_report,
         mix_profile: req.mix_profile,
+        backing_key,
         qc,
     })
 }
@@ -4389,6 +4496,7 @@ mod tests {
             consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
+            lock_key_to_backing: true,
         })
         .unwrap();
 
@@ -4460,6 +4568,7 @@ mod tests {
             consonant_protection_spans: Vec::new(),
             vocal_formant_shift: f32::NAN,
             mix_profile: StudioMixProfile::Custom,
+            lock_key_to_backing: true,
         })
         .unwrap();
 
@@ -4590,6 +4699,7 @@ mod tests {
             consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
+            lock_key_to_backing: true,
         })
         .unwrap();
 
@@ -4735,6 +4845,7 @@ mod tests {
             consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
+            lock_key_to_backing: true,
         })
         .unwrap();
 
@@ -5117,6 +5228,7 @@ mod tests {
             consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::Custom,
+            lock_key_to_backing: true,
         })
         .unwrap();
 
@@ -5394,6 +5506,7 @@ mod tests {
             consonant_protection_spans: Vec::new(),
             vocal_formant_shift: 0.0,
             mix_profile: StudioMixProfile::PopRadio,
+            lock_key_to_backing: true,
         })
         .unwrap();
 
@@ -5766,5 +5879,47 @@ mod tests {
         let r_active = apply_vocal_deharsh_in_place(&mut v, 0.6);
         assert!(r_active.applied);
         assert!(v.channels[0].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn intonation_tuner_and_harmony_lock_to_backing_scale_and_a442_concert_pitch() {
+        let sr = 48_000u32;
+        let frames = sr as usize * 2;
+        // Vocal sung slightly flat at 434.0 Hz (~-23.8 cents below 440 Hz, ~-33.6 cents below 442.5 Hz).
+        let mut samples = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            samples.push(0.45 * (2.0 * std::f32::consts::PI * 434.0 * t).sin());
+        }
+        let mut vocal = AudioBuffer::from_planar(sr, vec![samples.clone(), samples]).unwrap();
+        let backing_scale = DetectedScale {
+            tonic: 2, // D
+            mode: crate::phrase::MusicalMode::Major,
+            confidence: 0.92,
+            label: "D Major".to_string(),
+        };
+        let rep = apply_vocal_intonation_tuner_with_guide_in_place(
+            &mut vocal,
+            1.0,
+            None,
+            Some(&backing_scale),
+            9.8, // A4 = 442.5 Hz
+        );
+        assert!(rep.locked_to_backing);
+        assert_eq!(rep.detected_scale, "D Major");
+        assert!((rep.reference_a4_hz - 442.5).abs() < 0.2, "got {:?}", rep);
+        assert!(rep.corrected_frames > 20, "got {:?}", rep);
+
+        // Verify harmony generator also locks strictly to the backing scale override.
+        let (_hbuf, hrep) = generate_studio_harmony_stem_with_scale(
+            &vocal,
+            StudioHarmonyMode::DiatonicThirdAbove,
+            -9.0,
+            0.65,
+            Some(&backing_scale),
+        )
+        .unwrap();
+        assert!(hrep.locked_to_backing);
+        assert_eq!(hrep.detected_scale, "D Major");
     }
 }

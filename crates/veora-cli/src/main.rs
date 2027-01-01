@@ -24,10 +24,11 @@ use veora_core::{
     UpdateAssetInput, VoiceHuntRequest, VoiceTargetConfig,
 };
 use veora_dsp::{
-    decode_audio_file, export_master_audio_file, export_wav, inspect_vocal_quality,
-    remix_vocal_with_backing_file, AcousticVenueParams, CurationConfig, DelaySyncMode,
-    ExportBitDepth, LoudnessPreset, MasterExportRequest, StudioHarmonyMode, VenuePreset,
-    StudioMixProfile, VocalBackingRemixRequest, WavBitDepth,
+    decode_audio_file, detect_backing_key_and_tuning, estimate_tempo_bpm,
+    export_master_audio_file, export_wav, inspect_vocal_quality, remix_vocal_with_backing_file,
+    AcousticVenueParams, CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset,
+    MasterExportRequest, StudioHarmonyMode, StudioMixProfile, VenuePreset,
+    VocalBackingRemixRequest, WavBitDepth,
 };
 use veora_nn::{distill_voice_capsule, inspect_safetensors_file, VoiceDnaCapsule};
 
@@ -138,6 +139,7 @@ async fn main() {
         "train" => run_train(&args),
         "inspect" => run_inspect(&args),
         "inspect-qc" => run_inspect_qc(&args),
+        "inspect-key" => run_inspect_key(&args),
         "patch" => run_patch(&args),
         "master" => run_master(&args),
         "remix" => run_remix(&args),
@@ -2600,6 +2602,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         Some(raw) => StudioMixProfile::parse_str(&raw)?,
         None => StudioMixProfile::Custom,
     };
+    let lock_key_to_backing = !args.iter().any(|a| a == "--no-lock-backing-key");
     let json_mode = args.iter().any(|a| a == "--json");
 
     let res = remix_vocal_with_backing_file(&VocalBackingRemixRequest {
@@ -2640,6 +2643,7 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         consonant_protection_spans: Vec::new(),
         vocal_formant_shift,
         mix_profile,
+        lock_key_to_backing,
     })
     .map_err(|e| format!("Remix export failed: {e}"))?;
 
@@ -2772,8 +2776,18 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
         } else {
             String::new()
         };
+        let backing_key_desc = res
+            .backing_key
+            .as_ref()
+            .map(|bk| {
+                format!(
+                    " / backing-key {} (conf {:.2}, A4={:.1}Hz {:+.1}c)",
+                    bk.scale.label, bk.scale.confidence, bk.a4_hz, bk.tuning_offset_cents
+                )
+            })
+            .unwrap_or_default();
         Ok(format!(
-            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
+            "Remixed master exported: {} ({:?}, {} Hz, {:.2}s, {} bytes) | vocal {:+.1} dB / backing {:+.1} dB / reverb {:.0}%{}{}{}{}{}{}{}{}{}{}{}{} | LUFS {:.2} | True-Peak {:.2} dBTP | compliant={}",
             res.output_path,
             res.format,
             res.sample_rate,
@@ -2793,10 +2807,51 @@ fn execute_remix_command(args: &[String]) -> Result<String, String> {
             tuner_desc,
             formant_desc,
             profile_desc,
+            backing_key_desc,
             res.qc.after_lufs,
             res.qc.after_true_peak_dbtp,
             res.qc.compliant
         ))
+    }
+}
+
+fn execute_inspect_key_command(args: &[String]) -> Result<String, String> {
+    let input = parse_arg(args, "--input")
+        .ok_or_else(|| "Usage: veora inspect-key --input <audio> [--json]".to_string())?;
+    let json_mode = args.iter().any(|a| a == "--json");
+    let buf = decode_audio_file(Path::new(&input))
+        .map_err(|e| format!("Failed to decode {input}: {e}"))?;
+    let backing_key = detect_backing_key_and_tuning(&buf);
+    let tempo = estimate_tempo_bpm(&buf);
+    if json_mode {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "input": input,
+            "backing_key": backing_key,
+            "tempo": tempo,
+        }))
+        .map_err(|e| format!("JSON serialize failed: {e}"))
+    } else {
+        Ok(format!(
+            "Key: {} (conf {:.2}) | A4: {:.2} Hz ({:+.1} cents, conf {:.2}) | BPM: {:.1} (conf {:.2}) | Frames: {}",
+            backing_key.scale.label,
+            backing_key.scale.confidence,
+            backing_key.a4_hz,
+            backing_key.tuning_offset_cents,
+            backing_key.tuning_confidence,
+            tempo.bpm,
+            tempo.confidence,
+            backing_key.analyzed_frames
+        ))
+    }
+}
+
+fn run_inspect_key(args: &[String]) {
+    match execute_inspect_key_command(args) {
+        Ok(out) => println!("{out}"),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -3198,6 +3253,44 @@ mod tests {
         assert_eq!(parsed.stems.len(), 2);
         assert!(parsed.zip_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
         assert!(Path::new(&parsed.report_md_path).is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_inspect_key_json_roundtrip() {
+        let tmp = unique_tmp_dir("veora_cli_inspect_key");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let backing_path = tmp.join("backing_d_maj.wav");
+
+        let sr = INTERNAL_SAMPLE_RATE;
+        let frames = sr as usize * 3;
+        let a4_hz = 442.5_f32;
+        let notes = [50.0_f32, 62.0, 66.0, 69.0]; // D Major triad
+        let mut ch = vec![0.0_f32; frames];
+        for (i, sample) in ch.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let mut sum = 0.0_f32;
+            for &m in &notes {
+                let f = a4_hz * 2.0_f32.powf((m - 69.0) / 12.0);
+                sum += (2.0 * PI * f * t).sin();
+            }
+            *sample = sum * 0.15;
+        }
+        let buf = AudioBuffer::from_planar(sr, vec![ch.clone(), ch]).unwrap();
+        export_wav(&buf, &backing_path, WavBitDepth::Int24, sr).unwrap();
+
+        let json_out = execute_inspect_key_command(&sv(&[
+            "inspect-key",
+            "--input",
+            &backing_path.to_string_lossy(),
+            "--json",
+        ]))
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(val["backing_key"]["scale"]["label"], "D Major");
+        let detected_a4 = val["backing_key"]["a4_hz"].as_f64().unwrap();
+        assert!((detected_a4 - 442.5).abs() < 1.0, "got {detected_a4}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

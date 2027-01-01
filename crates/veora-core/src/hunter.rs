@@ -27,18 +27,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veora_dsp::{
     apply_auto_vocal_rider_in_place, apply_vocal_deharsh_in_place, apply_vocal_expression_in_place,
-    apply_vocal_formant_shift_in_place, apply_vocal_intonation_tuner_in_place,
+    apply_vocal_formant_shift_in_place, apply_vocal_intonation_tuner_with_guide_in_place,
     apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
-    configure_mix_rack_expression, decode_audio_file, estimate_tempo_bpm,
-    export_master_audio_file, export_wav, extract_f0_yin_fft, generate_studio_harmony_stem,
-    inspect_vocal_quality, normalize_master_lufs_true_peak, recommend_formant_shift_semitones,
+    configure_mix_rack_expression, decode_audio_file, detect_backing_key_and_tuning,
+    estimate_tempo_bpm, export_master_audio_file, export_wav, extract_f0_yin_fft,
+    generate_studio_harmony_stem_with_scale, inspect_vocal_quality,
+    normalize_master_lufs_true_peak, recommend_formant_shift_semitones,
     remix_vocal_with_backing_file, render_master_offline, resample_buffer, segment_vocal_phrases,
-    separate_stems_dsp, AudioBuffer, CurationConfig, DelaySyncMode, ExportBitDepth, LoudnessPreset,
-    MasterExportRequest, MasteringQcReport, MixRackParams, StudioHarmonyMode, StudioHarmonyReport,
-    StudioMixProfile, VocalBackingRemixRequest, VocalDeharshReport, VocalExpressionParams,
-    VocalExpressionReport, VocalFormantReport, VocalIntonationReport, VocalQualityReport,
-    VocalRiderReport, VocalSpaceFxParams, VocalSpaceFxReport, VocalWarmthReport, WavBitDepth,
-    INTERNAL_SAMPLE_RATE,
+    separate_stems_dsp, AudioBuffer, BackingKeyAnalysis, CurationConfig, DelaySyncMode,
+    ExportBitDepth, LoudnessPreset, MasterExportRequest, MasteringQcReport, MixRackParams,
+    StudioHarmonyMode, StudioHarmonyReport, StudioMixProfile, VocalBackingRemixRequest,
+    VocalDeharshReport, VocalExpressionParams, VocalExpressionReport, VocalFormantReport,
+    VocalIntonationReport, VocalQualityReport, VocalRiderReport, VocalSpaceFxParams,
+    VocalSpaceFxReport, VocalWarmthReport, WavBitDepth, INTERNAL_SAMPLE_RATE,
 };
 
 use crate::dataset::{
@@ -1991,6 +1992,8 @@ pub struct AutonomousCoverOutcome {
     pub formant_report: Option<VocalFormantReport>,
     #[serde(default)]
     pub space_fx_report: Option<VocalSpaceFxReport>,
+    #[serde(default)]
+    pub backing_key: Option<BackingKeyAnalysis>,
     pub master_mix_path: Option<String>,
     #[serde(default)]
     pub master_qc: Option<MasteringQcReport>,
@@ -2588,6 +2591,7 @@ where
             intonation_report: None,
             formant_report: None,
             space_fx_report: None,
+            backing_key: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2713,6 +2717,7 @@ where
             intonation_report: None,
             formant_report: None,
             space_fx_report: None,
+            backing_key: None,
             master_mix_path: None,
             master_qc: None,
             qc_report: None,
@@ -2857,10 +2862,28 @@ where
     } else {
         0.0
     };
+    let backing_key_analysis = detect_backing_key_and_tuning(&back_aligned);
+    let backing_key = if backing_key_analysis.analyzed_frames > 0 {
+        Some(backing_key_analysis)
+    } else {
+        None
+    };
+    let backing_scale_override = backing_key
+        .as_ref()
+        .filter(|bk| bk.scale.confidence >= 0.22)
+        .map(|bk| &bk.scale);
+    let backing_tuning_cents = backing_key
+        .as_ref()
+        .filter(|bk| bk.tuning_confidence >= 0.25)
+        .map_or(0.0, |bk| bk.tuning_offset_cents);
+
     let intonation_report = if vocal_tuner_strength >= 1e-3 {
-        Some(apply_vocal_intonation_tuner_in_place(
+        Some(apply_vocal_intonation_tuner_with_guide_in_place(
             &mut conv_aligned,
             vocal_tuner_strength,
+            None,
+            backing_scale_override,
+            backing_tuning_cents,
         ))
     } else {
         None
@@ -2948,8 +2971,13 @@ where
     });
 
     let (harmony_buf, harmony_stem_path, harmony_report) = if req.harmony_mode.is_enabled() {
-        let (hbuf, hrep) =
-            generate_studio_harmony_stem(&conv_aligned, req.harmony_mode, harmony_gain_db, 0.65)?;
+        let (hbuf, hrep) = generate_studio_harmony_stem_with_scale(
+            &conv_aligned,
+            req.harmony_mode,
+            harmony_gain_db,
+            0.65,
+            backing_scale_override,
+        )?;
         let hpath = out_dir.join("harmony_stem.wav");
         export_wav(&hbuf, &hpath, WavBitDepth::Int24, INTERNAL_SAMPLE_RATE)?;
         (
@@ -3073,6 +3101,7 @@ where
         intonation_report,
         formant_report,
         space_fx_report,
+        backing_key,
         master_mix_path: Some(master_path.to_string_lossy().into_owned()),
         master_qc: Some(master_qc),
         qc_report,
@@ -4156,6 +4185,7 @@ pub fn execute_duet_cover_file(req: &DuetCoverRequest) -> Result<DuetCoverOutcom
                 consonant_protection_spans: Vec::new(),
                 vocal_formant_shift: 0.0,
                 mix_profile: StudioMixProfile::Custom,
+                lock_key_to_backing: true,
             })?;
             (Some(remix.output_path), Some(remix.qc))
         } else {

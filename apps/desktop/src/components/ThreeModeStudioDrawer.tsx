@@ -184,6 +184,7 @@ export function ThreeModeStudioDrawer({
     "free_ms" | "eighth" | "dotted_eighth" | "quarter"
   >("dotted_eighth");
   const [remixMidSidePocket, setRemixMidSidePocket] = useState(true);
+  const [remixLockBackingKey, setRemixLockBackingKey] = useState(true);
   const [remixPocketDepthDb, setRemixPocketDepthDb] = useState(2.4);
   const [remixVocalRider, setRemixVocalRider] = useState(0);
   const [remixVocalWarmth, setRemixVocalWarmth] = useState(0);
@@ -1881,6 +1882,7 @@ export function ThreeModeStudioDrawer({
           consonant_protection_spans: ctcConsonantMask,
           vocal_formant_shift: remixVocalFormant,
           mix_profile: remixMixProfile,
+          lock_key_to_backing: remixLockBackingKey,
         },
       });
       setRemixResult(res);
@@ -4764,6 +4766,14 @@ export function ThreeModeStudioDrawer({
                           />
                           M/S 挖槽
                         </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="自动提取伴奏复调主调与真实标准音高 A4（如 442Hz 日系编曲），锁死音准精修与和声调式防撞音">
+                          <input
+                            type="checkbox"
+                            checked={remixLockBackingKey}
+                            onChange={(e) => setRemixLockBackingKey(e.target.checked)}
+                          />
+                          伴奏锁调
+                        </label>
                         <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="动态人声避让挖槽深度 (0–6 dB)">
                           避让 <span className="mono">-{remixPocketDepthDb.toFixed(1)}dB</span>
                           <input
@@ -4892,7 +4902,8 @@ export function ThreeModeStudioDrawer({
                             {remixResult.vocal_rider_report ? ` · 推子骑乘 ${Math.round(remixResult.vocal_rider_report.strength * 100)}% (${remixResult.vocal_rider_report.max_boost_db >= 0 ? "+" : ""}${remixResult.vocal_rider_report.max_boost_db.toFixed(1)}/${remixResult.vocal_rider_report.max_cut_db.toFixed(1)} dB)` : ""}
                             {remixResult.vocal_warmth_report ? ` · 模拟暖声 ${Math.round(remixResult.vocal_warmth_report.warmth * 100)}% (谐波 ${remixResult.vocal_warmth_report.harmonic_level_db.toFixed(1)} dB)` : ""}
                             {remixResult.vocal_deharsh_report?.applied ? ` · 消刺 ${Math.round(remixResult.vocal_deharsh_report.amount * 100)}% (${remixResult.vocal_deharsh_report.max_reduction_db.toFixed(1)} dB @ ${Math.round(remixResult.vocal_deharsh_report.peak_resonance_hz)} Hz)` : ""}
-                            {remixResult.intonation_report ? ` · 音准 ${Math.round(remixResult.intonation_report.strength * 100)}% (${remixResult.intonation_report.detected_scale}, ${Math.round(remixResult.intonation_report.in_tune_before_pct)}%→${Math.round(remixResult.intonation_report.in_tune_after_pct)}%)` : ""}
+                            {remixResult.intonation_report ? ` · 音准 ${Math.round(remixResult.intonation_report.strength * 100)}% (${remixResult.intonation_report.detected_scale}${remixResult.intonation_report.locked_to_backing ? "🔒" : ""}, ${Math.round(remixResult.intonation_report.in_tune_before_pct)}%→${Math.round(remixResult.intonation_report.in_tune_after_pct)}%)` : ""}
+                            {remixResult.backing_key ? ` · 伴奏调式 ${remixResult.backing_key.scale.label} (A4=${remixResult.backing_key.a4_hz.toFixed(1)}Hz ${remixResult.backing_key.tuning_offset_cents >= 0 ? "+" : ""}${remixResult.backing_key.tuning_offset_cents.toFixed(1)}¢)` : ""}
                             {remixResult.formant_report ? ` · 共振峰 ${remixResult.formant_report.formant_shift_semitones >= 0 ? "+" : ""}${remixResult.formant_report.formant_shift_semitones.toFixed(1)}st` : ""}
                             {remixResult.mix_profile && remixResult.mix_profile !== "custom" ? ` · 风格 ${remixResult.mix_profile}` : ""}
                             {` · ${fmtBytes(remixResult.file_size_bytes)} · ${remixResult.output_path}`}

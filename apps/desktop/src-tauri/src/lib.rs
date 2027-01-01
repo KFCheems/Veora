@@ -113,6 +113,7 @@ pub fn run() {
             commands::parse_lyrics_input,
             commands::align_lyrics_local_onnx_cmd,
             commands::export_lyrics_subtitle_cmd,
+            commands::inspect_audio_key_and_tempo_cmd,
             commands::get_audio_waveform_peaks,
             commands::get_audio_pitch_overlay,
             commands::read_audio_window_wav_b64,

@@ -1516,6 +1516,31 @@ pub async fn export_lyrics_subtitle_cmd(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioKeyTempoReport {
+    pub backing_key: veora_dsp::BackingKeyAnalysis,
+    pub tempo: veora_dsp::TempoEstimate,
+}
+
+#[tauri::command]
+pub async fn inspect_audio_key_and_tempo_cmd(
+    audio_path: String,
+) -> Result<AudioKeyTempoReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let trimmed = audio_path.trim();
+        if trimmed.is_empty() {
+            return Err("audio_path must not be empty".to_string());
+        }
+        let buf = veora_dsp::decode_audio_file(std::path::Path::new(trimmed))
+            .map_err(|e| e.to_string())?;
+        let backing_key = veora_dsp::detect_backing_key_and_tuning(&buf);
+        let tempo = veora_dsp::estimate_tempo_bpm(&buf);
+        Ok(AudioKeyTempoReport { backing_key, tempo })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn configure_local_onnx(
     state: State<'_, AppState>,

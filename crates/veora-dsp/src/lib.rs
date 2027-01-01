@@ -55,10 +55,12 @@ pub use loudness::{measure_loudness, LoudnessReport, RealtimeLoudnessTracker};
 pub use mixer::{
     apply_auto_vocal_rider_in_place, apply_vocal_deharsh_in_place, apply_vocal_expression_in_place,
     apply_vocal_formant_shift_in_place, apply_vocal_intonation_tuner_in_place,
+    apply_vocal_intonation_tuner_with_guide_in_place,
     apply_vocal_intonation_tuner_with_mask_in_place,
     apply_vocal_space_fx_in_place, apply_vocal_warmth_exciter_in_place,
     compute_auto_vocal_match_gain_db, configure_mix_rack_expression, export_master_audio_file,
-    generate_studio_harmony_stem, match_patch_loudness_and_true_peak,
+    generate_studio_harmony_stem, generate_studio_harmony_stem_with_scale,
+    match_patch_loudness_and_true_peak,
     match_spectral_balance_in_place, normalize_master_lufs_true_peak,
     recommend_formant_shift_semitones, remix_vocal_with_backing_file, render_master_offline,
     DelaySyncMode, LoudnessPreset, MasterExportRequest, MasterExportResult, MasteringMixer,
@@ -71,8 +73,9 @@ pub use mixer::{
 };
 pub use morph::{morph_vocal_acoustic, MorphParams};
 pub use phrase::{
-    detect_musical_scale, estimate_tempo_bpm, segment_vocal_phrases, DetectedScale, MusicalMode,
-    PhraseSegment, TempoEstimate,
+    detect_backing_key_and_tuning, detect_musical_scale, estimate_tempo_bpm,
+    segment_vocal_phrases, BackingKeyAnalysis, DetectedScale, MusicalMode, PhraseSegment,
+    TempoEstimate,
 };
 pub use pitch::{extract_f0_yin_fft, recommend_transpose_semitones, PitchTrack};
 pub use purity::{

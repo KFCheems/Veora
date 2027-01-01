@@ -1051,6 +1051,7 @@ export interface StudioHarmonyReport {
   scale_confidence: number;
   harmony_gain_db: number;
   stereo_width: number;
+  locked_to_backing?: boolean;
 }
 
 export interface VocalExpressionReport {
@@ -1233,6 +1234,22 @@ export interface VocalDeharshReport {
   auto_makeup_db: number;
 }
 
+export interface DetectedScale {
+  tonic: number;
+  mode: "major" | "minor";
+  confidence: number;
+  label: string;
+}
+
+export interface BackingKeyAnalysis {
+  scale: DetectedScale;
+  a4_hz: number;
+  tuning_offset_cents: number;
+  tuning_confidence: number;
+  chroma: number[];
+  analyzed_frames: number;
+}
+
 export interface VocalIntonationReport {
   strength: number;
   detected_scale: string;
@@ -1244,6 +1261,8 @@ export interface VocalIntonationReport {
   in_tune_after_pct: number;
   mean_abs_correction_cents: number;
   max_abs_correction_cents: number;
+  locked_to_backing?: boolean;
+  reference_a4_hz?: number;
 }
 
 export interface VocalFormantReport {
@@ -1281,6 +1300,7 @@ export interface VocalBackingRemixResult {
   intonation_report?: VocalIntonationReport | null;
   formant_report?: VocalFormantReport | null;
   mix_profile?: StudioMixProfile;
+  backing_key?: BackingKeyAnalysis | null;
   qc: MasteringQcReport;
 }
 
@@ -1543,6 +1563,7 @@ export interface AutonomousCoverOutcome {
   intonation_report?: VocalIntonationReport | null;
   formant_report?: VocalFormantReport | null;
   space_fx_report?: VocalSpaceFxReport | null;
+  backing_key?: BackingKeyAnalysis | null;
   master_mix_path: string | null;
   master_qc?: MasteringQcReport | null;
   qc_report: VocalQualityReport | null;
