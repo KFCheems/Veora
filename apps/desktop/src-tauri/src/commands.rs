@@ -15,10 +15,12 @@ use veora_core::{
     cancel_neural_train, clear_local_onnx_session_pool, curate_dataset_files_with_options,
     diagnose_neural_node, download_community_rvc_model, encode_wav_window_pcm16_b64,
     execute_autonomous_cover_with_progress, execute_batch_cover_queue_with_progress,
-    execute_duet_cover_file, export_cover_archive_bundle, hunt_voice_waterfall,
+    execute_duet_cover_file, export_cover_archive_bundle, format_parsed_lyrics_as_ass,
+    format_parsed_lyrics_as_lrc, format_parsed_lyrics_as_srt, hunt_voice_waterfall,
     local_onnx_session_pool_stats, poll_neural_train, probe_local_onnx, probe_neural_node,
     prune_curated_dataset_slices, register_trained_voice_to_vault, render_music_video,
-    submit_neural_train, surgical_patch_vocal_buffer_with_node, AbAuditionWindowBundle,
+    submit_neural_train, surgical_patch_vocal_buffer_with_node, write_lyrics_file_atomic,
+    AbAuditionWindowBundle, AssKaraokeStyleOptions,
     AutonomousCoverOutcome,
     AutonomousCoverRequest, AutonomousProgressEvent, BatchAutoPatchRequest, BatchAutoPatchResult,
     BatchCoverQueueItem, BatchCoverQueueOutcome, BatchCoverQueueRequest, CacheStats,
@@ -1453,6 +1455,62 @@ pub async fn align_lyrics_local_onnx_cmd(
         let cfg = LocalOnnxConfig::load(&data_dir).map_err(|e| e.to_string())?;
         align_wav_file_lyrics_local_onnx(std::path::Path::new(&audio_path), &plain_lyrics, &cfg)
             .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportLyricsSubtitleResult {
+    pub output_path: String,
+    pub format: String,
+    pub lines: usize,
+    pub bytes: u64,
+}
+
+#[tauri::command]
+pub async fn export_lyrics_subtitle_cmd(
+    parsed_lyrics: veora_core::ParsedLyrics,
+    format: String,
+    output_path: String,
+    title: Option<String>,
+    ass_override: Option<String>,
+) -> Result<ExportLyricsSubtitleResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let fmt = format.trim().to_ascii_lowercase();
+        let content = match fmt.as_str() {
+            "lrc" => format_parsed_lyrics_as_lrc(&parsed_lyrics),
+            "srt" => format_parsed_lyrics_as_srt(&parsed_lyrics),
+            "ass" => {
+                if let Some(ov) = ass_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    ov.to_string()
+                } else {
+                    let opts = AssKaraokeStyleOptions {
+                        title: title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Veora AI Cover")
+                            .to_string(),
+                        ..Default::default()
+                    };
+                    format_parsed_lyrics_as_ass(&parsed_lyrics, None, &opts)
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported subtitle format '{other}' (expected lrc|srt|ass)"
+                ));
+            }
+        };
+        let bytes = write_lyrics_file_atomic(std::path::Path::new(&output_path), &content)
+            .map_err(|e| e.to_string())?;
+        Ok(ExportLyricsSubtitleResult {
+            output_path,
+            format: fmt,
+            lines: parsed_lyrics.lines.len(),
+            bytes,
+        })
     })
     .await
     .map_err(|e| e.to_string())?

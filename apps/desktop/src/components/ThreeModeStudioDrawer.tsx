@@ -408,6 +408,8 @@ export function ThreeModeStudioDrawer({
   const [ctcAlignBusy, setCtcAlignBusy] = useState(false);
   const [ctcAlignSummary, setCtcAlignSummary] = useState<string | null>(null);
   const [ctcConsonantMask, setCtcConsonantMask] = useState<Array<[number, number]>>([]);
+  const [ctcLrcText, setCtcLrcText] = useState<string | null>(null);
+  const [ctcAssText, setCtcAssText] = useState<string | null>(null);
 
   // Mode 1: Realtime Live VC Preview (pure-Rust ring buffer + VAD gate + warm ONNX RVC v2)
   const [liveVcExpanded, setLiveVcExpanded] = useState(false);
@@ -668,6 +670,8 @@ export function ThreeModeStudioDrawer({
       const res = await invoke<CoverArchiveResult>("export_cover_archive_cmd", {
         request: {
           ...partial,
+          lyrics_lrc: partial.lyrics_lrc ?? ctcLrcText,
+          lyrics_ass: partial.lyrics_ass ?? ctcAssText,
           output_dir: selectedDir,
           create_zip: true,
         },
@@ -675,6 +679,7 @@ export function ThreeModeStudioDrawer({
       setArchiveResult(res);
       onToast(
         `工程归档已导出：${res.stems.length} 轨分轨 + JSON/MD 战报` +
+          (res.lyrics_ass_path ? " + 卡拉OK .ASS" : "") +
           (res.zip_size_bytes ? ` · ZIP ${fmtBytes(res.zip_size_bytes)}` : "")
       );
     } catch (e) {
@@ -3889,6 +3894,10 @@ export function ThreeModeStudioDrawer({
                                 });
                                 setMode1LyricsPath(picked);
                                 setMode1Lyrics(parsed);
+                                setCtcConsonantMask([]);
+                                setCtcLrcText(null);
+                                setCtcAssText(null);
+                                setCtcAlignSummary(null);
                                 onToast(`已载入 ${parsed.lines.length} 句歌词 (${parsed.format.toUpperCase()})`);
                               }
                             } catch (err) {
@@ -3912,18 +3921,83 @@ export function ThreeModeStudioDrawer({
                           </span>
                         )}
                         {mode1Lyrics && (
-                          <button
-                            type="button"
-                            className="ghost-btn"
-                            style={{ padding: "2px 6px", fontSize: 10 }}
-                            onClick={() => {
-                              setMode1LyricsPath("");
-                              setMode1Lyrics(null);
-                              setCtcAlignSummary(null);
-                            }}
-                          >
-                            清除歌词
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              style={{ padding: "2px 6px", fontSize: 10, color: "#7dd3fc" }}
+                              title="导出 Bilibili/YouTube/FFmpeg 逐字卡拉OK .ass 字幕（自动含 [A]/[B]/[合] 双色样式与 CTC 逐词 \\kf 进度）"
+                              onClick={async () => {
+                                try {
+                                  const outPath = await save({
+                                    defaultPath: "veora_karaoke.ass",
+                                    filters: [{ name: "ASS Karaoke Subtitle", extensions: ["ass"] }],
+                                  });
+                                  if (typeof outPath !== "string" || !outPath.trim()) return;
+                                  const res = await invoke<{ output_path: string; lines: number; bytes: number }>(
+                                    "export_lyrics_subtitle_cmd",
+                                    {
+                                      parsedLyrics: mode1Lyrics,
+                                      format: "ass",
+                                      outputPath: outPath,
+                                      title: "Veora AI Cover",
+                                      assOverride: ctcAssText,
+                                    },
+                                  );
+                                  onToast(`卡拉OK字幕已导出：${res.lines} 句 (${fmtBytes(res.bytes)})`);
+                                } catch (err) {
+                                  onToast(`ASS 导出失败：${String(err)}`, true);
+                                }
+                              }}
+                            >
+                              导出 .ASS
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              style={{ padding: "2px 6px", fontSize: 10 }}
+                              title="导出标准 .lrc 时间轴歌词"
+                              onClick={async () => {
+                                try {
+                                  const outPath = await save({
+                                    defaultPath: "veora_lyrics.lrc",
+                                    filters: [{ name: "LRC Lyrics", extensions: ["lrc"] }],
+                                  });
+                                  if (typeof outPath !== "string" || !outPath.trim()) return;
+                                  const res = await invoke<{ output_path: string; lines: number; bytes: number }>(
+                                    "export_lyrics_subtitle_cmd",
+                                    {
+                                      parsedLyrics: mode1Lyrics,
+                                      format: "lrc",
+                                      outputPath: outPath,
+                                      title: null,
+                                      assOverride: null,
+                                    },
+                                  );
+                                  onToast(`LRC 歌词已导出：${res.lines} 句 (${fmtBytes(res.bytes)})`);
+                                } catch (err) {
+                                  onToast(`LRC 导出失败：${String(err)}`, true);
+                                }
+                              }}
+                            >
+                              导出 .LRC
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              style={{ padding: "2px 6px", fontSize: 10 }}
+                              onClick={() => {
+                                setMode1LyricsPath("");
+                                setMode1Lyrics(null);
+                                setCtcAlignSummary(null);
+                                setCtcConsonantMask([]);
+                                setCtcLrcText(null);
+                                setCtcAssText(null);
+                              }}
+                            >
+                              清除歌词
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -3977,6 +4051,8 @@ export function ThreeModeStudioDrawer({
                               setCtcConsonantMask(
                                 res.consonant_mask.map((s) => [s.start_sec, s.end_sec]),
                               );
+                              setCtcLrcText(res.lrc_text || null);
+                              setCtcAssText(res.ass_text || null);
                               setCtcAlignSummary(
                                 `CTC ${Math.round(res.avg_confidence * 100)}% · 清辅音掩码 ${res.consonant_mask.length} 段`,
                               );

@@ -9,10 +9,12 @@ use veora_core::{
     curate_dataset_files_with_options, default_data_dir, diagnose_neural_node,
     download_community_rvc_model, enhance_wav_file_bandwidth_local_onnx, execute_autonomous_cover,
     execute_batch_cover_queue_with_progress, execute_duet_cover_file, export_cover_archive_bundle,
-    hunt_voice_waterfall,
-    local_onnx_session_pool_stats, native_simd_profile, poll_neural_train, probe_local_onnx,
+    format_parsed_lyrics_as_ass, hunt_voice_waterfall,
+    local_onnx_session_pool_stats, native_simd_profile, parse_lyrics_file, poll_neural_train,
+    probe_local_onnx,
     probe_neural_node, prune_curated_dataset_slices, register_trained_voice_to_vault,
     run_live_vc_preview_file, submit_neural_train, surgical_patch_vocal_buffer_with_node,
+    write_lyrics_file_atomic, AssKaraokeStyleOptions,
     AutonomousCoverRequest, BatchAutoPatchRequest, BatchCoverQueueItem, BatchCoverQueueRequest,
     CharacterAssetVault, CommunityDownloadRequest, CoverArchiveRequest, DuetCoverRequest,
     DuetRoutingMode, ExportRequest,
@@ -141,6 +143,7 @@ async fn main() {
         "remix" => run_remix(&args),
         "live-preview" => run_live_preview(&args),
         "archive" => run_archive(&args),
+        "lyrics-ass" => run_lyrics_ass(&args),
         "duet" => run_duet(&args),
         "direct" => run_direct(&args),
         "produce" => run_produce(&args).await,
@@ -2100,6 +2103,10 @@ fn execute_onnx_command(args: &[String], data_dir: &Path) -> Result<String, Stri
                 std::fs::write(&out_srt, &res.srt_text)
                     .map_err(|e| format!("failed to write --output-srt '{out_srt}': {e}"))?;
             }
+            if let Some(out_ass) = parse_arg(args, "--output-ass") {
+                write_lyrics_file_atomic(Path::new(&out_ass), &res.ass_text)
+                    .map_err(|e| format!("failed to write --output-ass '{out_ass}': {e}"))?;
+            }
             if as_json {
                 return serde_json::to_string_pretty(&res).map_err(|e| e.to_string());
             }
@@ -2231,6 +2238,52 @@ fn run_live_preview(args: &[String]) {
     }
 }
 
+fn run_lyrics_ass(args: &[String]) {
+    let input = parse_arg(args, "--input").unwrap_or_else(|| {
+        eprintln!("Missing required --input <lyrics.lrc|lyrics.srt>");
+        std::process::exit(1);
+    });
+    let output = parse_arg(args, "--output").unwrap_or_else(|| {
+        eprintln!("Missing required --output <karaoke.ass>");
+        std::process::exit(1);
+    });
+    let title = parse_arg(args, "--title").unwrap_or_else(|| "Veora AI Cover".to_string());
+    let as_json = args.iter().any(|a| a == "--json");
+    let parsed = parse_lyrics_file(Path::new(&input), None).unwrap_or_else(|e| {
+        eprintln!("Failed to parse lyrics '{input}': {e}");
+        std::process::exit(1);
+    });
+    let opts = AssKaraokeStyleOptions {
+        title,
+        ..Default::default()
+    };
+    let ass = format_parsed_lyrics_as_ass(&parsed, None, &opts);
+    let bytes = write_lyrics_file_atomic(Path::new(&output), &ass).unwrap_or_else(|e| {
+        eprintln!("Failed to write ASS '{output}': {e}");
+        std::process::exit(1);
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "output_path": output,
+                "lines": parsed.lines.len(),
+                "has_speaker_tags": parsed.has_speaker_tags,
+                "bytes": bytes,
+            }))
+            .expect("serialize lyrics-ass result")
+        );
+    } else {
+        println!(
+            "[Veora Karaoke ASS] exported {} ({} lines, duet_tags={}, {} bytes)",
+            output,
+            parsed.lines.len(),
+            parsed.has_speaker_tags,
+            bytes
+        );
+    }
+}
+
 fn execute_archive_command(args: &[String]) -> Result<String, String> {
     let title = parse_arg(args, "--title")
         .ok_or_else(|| "Missing required --title <name>".to_string())?;
@@ -2238,6 +2291,21 @@ fn execute_archive_command(args: &[String]) -> Result<String, String> {
         .ok_or_else(|| "Missing required --output-dir <dir>".to_string())?;
     let as_json = args.iter().any(|a| a == "--json");
     let create_zip = !args.iter().any(|a| a == "--no-zip");
+
+    let lyrics_lrc = match parse_arg(args, "--lyrics-lrc") {
+        Some(p) => Some(
+            std::fs::read_to_string(&p)
+                .map_err(|e| format!("failed to read --lyrics-lrc '{p}': {e}"))?,
+        ),
+        None => None,
+    };
+    let lyrics_ass = match parse_arg(args, "--lyrics-ass") {
+        Some(p) => Some(
+            std::fs::read_to_string(&p)
+                .map_err(|e| format!("failed to read --lyrics-ass '{p}': {e}"))?,
+        ),
+        None => None,
+    };
 
     let req = CoverArchiveRequest {
         title,
@@ -2252,6 +2320,8 @@ fn execute_archive_command(args: &[String]) -> Result<String, String> {
         mastering_qc: None,
         vocal_qc: None,
         warnings: Vec::new(),
+        lyrics_lrc,
+        lyrics_ass,
         create_zip,
     };
     let res = export_cover_archive_bundle(&req).map_err(|e| e.to_string())?;

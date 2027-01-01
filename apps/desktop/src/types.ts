@@ -1356,6 +1356,7 @@ export interface LocalOnnxCtcAlignResult {
   parsed_lyrics: ParsedLyrics;
   lrc_text: string;
   srt_text: string;
+  ass_text?: string;
   aligned_tokens: AlignedTokenSpan[];
   consonant_mask: ConsonantProtectionSpan[];
   avg_confidence: number;
@@ -1434,6 +1435,8 @@ export interface CoverArchiveRequest {
   mastering_qc?: MasteringQcReport | null;
   vocal_qc?: VocalQualityReport | null;
   warnings?: string[];
+  lyrics_lrc?: string | null;
+  lyrics_ass?: string | null;
   create_zip?: boolean;
 }
 
@@ -1512,6 +1515,8 @@ export interface CoverArchiveResult {
   archive_dir: string;
   report_json_path: string;
   report_md_path: string;
+  lyrics_lrc_path?: string | null;
+  lyrics_ass_path?: string | null;
   zip_path: string | null;
   zip_size_bytes: number | null;
   stems: ArchivedStemEntry[];

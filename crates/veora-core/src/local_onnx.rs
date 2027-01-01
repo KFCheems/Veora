@@ -661,6 +661,8 @@ pub struct LocalOnnxCtcAlignResult {
     pub parsed_lyrics: crate::lyrics::ParsedLyrics,
     pub lrc_text: String,
     pub srt_text: String,
+    #[serde(default)]
+    pub ass_text: String,
     pub aligned_tokens: Vec<AlignedTokenSpan>,
     pub consonant_mask: Vec<ConsonantProtectionSpan>,
     pub avg_confidence: f32,
@@ -1183,6 +1185,30 @@ pub fn ctc_viterbi_forced_align(
     };
     let lrc_text = crate::lyrics::format_parsed_lyrics_as_lrc(&parsed_lyrics);
     let srt_text = crate::lyrics::format_parsed_lyrics_as_srt(&parsed_lyrics);
+    let karaoke_spans: Vec<crate::lyrics::KaraokeWordSpan> = {
+        let mut spans: Vec<crate::lyrics::KaraokeWordSpan> = Vec::with_capacity(aligned_tokens.len());
+        for tok in &aligned_tokens {
+            if tok.token == "|" || tok.token == " " {
+                if let Some(last) = spans.last_mut() {
+                    if !last.text.ends_with(' ') {
+                        last.text.push(' ');
+                    }
+                }
+            } else {
+                spans.push(crate::lyrics::KaraokeWordSpan {
+                    text: tok.token.clone(),
+                    start_sec: tok.start_sec,
+                    end_sec: tok.end_sec,
+                });
+            }
+        }
+        spans
+    };
+    let ass_text = crate::lyrics::format_parsed_lyrics_as_ass(
+        &parsed_lyrics,
+        Some(&karaoke_spans),
+        &crate::lyrics::AssKaraokeStyleOptions::default(),
+    );
     let avg_confidence = if conf_cnt > 0 {
         (conf_sum / conf_cnt as f64) as f32
     } else {
@@ -1193,6 +1219,7 @@ pub fn ctc_viterbi_forced_align(
         parsed_lyrics,
         lrc_text,
         srt_text,
+        ass_text,
         aligned_tokens,
         consonant_mask,
         avg_confidence,

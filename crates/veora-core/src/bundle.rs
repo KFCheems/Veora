@@ -22,6 +22,7 @@ use crate::CoreError;
 
 /// Hard cap on total archived bytes across all stems (2 GiB) to prevent disk exhaustion.
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_LYRICS_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +49,12 @@ pub struct CoverArchiveRequest {
     pub vocal_qc: Option<VocalQualityReport>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Optional LRC lyric text to bundle as `lyrics.lrc` inside the archive & ZIP.
+    #[serde(default)]
+    pub lyrics_lrc: Option<String>,
+    /// Optional word-synced ASS karaoke subtitle text to bundle as `lyrics.ass` inside the archive & ZIP.
+    #[serde(default)]
+    pub lyrics_ass: Option<String>,
     /// When true, also emit a single-file `{output_dir}/{slug}.zip` archive alongside the folder.
     #[serde(default = "default_create_zip")]
     pub create_zip: bool,
@@ -72,6 +79,10 @@ pub struct CoverArchiveResult {
     pub archive_dir: String,
     pub report_json_path: String,
     pub report_md_path: String,
+    #[serde(default)]
+    pub lyrics_lrc_path: Option<String>,
+    #[serde(default)]
+    pub lyrics_ass_path: Option<String>,
     pub zip_path: Option<String>,
     pub zip_size_bytes: Option<u64>,
     pub stems: Vec<ArchivedStemEntry>,
@@ -202,6 +213,40 @@ pub fn export_cover_archive_bundle(
     let report_json_path = archive_dir.join("cover_report.json");
     let report_md_path = archive_dir.join("COVER_REPORT.md");
 
+    let mut extra_text_entries: Vec<(String, PathBuf, u32, u64)> = Vec::new();
+    let mut lyrics_lrc_path: Option<String> = None;
+    if let Some(lrc) = request.lyrics_lrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if lrc.len() <= MAX_LYRICS_ARCHIVE_BYTES {
+            let p = archive_dir.join("lyrics.lrc");
+            write_bytes_atomic(&p, lrc.as_bytes())?;
+            lyrics_lrc_path = Some(p.to_string_lossy().to_string());
+            extra_text_entries.push((
+                "lyrics.lrc".to_string(),
+                p,
+                crc32_of_bytes(lrc.as_bytes()),
+                lrc.len() as u64,
+            ));
+        } else {
+            warnings.push("lyrics_lrc exceeded 4 MiB archive cap and was skipped".to_string());
+        }
+    }
+    let mut lyrics_ass_path: Option<String> = None;
+    if let Some(ass) = request.lyrics_ass.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if ass.len() <= MAX_LYRICS_ARCHIVE_BYTES {
+            let p = archive_dir.join("lyrics.ass");
+            write_bytes_atomic(&p, ass.as_bytes())?;
+            lyrics_ass_path = Some(p.to_string_lossy().to_string());
+            extra_text_entries.push((
+                "lyrics.ass".to_string(),
+                p,
+                crc32_of_bytes(ass.as_bytes()),
+                ass.len() as u64,
+            ));
+        } else {
+            warnings.push("lyrics_ass exceeded 4 MiB archive cap and was skipped".to_string());
+        }
+    }
+
     let md_content = render_markdown_report(request, &slug, &created_at_utc, &stems, &warnings);
     write_bytes_atomic(&report_md_path, md_content.as_bytes())?;
 
@@ -210,6 +255,8 @@ pub fn export_cover_archive_bundle(
         archive_dir: archive_dir.to_string_lossy().to_string(),
         report_json_path: report_json_path.to_string_lossy().to_string(),
         report_md_path: report_md_path.to_string_lossy().to_string(),
+        lyrics_lrc_path,
+        lyrics_ass_path,
         zip_path: None,
         zip_size_bytes: None,
         stems,
@@ -227,6 +274,8 @@ pub fn export_cover_archive_bundle(
         "created_at_utc": result.created_at_utc,
         "total_stem_bytes": result.total_stem_bytes,
         "stems": result.stems,
+        "lyrics_lrc_path": result.lyrics_lrc_path,
+        "lyrics_ass_path": result.lyrics_ass_path,
         "mastering_qc": request.mastering_qc,
         "vocal_qc": request.vocal_qc,
         "warnings": result.warnings,
@@ -237,7 +286,8 @@ pub fn export_cover_archive_bundle(
         let zip_final = out_root.join(format!("{slug}.zip"));
         let md_crc = crc32_of_bytes(md_content.as_bytes());
         let json_crc = crc32_of_bytes(&json_bytes);
-        let mut entries: Vec<ZipEntryInput> = Vec::with_capacity(result.stems.len() + 2);
+        let mut entries: Vec<ZipEntryInput> =
+            Vec::with_capacity(result.stems.len() + extra_text_entries.len() + 2);
         entries.push(ZipEntryInput {
             name: format!("{slug}/COVER_REPORT.md"),
             path: report_md_path.clone(),
@@ -248,6 +298,13 @@ pub fn export_cover_archive_bundle(
             path: report_json_path.clone(),
             precomputed: Some((json_crc, json_bytes.len() as u64)),
         });
+        for (rel, path, crc32, len) in &extra_text_entries {
+            entries.push(ZipEntryInput {
+                name: format!("{slug}/{rel}"),
+                path: path.clone(),
+                precomputed: Some((*crc32, *len)),
+            });
+        }
         for (st, &crc32) in result.stems.iter().zip(stem_crcs.iter()) {
             entries.push(ZipEntryInput {
                 name: format!("{slug}/{}", st.archive_rel_path),
@@ -608,6 +665,8 @@ mod tests {
             mastering_qc: None,
             vocal_qc: None,
             warnings: Vec::new(),
+            lyrics_lrc: Some("[00:01.00]Hello karaoke\n".to_string()),
+            lyrics_ass: Some("[Script Info]\nTitle: Lemon\n".to_string()),
             create_zip: true,
         };
 
@@ -616,6 +675,8 @@ mod tests {
         assert_eq!(res.stems.len(), 3);
         assert!(Path::new(&res.report_json_path).is_file());
         assert!(Path::new(&res.report_md_path).is_file());
+        assert!(Path::new(res.lyrics_lrc_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(res.lyrics_ass_path.as_deref().unwrap()).is_file());
         let md = fs::read_to_string(&res.report_md_path).unwrap();
         assert!(md.contains("Kiana - Lemon Studio Cover"));
         assert!(md.contains("stems/master.flac"));
@@ -653,6 +714,8 @@ mod tests {
             mastering_qc: None,
             vocal_qc: None,
             warnings: Vec::new(),
+            lyrics_lrc: None,
+            lyrics_ass: None,
             create_zip: false,
         };
 
@@ -699,6 +762,8 @@ mod tests {
             }),
             vocal_qc: None,
             warnings: Vec::new(),
+            lyrics_lrc: None,
+            lyrics_ass: None,
             create_zip: true,
         };
 

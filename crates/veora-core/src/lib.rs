@@ -80,9 +80,10 @@ pub use local_onnx::{
     OnnxSessionPool, OnnxSessionPoolStats, RvcChunkWindow, RvcFeatureIndex,
 };
 pub use lyrics::{
-    annotate_defects_with_lyrics, format_parsed_lyrics_as_lrc, format_parsed_lyrics_as_srt,
-    parse_lyrics_file, parse_lyrics_text, AnnotatedDefect, LyricFormat, LyricLine, LyricSpeakerTag,
-    ParsedLyrics, MAX_LYRICS_FILE_BYTES, MAX_LYRIC_LINES,
+    annotate_defects_with_lyrics, format_parsed_lyrics_as_ass, format_parsed_lyrics_as_lrc,
+    format_parsed_lyrics_as_srt, parse_lyrics_file, parse_lyrics_text, write_lyrics_file_atomic,
+    AnnotatedDefect, AssKaraokeStyleOptions, KaraokeWordSpan, LyricFormat, LyricLine,
+    LyricSpeakerTag, ParsedLyrics, MAX_LYRICS_FILE_BYTES, MAX_LYRIC_LINES,
 };
 pub use models::ModelManager;
 pub use neural_bridge::{
